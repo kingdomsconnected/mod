@@ -58,7 +58,7 @@ namespace KCDC::Features::Player {
 
     void PlayerBuffService::Install() {
         KCDC::Features::Buff::CustomBuffModule::Install();
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -283,7 +283,7 @@ namespace KCDC::Features::Player {
     }
 
     void PlayerBuffService::Publish() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -311,7 +311,7 @@ namespace KCDC::Features::Player {
             return;
         }
 
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         for (const Shared::RPC::BuffId &buff : _pendingRefusals) {
             const bool quiet = std::any_of(_recentRefusals.begin(), _recentRefusals.end(), [&buff](const Refusal &refusal) {
                 return refusal.buff == buff;

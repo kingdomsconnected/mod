@@ -158,8 +158,8 @@ namespace KCDC::Shared::Entities {
         std::uint8_t tagState[kTagStateBytes] = {};
 
         /** A dog in view must bring the player it belongs to with it. */
-        Framework::Networking::Replication::NetworkEntity *GetInterestDependency() override {
-            return ownerNetworkId != 0 ? ResolveSibling(ownerNetworkId) : nullptr;
+        uint64_t GetInterestDependency() override {
+            return ownerNetworkId;
         }
 
         void OnSerializeConstruction(Framework::Networking::Replication::FieldSerializer &fields) override {

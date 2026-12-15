@@ -19,6 +19,7 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 #include <utils/hooking/hook_function.h>
 
 #include <algorithm>
@@ -141,13 +142,13 @@ namespace KCDC::Features::Siege {
         Shared::RPC::StonePileUse use;
         use.pileNetworkId = pileNetworkId;
         use.action        = action;
-        if (auto *net = Framework::CoreModules::GetNetworkPeer()) {
+        if (auto *net = KCDC::Common::GetNetworkClient()) {
             net->BroadcastRPC(use, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
         }
     }
 
     void StonePileModule::InstallRPCs() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -237,7 +238,7 @@ namespace KCDC::Features::Siege {
         Shared::RPC::StoneImpactReport report;
         report.pileNetworkId = _flight.pileNetworkId;
         report.point         = point;
-        if (auto *net = Framework::CoreModules::GetNetworkPeer()) {
+        if (auto *net = KCDC::Common::GetNetworkClient()) {
             net->BroadcastRPC(report, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
         }
         Framework::Logging::GetLogger(kLogger)->info("Our stone from pile {} came down at {:.1f}, {:.1f}, {:.1f}", _flight.pileNetworkId, point.x, point.y, point.z);
@@ -307,14 +308,14 @@ namespace KCDC::Features::Siege {
         if (_nativeContextLost.exchange(false)) {
             _flight = Flight {};
             if (auto *replication = Framework::CoreModules::GetReplication()) {
-                replication->ForEach<StonePile>([](StonePile *pile) {
+                Framework::Networking::Replication::ClientEntities(*replication).ForEach<StonePile>([](StonePile *pile) {
                     pile->Unbind();
                 });
             }
         }
         const std::uint64_t now = KCDC::Common::NowMs();
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<StonePile>([now](StonePile *pile) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<StonePile>([now](StonePile *pile) {
                 pile->Frame(now);
             });
         }

@@ -50,6 +50,7 @@
 #include "shared/game/missile_catalog.h"
 
 #include <core_modules.h>
+#include <networking/replication/client_entities.h>
 #include <logging/logger.h>
 
 #include <algorithm>
@@ -1036,7 +1037,7 @@ namespace KCDC::Features::Npc {
         if (_localPreview) {
             return;
         }
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -1223,7 +1224,7 @@ namespace KCDC::Features::Npc {
             if (intent.kind == Shared::Game::NpcIntentKind::LookAt || intent.kind == Shared::Game::NpcIntentKind::Talk) {
                 glm::vec3 lookAt = intent.point;
                 if (intent.targetNetworkId != 0) {
-                    if (auto *other = ResolveSibling(intent.targetNetworkId)) {
+                    if (auto *other = Framework::Networking::Replication::ClientEntities(*Framework::CoreModules::GetReplication()).GetEntityByNetworkID(intent.targetNetworkId)) {
                         lookAt = other->position;
                     }
                 }
@@ -1520,7 +1521,7 @@ namespace KCDC::Features::Npc {
         // Where the threat is: its replica while this client sees it, else
         // the point the order carries -- the place, or where the threat stood
         // when the order was given.
-        auto *threat         = intent.targetNetworkId != 0 ? ResolveSibling(intent.targetNetworkId) : nullptr;
+        auto *threat         = intent.targetNetworkId != 0 ? Framework::Networking::Replication::ClientEntities(*Framework::CoreModules::GetReplication()).GetEntityByNetworkID(intent.targetNetworkId) : nullptr;
         const glm::vec3 from = threat != nullptr ? threat->position : intent.point;
 
         // A new order lets the brain think before anything is sent to it. The
@@ -1603,7 +1604,7 @@ namespace KCDC::Features::Npc {
 
         case Shared::Game::NpcIntentKind::Attack:
         case Shared::Game::NpcIntentKind::Follow: {
-            auto *other = intent.targetNetworkId != 0 ? ResolveSibling(intent.targetNetworkId) : nullptr;
+            auto *other = intent.targetNetworkId != 0 ? Framework::Networking::Replication::ClientEntities(*Framework::CoreModules::GetReplication()).GetEntityByNetworkID(intent.targetNetworkId) : nullptr;
             if (other == nullptr) {
                 return false;
             }

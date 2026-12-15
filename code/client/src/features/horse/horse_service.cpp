@@ -24,6 +24,7 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 #include <mafianet/get_time.h>
 #include <utils/hooking/hooking.h>
@@ -64,7 +65,7 @@ namespace KCDC::Features::Horse {
         ReleaseHeldDeaths();
         ReleaseHeldPutAways();
 
-        replication->ForEach<Horse>([](Horse *horse) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Horse>([](Horse *horse) {
             horse->Frame();
         });
 
@@ -83,13 +84,13 @@ namespace KCDC::Features::Horse {
         // Built from the horses, because the horse carries the rider: a body
         // with no entry here is one that should be on its feet.
         std::unordered_map<std::uint64_t, Horse *> seated;
-        replication->ForEach<Horse>([&seated](Horse *horse) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Horse>([&seated](Horse *horse) {
             if (horse->riderNetworkId != 0 && horse->GetEntityId() != 0) {
                 seated.emplace(horse->riderNetworkId, horse);
             }
         });
 
-        replication->ForEach<KCDC::Features::Player::Human>([&seated](KCDC::Features::Player::Human *human) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Player::Human>([&seated](KCDC::Features::Player::Human *human) {
             // Our own body is ridden by us, and the engine is already doing it.
             if (human->IsOwner()) {
                 return;
@@ -208,7 +209,7 @@ namespace KCDC::Features::Horse {
     }
 
     void HorseService::ReportHorseMount(std::uint64_t horseNetworkId, bool mounted) {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -406,7 +407,7 @@ namespace KCDC::Features::Horse {
     }
 
     void HorseService::FlushReports() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             _pendingHits.clear();
             _pendingDamage.clear();
@@ -707,7 +708,7 @@ namespace KCDC::Features::Horse {
     // --- The wire ---------------------------------------------------------
 
     void HorseService::InstallRPCs() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }

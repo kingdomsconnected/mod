@@ -16,6 +16,7 @@
 #include "sdk/wh/xgenaimodule/c_intelligent_object_manager.h"
 #include <algorithm>
 #include <core_modules.h>
+#include <networking/replication/client_entities.h>
 #include <glm/geometric.hpp>
 #include <mafianet/get_time.h>
 #include <networking/network_peer.h>
@@ -103,14 +104,14 @@ namespace KCDC::Features::CookPot {
     }
 
     void CookPotService::Install() {
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::CookPotContext>([](const auto &context, MafiaNet::Packet *) {
+        KCDC::Common::GetNetworkClient()->RegisterRPC<KCDC::Shared::RPC::CookPotContext>([](const auto &context, MafiaNet::Packet *) {
             auto &service = Get();
             std::scoped_lock lock(service._mutex);
             if (context.valid && context.revision > service._serverContext.revision) {
                 service._serverContext = context;
             }
         });
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::CookPotReply>([](const auto &reply, MafiaNet::Packet *) {
+        KCDC::Common::GetNetworkClient()->RegisterRPC<KCDC::Shared::RPC::CookPotReply>([](const auto &reply, MafiaNet::Packet *) {
             auto &service = Get();
             std::scoped_lock lock(service._mutex);
             if (reply.valid && service._incoming.size() < kMaximumQueuedReplies) {
@@ -181,7 +182,7 @@ namespace KCDC::Features::CookPot {
     void CookPotService::RescanStock() {
         std::unordered_map<std::uint64_t, KCDC::Shared::CookPot::Stock> stock;
         if (_context.revision != 0) {
-            Framework::CoreModules::GetReplication()->ForEach<CookPot>([&](auto *pot) {
+            Framework::Networking::Replication::ClientEntities(*Framework::CoreModules::GetReplication()).ForEach<CookPot>([&](CookPot *pot) {
                 if (pot->stockWorld == _context.world) {
                     stock.emplace(pot->guid, pot->stock);
                 }
@@ -415,7 +416,7 @@ namespace KCDC::Features::CookPot {
         _pending.request.contextRevision = _context.revision;
         _pending.request.incarnation     = _context.incarnation;
         _waiting                         = true;
-        Framework::CoreModules::GetNetworkPeer()->BroadcastRPC(_pending.request, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        KCDC::Common::GetNetworkClient()->BroadcastRPC(_pending.request, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
         return true;
     }
 
@@ -459,7 +460,7 @@ namespace KCDC::Features::CookPot {
         if (granted) {
             _pending.request.completion = true;
             _pending.request.eaten      = eaten;
-            Framework::CoreModules::GetNetworkPeer()->BroadcastRPC(_pending.request, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+            KCDC::Common::GetNetworkClient()->BroadcastRPC(_pending.request, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
         }
         Drop();
     }

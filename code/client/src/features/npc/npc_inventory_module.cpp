@@ -12,6 +12,7 @@
 #include <mafianet/get_time.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 #include <algorithm>
 #include <cstring>
@@ -24,7 +25,7 @@ namespace KCDC::Features::Npc {
     }
 
     void NpcInventoryModule::Install() {
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::NpcInventoryReply>([](const auto &reply, MafiaNet::Packet *) {
+        KCDC::Common::GetNetworkClient()->RegisterRPC<KCDC::Shared::RPC::NpcInventoryReply>([](const auto &reply, MafiaNet::Packet *) {
             if (reply.valid) {
                 Get().QueueReply(reply);
             }
@@ -33,13 +34,13 @@ namespace KCDC::Features::Npc {
 
     Npc *NpcInventoryModule::Find(std::uint64_t id) {
         auto *replication = Framework::CoreModules::GetReplication();
-        return replication != nullptr ? replication->GetEntity<Npc>(id) : nullptr;
+        return replication != nullptr ? Framework::Networking::Replication::ClientEntities(*replication).GetEntity<Npc>(id) : nullptr;
     }
 
     Npc *NpcInventoryModule::FindBody(SDK::EntityId entity) {
         Npc *found = nullptr;
         if (auto *replication = Framework::CoreModules::GetReplication(); replication != nullptr && entity != 0) {
-            replication->ForEach<Npc>([&](Npc *npc) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<Npc>([&](Npc *npc) {
                 if (npc->GetEntityId() == entity) {
                     found = npc;
                 }
@@ -66,7 +67,7 @@ namespace KCDC::Features::Npc {
     }
 
     std::uint32_t NpcInventoryModule::Send(KCDC::Shared::NpcInventory::Action action, std::uint64_t npc, std::uint32_t epoch, std::uint64_t token, nlohmann::json fields) {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return 0;
         }
@@ -499,7 +500,7 @@ namespace KCDC::Features::Npc {
         auto &holders = _holders.Next().inventories;
         holders.clear();
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Npc>([&](Npc *npc) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<Npc>([&](Npc *npc) {
                 if (auto *inventory = npc->ProjectedInventory()) {
                     if (std::find(changed.begin(), changed.end(), inventory) != changed.end()) {
                         npc->NotifyNativeInventoryChange();

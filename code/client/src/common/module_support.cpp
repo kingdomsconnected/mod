@@ -41,7 +41,7 @@ namespace KCDC::Common {
     }
 
     bool ServerClockDifferential(std::int64_t &differential) {
-        auto *networkPeer = Framework::CoreModules::GetNetworkPeer();
+        auto *networkPeer = KCDC::Common::GetNetworkClient();
         auto *peer        = networkPeer != nullptr ? networkPeer->GetPeer() : nullptr;
         if (peer == nullptr) {
             return false;
@@ -55,7 +55,7 @@ namespace KCDC::Common {
     }
 
     bool ServerRoundTripMs(std::int32_t &roundTripMs) {
-        auto *networkPeer = Framework::CoreModules::GetNetworkPeer();
+        auto *networkPeer = KCDC::Common::GetNetworkClient();
         auto *peer        = networkPeer != nullptr ? networkPeer->GetPeer() : nullptr;
         if (peer == nullptr) {
             return false;

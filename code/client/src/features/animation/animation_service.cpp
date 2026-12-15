@@ -2,6 +2,7 @@
 
 #include "animation_service.h"
 
+#include "common/module_support.h"
 #include "core/application.h"
 #include "features/dice/dice_module.h"
 #include "features/npc/npc.h"
@@ -26,6 +27,7 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 #include <utils/hashing.h>
 #include <utils/string_utils.h>
 #include <voice/client/voice_client.h>
@@ -189,7 +191,7 @@ namespace KCDC::Features::Animation {
     }
 
     void AnimationService::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -247,7 +249,7 @@ namespace KCDC::Features::Animation {
         }
 
         _localKey = 0;
-        replication->ForEach<KCDC::Features::Player::Human>([&](KCDC::Features::Player::Human *human) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Player::Human>([&](KCDC::Features::Player::Human *human) {
             if (human->IsOwner()) {
                 _localKey = human->GetNetworkID();
                 Drive(_localKey, SDK::wh::entitymodule::C_Player::GetInstance(), _local, _localFace, true, true, 0);
@@ -262,7 +264,7 @@ namespace KCDC::Features::Animation {
                 Drive(human->GetNetworkID(), human->ResolveActor(), playback, human->face, false, false, static_cast<std::uint64_t>(human->ownerGUID), station || nativeDice);
             }
         });
-        replication->ForEach<KCDC::Features::Npc::Npc>([&](KCDC::Features::Npc::Npc *npc) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Npc::Npc>([&](KCDC::Features::Npc::Npc *npc) {
             // Native dice owns an NPC opponent as completely as a player's copy.
             const bool nativeDice = KCDC::Features::Dice::DiceModule::Get().HoldsBody(npc->GetEntityId());
             Drive(npc->GetNetworkID(), npc->ResolveActor(), nativeDice ? Shared::Game::AnimationPlayback {} : npc->animation, npc->face, false, npc->IsSimulating(), 0, nativeDice);
@@ -802,7 +804,7 @@ namespace KCDC::Features::Animation {
             return;
         }
         body.reportedRevision = body.playback.revision;
-        auto *net             = Framework::CoreModules::GetNetworkPeer();
+        auto *net             = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }

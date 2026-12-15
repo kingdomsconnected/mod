@@ -6,6 +6,7 @@
 
 #include <core_modules.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 namespace KCDC::Features::LevelEdit {
     void LevelEditService::NativeContextChanged() {
@@ -56,7 +57,7 @@ namespace KCDC::Features::LevelEdit {
         // old world, and stops listening until the first one is added again.
         RestoreGrass();
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<KCDC::Features::LevelEdit::LevelEdit>([this](KCDC::Features::LevelEdit::LevelEdit *edit) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::LevelEdit::LevelEdit>([this](KCDC::Features::LevelEdit::LevelEdit *edit) {
                 QueueApply(edit->GetNetworkID());
             });
         }
@@ -81,7 +82,7 @@ namespace KCDC::Features::LevelEdit {
         Restore(networkId);
 
         auto *replication = Framework::CoreModules::GetReplication();
-        auto *edit        = replication != nullptr ? replication->GetEntity<KCDC::Features::LevelEdit::LevelEdit>(networkId) : nullptr;
+        auto *edit        = replication != nullptr ? Framework::Networking::Replication::ClientEntities(*replication).GetEntity<KCDC::Features::LevelEdit::LevelEdit>(networkId) : nullptr;
         if (edit == nullptr || (!edit->hidden && !edit->moved && edit->model.empty())) {
             return;
         }

@@ -4,6 +4,7 @@
 
 #include <core_modules.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 
 namespace KCDC::Features::Dog {
@@ -20,7 +21,7 @@ namespace KCDC::Features::Dog {
             return;
         }
 
-        replication->ForEach<Dog>([](Dog *dog) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Dog>([](Dog *dog) {
             dog->Frame();
         });
     }

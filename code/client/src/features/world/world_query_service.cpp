@@ -241,7 +241,7 @@ namespace KCDC::Features::World {
     }
 
     void WorldQueryService::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             Framework::Logging::GetLogger(kLogger)->error("Cannot register world query RPCs: network peer is unavailable during client initialization");
             return;
@@ -475,7 +475,7 @@ namespace KCDC::Features::World {
             queries.swap(_incomingQueries);
         }
 
-        auto *net = queries.empty() ? nullptr : Framework::CoreModules::GetNetworkPeer();
+        auto *net = queries.empty() ? nullptr : KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }

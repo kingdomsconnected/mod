@@ -2,6 +2,7 @@
 
 #include "custom_recipe_module.h"
 
+#include "common/module_support.h"
 #include "features/ui/ui_image_module.h"
 #include "sdk/cryengine/system/i_system.h"
 #include "sdk/patterns.h"
@@ -50,7 +51,7 @@ namespace KCDC::Features::Crafting {
     }
 
     void CustomRecipeModule::Install() {
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::CustomRecipeDefinitions>([](const KCDC::Shared::RPC::CustomRecipeDefinitions &message, MafiaNet::Packet *) {
+        KCDC::Common::GetNetworkClient()->RegisterRPC<KCDC::Shared::RPC::CustomRecipeDefinitions>([](const KCDC::Shared::RPC::CustomRecipeDefinitions &message, MafiaNet::Packet *) {
             if (message.valid) {
                 Get().Receive(message.body);
             }

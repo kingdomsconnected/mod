@@ -23,6 +23,7 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 #include <string>
 #include <utility>
 #include <utils/hooking/hooking.h>
@@ -95,7 +96,7 @@ namespace KCDC::Features::Quest {
         ++cursor;
 
         auto *replication = Framework::CoreModules::GetReplication();
-        auto *quest       = replication != nullptr ? replication->GetEntity<KCDC::Features::Quest::Quest>(questNetworkId) : nullptr;
+        auto *quest       = replication != nullptr ? Framework::Networking::Replication::ClientEntities(*replication).GetEntity<KCDC::Features::Quest::Quest>(questNetworkId) : nullptr;
         if (quest == nullptr) {
             // The quest has gone but the journal still holds the key: a blank
             // row beats showing the key itself.
@@ -252,7 +253,7 @@ namespace KCDC::Features::Quest {
         std::vector<ObjectiveMarker> wanted;
         std::vector<SDK::Vec3> wantedPositions;
         if (replication != nullptr && log != nullptr) {
-            replication->ForEach<KCDC::Features::Quest::Quest>([&](KCDC::Features::Quest::Quest *quest) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Quest::Quest>([&](KCDC::Features::Quest::Quest *quest) {
                 SDK::wh::questmodule::C_Quest *native = quest->GetNative();
                 if (native == nullptr || quest->GetProgress() != Shared::Entities::QuestProgress::Active) {
                     return;
@@ -544,7 +545,7 @@ namespace KCDC::Features::Quest {
             return;
         }
 
-        replication->ForEach<KCDC::Features::Quest::Quest>([](KCDC::Features::Quest::Quest *quest) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Quest::Quest>([](KCDC::Features::Quest::Quest *quest) {
             quest->Frame();
         });
 
@@ -611,7 +612,7 @@ namespace KCDC::Features::Quest {
 
         // The replicas are still here and still want their quests.
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<KCDC::Features::Quest::Quest>([](KCDC::Features::Quest::Quest *quest) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Quest::Quest>([](KCDC::Features::Quest::Quest *quest) {
                 quest->Unbind();
             });
         }

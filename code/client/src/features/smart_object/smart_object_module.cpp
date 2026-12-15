@@ -7,6 +7,7 @@
 
 #include <core_modules.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 namespace KCDC::Features::SmartObject {
     SmartObjectModule &SmartObjectModule::Get() {
@@ -54,7 +55,7 @@ namespace KCDC::Features::SmartObject {
             _pendingBrushes.clear();
         }
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<SmartObject>([](SmartObject *object) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<SmartObject>([](SmartObject *object) {
                 object->Unbind();
             });
         }
@@ -84,7 +85,7 @@ namespace KCDC::Features::SmartObject {
         ObserveNativeContext();
         DrainReleases();
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<SmartObject>([](SmartObject *object) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<SmartObject>([](SmartObject *object) {
                 object->Frame();
             });
         }

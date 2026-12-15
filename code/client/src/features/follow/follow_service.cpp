@@ -22,6 +22,7 @@
 #include <mafianet/get_time.h>
 #include <utils/hooking/hook_function.h>
 #include <utils/hooking/hooking.h>
+#include <networking/replication/client_entities.h>
 
 namespace KCDC::Features::Follow {
     namespace {
@@ -126,14 +127,14 @@ namespace KCDC::Features::Follow {
             return result;
         }
         const auto position = KCDC::Common::ToGlm(local->GetEntity()->GetWorldPos());
-        replication->ForEach<KCDC::Features::Player::Human>([&](KCDC::Features::Player::Human *human) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Player::Human>([&](KCDC::Features::Player::Human *human) {
             Target target;
             target.id = human->GetNetworkID();
             if (Resolve(target, human) != nullptr && glm::distance(position, target.position) <= kListRadius) {
                 result.push_back(std::move(target));
             }
         });
-        replication->ForEach<KCDC::Features::Npc::Npc>([&](KCDC::Features::Npc::Npc *npc) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Npc::Npc>([&](KCDC::Features::Npc::Npc *npc) {
             Target target;
             target.id  = npc->GetNetworkID();
             target.npc = true;

@@ -317,12 +317,12 @@ namespace KCDC::Core {
 
     void LocalEvents::SmithingBegin(const KCDC::Shared::RPC::SmithingBegin &request) {
         auto message = request;
-        Framework::CoreModules::GetNetworkPeer()->BroadcastRPC(message, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        KCDC::Common::GetNetworkClient()->BroadcastRPC(message, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
     }
 
     void LocalEvents::SmithingFinish(const KCDC::Shared::RPC::SmithingFinish &report) {
         auto message = report;
-        Framework::CoreModules::GetNetworkPeer()->BroadcastRPC(message, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        KCDC::Common::GetNetworkClient()->BroadcastRPC(message, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
     }
 
     void LocalEvents::AlchemyIntent(const std::string &body) {
@@ -331,7 +331,7 @@ namespace KCDC::Core {
         }
         KCDC::Shared::RPC::AlchemyRequest request;
         request.body = body;
-        Framework::CoreModules::GetNetworkPeer()->BroadcastRPC(request, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        KCDC::Common::GetNetworkClient()->BroadcastRPC(request, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
     }
 
     bool LocalEvents::AlchemyStartedQuery(SDK::wh::rpgmodule::I_Soul *soul, float &value, bool &executeNative) {
@@ -358,7 +358,7 @@ namespace KCDC::Core {
     }
 
     void LocalEvents::MarkerCrossed(std::uint64_t markerNetworkId, bool entered) {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr || markerNetworkId == 0) {
             return;
         }
@@ -374,7 +374,7 @@ namespace KCDC::Core {
     }
 
     void LocalEvents::QuestTrackingChanged(const std::string &questKey, bool tracked) {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr || questKey.empty()) {
             return;
         }
@@ -410,7 +410,7 @@ namespace KCDC::Core {
             return;
         }
 
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -547,7 +547,7 @@ namespace KCDC::Core {
         for (const auto &[id, revision] : std::exchange(_customItemUses, {})) {
             KCDC::Shared::RPC::CustomItemUse message;
             message.body = nlohmann::json({{"id", id}, {"revision", revision}}).dump();
-            Framework::CoreModules::GetNetworkPeer()->BroadcastRPC(message, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+            KCDC::Common::GetNetworkClient()->BroadcastRPC(message, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
         }
         // Each hand resolves on its own; one being mid-drop must not hold
         // the other back.
@@ -569,7 +569,7 @@ namespace KCDC::Core {
     void LocalEvents::ReportReady() {
         _awaitingReady = false;
 
-        if (auto *net = Framework::CoreModules::GetNetworkPeer()) {
+        if (auto *net = KCDC::Common::GetNetworkClient()) {
             KCDC::Shared::RPC::PlayerReady ready;
             net->BroadcastRPC(ready, MafiaNet::Priority::Medium, MafiaNet::Reliability::ReliableOrdered);
         }
@@ -607,7 +607,7 @@ namespace KCDC::Core {
         _stationReport.epoch          = epoch;
         _stationReport.incarnation    = incarnation;
         _stationReportAt              = now + 1000;
-        if (auto *net = Framework::CoreModules::GetNetworkPeer()) {
+        if (auto *net = KCDC::Common::GetNetworkClient()) {
             net->BroadcastRPC(_stationReport, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
         }
     }
@@ -620,7 +620,7 @@ namespace KCDC::Core {
         _diceSceneAt   = now + 50;
         scene.revision = _diceSceneRevision = Shared::Game::StationState::Advance(_diceSceneRevision);
         Shared::RPC::DiceScene report {scene, epoch, incarnation};
-        if (auto *net = Framework::CoreModules::GetNetworkPeer()) {
+        if (auto *net = KCDC::Common::GetNetworkClient()) {
             net->BroadcastRPC(report, MafiaNet::Priority::Medium, MafiaNet::Reliability::Unreliable);
         }
     }
@@ -651,7 +651,7 @@ namespace KCDC::Core {
     // --- Carrying ------------------------------------------------------------
 
     void LocalEvents::ReportCarry(std::uint64_t carriedNetworkId, bool carrying) {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -684,7 +684,7 @@ namespace KCDC::Core {
     }
 
     void LocalEvents::ReportItemCarry(const KCDC::Shared::RPC::PlayerCarryItem &report) {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }

@@ -59,7 +59,7 @@ namespace KCDC::Features::Gathering {
     } // namespace
 
     void GatheringService::Install() {
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::GatheringState>([](const KCDC::Shared::RPC::GatheringState &message, MafiaNet::Packet *) {
+        KCDC::Common::GetNetworkClient()->RegisterRPC<KCDC::Shared::RPC::GatheringState>([](const KCDC::Shared::RPC::GatheringState &message, MafiaNet::Packet *) {
             if (KCDC::Core::gApplication == nullptr || !message.valid) {
                 return;
             }
@@ -100,7 +100,7 @@ namespace KCDC::Features::Gathering {
         }
         KCDC::Shared::RPC::GatheringRequest message;
         message.body = request.dump();
-        Framework::CoreModules::GetNetworkPeer()->BroadcastRPC(message, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        KCDC::Common::GetNetworkClient()->BroadcastRPC(message, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
     }
 
     void GatheringService::Started(SDK::wh::playermodule::C_HerbGathering *minigame, const SDK::wh::environmentmodule::RespawnInteractionStateLayout &source) {

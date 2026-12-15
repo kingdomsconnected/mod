@@ -21,6 +21,7 @@
 #include <core_modules.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 #include <mafianet/get_time.h>
 #include <nlohmann/json.hpp>
@@ -110,7 +111,7 @@ namespace KCDC::Features::GroundItem {
     }
 
     void GroundItemService::Install() {
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<Shared::RPC::GroundItemPickupResult>([](const Shared::RPC::GroundItemPickupResult &result, MafiaNet::Packet *) {
+        KCDC::Common::GetNetworkClient()->RegisterRPC<Shared::RPC::GroundItemPickupResult>([](const Shared::RPC::GroundItemPickupResult &result, MafiaNet::Packet *) {
             if (KCDC::Core::gApplication == nullptr || !result.IsSane()) {
                 return;
             }
@@ -135,7 +136,7 @@ namespace KCDC::Features::GroundItem {
             _pendingPickup.reset();
         }
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<GroundItem>([](GroundItem *item) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<GroundItem>([](GroundItem *item) {
                 item->Frame();
                 item->EnsureMaterialized();
             });
@@ -164,7 +165,7 @@ namespace KCDC::Features::GroundItem {
         if (free) {
             const glm::vec3 from = KCDC::Common::ToGlm(entity->GetWorldPos());
             float best           = kCarryPromptReach;
-            replication->ForEach<GroundItem>([&](GroundItem *prop) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<GroundItem>([&](GroundItem *prop) {
                 if (prop->GetNativeItemWuid() == 0) {
                     return;
                 }
@@ -285,7 +286,7 @@ namespace KCDC::Features::GroundItem {
         }
         Shared::RPC::GroundItemDropRequest request;
         request.body = *body;
-        Framework::CoreModules::GetNetworkPeer()->BroadcastRPC(request, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        KCDC::Common::GetNetworkClient()->BroadcastRPC(request, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
     }
 
     void GroundItemService::OnLocalDrop(SDK::wh::entitymodule::C_Item *, bool) {
@@ -309,7 +310,7 @@ namespace KCDC::Features::GroundItem {
         request.groundItemNetworkId = ground->GetNetworkID();
         request.pickupToken         = _nextPickupToken++;
         _pendingPickup              = PendingPickup {request.groundItemNetworkId, request.pickupToken, wuid, NowMilliseconds() + kPickupTimeoutMs};
-        Framework::CoreModules::GetNetworkPeer()->BroadcastRPC(request, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        KCDC::Common::GetNetworkClient()->BroadcastRPC(request, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
         return true;
     }
 
@@ -337,7 +338,7 @@ namespace KCDC::Features::GroundItem {
 
         Shared::RPC::RequestCarryGroundItem request;
         request.groundItemNetworkId = prop.GetNetworkID();
-        Framework::CoreModules::GetNetworkPeer()->BroadcastRPC(request, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        KCDC::Common::GetNetworkClient()->BroadcastRPC(request, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
     }
 
     bool GroundItemService::IsPickupTrackedFor(const SDK::wh::entitymodule::S_ItemTransferDescriptor *descriptor) const {
@@ -370,6 +371,6 @@ namespace KCDC::Features::GroundItem {
         completed.groundItemNetworkId = result.groundItemNetworkId;
         completed.pickupToken         = result.pickupToken;
         completed.succeeded           = true;
-        Framework::CoreModules::GetNetworkPeer()->BroadcastRPC(completed, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        KCDC::Common::GetNetworkClient()->BroadcastRPC(completed, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
     }
 } // namespace KCDC::Features::GroundItem

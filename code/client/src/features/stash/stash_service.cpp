@@ -19,6 +19,7 @@
 #include <core_modules.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 #include <utils/hooking/hooking.h>
 
 #include <mafianet/get_time.h>
@@ -40,11 +41,11 @@ namespace KCDC::Features::Stash {
 
         Stash *FindStashReplica(std::uint64_t networkId) {
             auto *replication = Framework::CoreModules::GetReplication();
-            return replication != nullptr && networkId != 0 ? replication->GetEntity<Stash>(networkId) : nullptr;
+            return replication != nullptr && networkId != 0 ? Framework::Networking::Replication::ClientEntities(*replication).GetEntity<Stash>(networkId) : nullptr;
         }
 
         void SendLockReport(std::uint64_t stashNetworkId, Shared::RPC::StashLockEvent event) {
-            auto *net = Framework::CoreModules::GetNetworkPeer();
+            auto *net = KCDC::Common::GetNetworkClient();
             if (net == nullptr) {
                 return;
             }
@@ -57,14 +58,14 @@ namespace KCDC::Features::Stash {
         void SendVirtualClosed(std::uint64_t stashNetworkId) {
             Shared::RPC::StashClosed closed;
             closed.stashNetworkId = stashNetworkId;
-            if (auto *net = Framework::CoreModules::GetNetworkPeer()) {
+            if (auto *net = KCDC::Common::GetNetworkClient()) {
                 net->BroadcastRPC(closed, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
             }
         }
     } // namespace
 
     void StashService::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         net->RegisterRPC<Shared::RPC::StashInventorySnapshot>([](const auto &snapshot, MafiaNet::Packet *) {
             if (!snapshot.valid || KCDC::Core::gApplication == nullptr) {
                 return;
@@ -126,7 +127,7 @@ namespace KCDC::Features::Stash {
             return;
         }
         // Each replica bound its native container in this tick's update.
-        replication->ForEach<Stash>([this, &projected](Stash *stash) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Stash>([this, &projected](Stash *stash) {
             auto *native    = stash->BoundNativeStash();
             auto *inventory = stash->BoundInventory();
             if (inventory == nullptr) {
@@ -376,7 +377,7 @@ namespace KCDC::Features::Stash {
             }
         }
 
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return true;
         }
@@ -539,7 +540,7 @@ namespace KCDC::Features::Stash {
                 SendVirtualClosed(networkId);
             }
             _virtualOpens.clear();
-            replication->ForEach<Stash>([](auto *stash) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<Stash>([](auto *stash) {
                 stash->RetireView();
             });
         }
@@ -554,7 +555,7 @@ namespace KCDC::Features::Stash {
                 const auto networkId = message.stashNetworkId;
                 if (message.kind == IncomingMessageKind::Close) {
                     _virtualOpens.erase(networkId);
-                    if (auto *stash = ContentsReplica(replication->GetEntity<Stash>(networkId))) {
+                    if (auto *stash = ContentsReplica(Framework::Networking::Replication::ClientEntities(*replication).GetEntity<Stash>(networkId))) {
                         stash->ServerClosed();
                     }
                     continue;
@@ -572,7 +573,7 @@ namespace KCDC::Features::Stash {
                     pending->second.snapshot = snapshot;
                 }
                 // Addressed to the chest that was opened; a linked child's rows are its master's.
-                if (auto *stash = ContentsReplica(replication->GetEntity<Stash>(networkId))) {
+                if (auto *stash = ContentsReplica(Framework::Networking::Replication::ClientEntities(*replication).GetEntity<Stash>(networkId))) {
                     stash->OnServerContents(snapshot);
                 }
             }
@@ -581,7 +582,7 @@ namespace KCDC::Features::Stash {
         }
 
         for (auto pending = _virtualOpens.begin(); pending != _virtualOpens.end();) {
-            auto *stash = replication->GetEntity<Stash>(pending->first);
+            auto *stash = Framework::Networking::Replication::ClientEntities(*replication).GetEntity<Stash>(pending->first);
             if (stash != nullptr && stash->isVirtual) {
                 stash->OnVirtualOpen(pending->second.snapshot);
                 pending = _virtualOpens.erase(pending);
@@ -600,7 +601,7 @@ namespace KCDC::Features::Stash {
             std::scoped_lock lock(_projectedMutex);
             changed.swap(_changedHolders);
         }
-        replication->ForEach<Stash>([&changed](Stash *stash) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Stash>([&changed](Stash *stash) {
             const auto *projected = stash->ProjectedInventory();
             if (projected != nullptr && std::find(changed.begin(), changed.end(), projected) != changed.end()) {
                 stash->NotifyNativeChange();

@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <logging/logger.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 #include <scripting/resource/resource_manager.h>
 
 namespace KCDC::Features::Light {
@@ -230,7 +231,7 @@ namespace KCDC::Features::Light {
             _resourceLights.clear();
         }
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Light>([](Light *light) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<Light>([](Light *light) {
                 light->Unbind();
             });
         }
@@ -264,7 +265,7 @@ namespace KCDC::Features::Light {
         });
         DrainPendingStops();
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Light>([](Light *light) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<Light>([](Light *light) {
                 light->Frame();
             });
         }

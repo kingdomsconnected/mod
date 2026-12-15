@@ -58,6 +58,7 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 #include <utils/profiler.h>
 
 #include <mafianet/get_time.h>
@@ -189,7 +190,7 @@ namespace KCDC::Features::Player {
 
         RefreshLocalActor();
 
-        replication->ForEach<Human>([](Human *human) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Human>([](Human *human) {
             human->Frame();
         });
 
@@ -279,7 +280,7 @@ namespace KCDC::Features::Player {
 
         _reportedGameOver = true;
         _deathStep        = DeathStep::Reported;
-        Framework::CoreModules::GetNetworkPeer()->BroadcastRPC(report);
+        KCDC::Common::GetNetworkClient()->BroadcastRPC(report);
         Framework::Logging::GetLogger(kLogger)->debug("Local death reported: networkId={} incarnation={} revision={} epoch={}", report.networkId, report.incarnation, report.deathRevision, report.epoch);
         return true;
     }
@@ -314,7 +315,7 @@ namespace KCDC::Features::Player {
     }
 
     bool PlayerService::RequestSpawn() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return false;
         }
@@ -341,7 +342,7 @@ namespace KCDC::Features::Player {
         // replication is gone and with it every Human that could point at it.
         KCDC::Features::Player::NativePlayerModule::Get().SetRemoteReleasedListener([](SDK::EntityId entityId) {
             if (auto *replication = Framework::CoreModules::GetReplication()) {
-                replication->ForEach<Human>([entityId](Human *human) {
+                Framework::Networking::Replication::ClientEntities(*replication).ForEach<Human>([entityId](Human *human) {
                     if (human->GetEntityId() == entityId) {
                         human->ForgetNativePlayer();
                     }
@@ -349,7 +350,7 @@ namespace KCDC::Features::Player {
             }
         });
 
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
 
         net->RegisterRPC<Shared::RPC::RespawnPlayer>([](const Shared::RPC::RespawnPlayer &permission, MafiaNet::Packet *) {
             if (!permission.IsSane()) {
@@ -359,7 +360,7 @@ namespace KCDC::Features::Player {
             if (replication == nullptr) {
                 return;
             }
-            if (auto *human = replication->GetEntity<Human>(permission.networkId)) {
+            if (auto *human = Framework::Networking::Replication::ClientEntities(*replication).GetEntity<Human>(permission.networkId)) {
                 human->Respawn(permission);
             }
         });
@@ -700,7 +701,7 @@ namespace KCDC::Features::Player {
         }
 
         // Only a body we drive; the local player's stance is his own engine's.
-        replication->ForEach<Human>([actorEntityId](Human *human) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Human>([actorEntityId](Human *human) {
             if (human->IsOwner() || human->GetEntityId() != actorEntityId) {
                 return;
             }
@@ -721,7 +722,7 @@ namespace KCDC::Features::Player {
             return false;
         }
         bool foundOwner = false;
-        replication->ForEach<Human>([&](Human *human) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Human>([&](Human *human) {
             if (!foundOwner && human->IsOwner() && human->HasCapturedLocalSoul()) {
                 incarnation = human->soul.incarnation;
                 epoch       = human->stateEpoch;

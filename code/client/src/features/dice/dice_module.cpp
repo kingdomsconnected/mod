@@ -9,6 +9,7 @@
 #include "sdk/cryengine/scaleform/c_flash_ui_element.h"
 #include "sdk/cryengine/scaleform/i_flash_player.h"
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 #include "features/ui/ui_hud_notifications.h"
 #include "common/module_support.h"
 
@@ -312,7 +313,7 @@ namespace KCDC::Features::Dice {
         }
         const auto now  = MafiaNet::GetTime();
         int spawnBudget = 2;
-        replication->ForEach<KCDC::Features::Player::Human>([&](KCDC::Features::Player::Human *human) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Player::Human>([&](KCDC::Features::Player::Human *human) {
             if (human->IsOwner()) {
                 if (Station().activity == Shared::Game::StationActivity::Dice && _localSeat == 0) {
                     KCDC::Core::gApplication->GetLocalEvents().ObserveDiceScene(CaptureScene(), human->stateEpoch, human->soul.incarnation);
@@ -550,7 +551,7 @@ namespace KCDC::Features::Dice {
             return false;
         }
 
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return false;
         }
@@ -601,7 +602,7 @@ namespace KCDC::Features::Dice {
     }
 
     void DiceModule::InstallRPCs() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -845,7 +846,7 @@ namespace KCDC::Features::Dice {
     }
 
     void DiceModule::Leave(Shared::Game::Dice::EndReason reason) {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (_leftSent || _matchId == 0 || net == nullptr) {
             return;
         }

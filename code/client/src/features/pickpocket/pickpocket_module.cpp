@@ -148,7 +148,7 @@ namespace KCDC::Features::Pickpocket {
     }
 
     void PickpocketModule::OnStarted(SDK::wh::playermodule::C_Pickpocketing *minigame) {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr || minigame == nullptr || minigame->GetActor() != KCDC::Common::LocalHumanActor()) {
             return;
         }
@@ -261,7 +261,7 @@ namespace KCDC::Features::Pickpocket {
     }
 
     void PickpocketModule::InstallRPCs() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -357,7 +357,7 @@ namespace KCDC::Features::Pickpocket {
     }
 
     void PickpocketModule::SendResult(Shared::RPC::PickpocketOutcome outcome, const std::vector<Shared::RPC::PickpocketItem> &taken) const {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr || _requestId == 0) {
             return;
         }

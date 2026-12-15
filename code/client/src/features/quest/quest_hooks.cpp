@@ -4,6 +4,7 @@
 
 #include <utils/hooking/hook_function.h>
 
+#include "common/module_support.h"
 #include "core/application.h"
 
 #include <core_modules.h>
@@ -177,7 +178,7 @@ namespace KCDC::Features::Quest {
         MH_CreateHook(reinterpret_cast<void *>(SDK::gPatterns.C_UIQuestLog__CollectQuestMarkers), &QuestLogCollectQuestMarkers_Hook, reinterpret_cast<void **>(&g_collectQuestMarkersOriginal));
         MH_EnableHook(reinterpret_cast<void *>(SDK::gPatterns.C_UIQuestLog__CollectQuestMarkers));
 
-        if (auto *net = Framework::CoreModules::GetNetworkPeer()) {
+        if (auto *net = KCDC::Common::GetNetworkClient()) {
             net->RegisterRPC<Shared::RPC::QuestAnnounced>([](const Shared::RPC::QuestAnnounced &announced, MafiaNet::Packet *) {
                 if (KCDC::Core::gApplication != nullptr) {
                     KCDC::Core::gApplication->GetQuestService().Receive(announced);

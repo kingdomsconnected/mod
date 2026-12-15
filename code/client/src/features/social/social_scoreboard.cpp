@@ -2,6 +2,7 @@
 
 #include "social_scoreboard.h"
 
+#include "common/module_support.h"
 #include "core/application.h"
 #include "core/input/native_keybinds.h"
 #include "core/ui/native_ui/native_ui.h"
@@ -238,7 +239,7 @@ namespace KCDC::Features::Social {
     } // namespace
 
     void ScoreboardService::Install() {
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::Scoreboard>([](const KCDC::Shared::RPC::Scoreboard &answer, MafiaNet::Packet *) {
+        KCDC::Common::GetNetworkClient()->RegisterRPC<KCDC::Shared::RPC::Scoreboard>([](const KCDC::Shared::RPC::Scoreboard &answer, MafiaNet::Packet *) {
             if (!answer.IsSane() || KCDC::Core::gApplication == nullptr) {
                 return;
             }
@@ -324,7 +325,7 @@ namespace KCDC::Features::Social {
     }
 
     void ScoreboardService::Request() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }

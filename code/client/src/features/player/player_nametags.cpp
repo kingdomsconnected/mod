@@ -21,6 +21,7 @@
 #include <imgui.h>
 #include <integrations/client/ui/nametag_notes.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 #include <utils/profiler.h>
 #include <voice/client/voice_client.h>
 
@@ -128,7 +129,7 @@ namespace KCDC::Features::Player {
         // The pre-cull runs on the replicated position rather than the
         // entity's, so a body out of range costs no engine call at all.
         _candidates.clear();
-        replication->ForEach<Human>([&](Human *human) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Human>([&](Human *human) {
             // The local player is not named to itself.
             if (human->IsOwner()) {
                 return;
@@ -140,7 +141,7 @@ namespace KCDC::Features::Player {
         // one budget and one sort cover both. Only the ones the server asked to
         // be named: an NPC's tag is a decision the gamemode made, where a
         // player's is a given.
-        replication->ForEach<KCDC::Features::Npc::Npc>([&](KCDC::Features::Npc::Npc *npc) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Npc::Npc>([&](KCDC::Features::Npc::Npc *npc) {
             if (!Shared::Game::HasFlag(npc->flags, Shared::Game::NpcFlags::ShowNametag)) {
                 npc->nametagVisibility = NametagVisibility {};
                 return;

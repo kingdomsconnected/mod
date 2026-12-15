@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <logging/logger.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 namespace KCDC::Features::Marker {
     namespace {
@@ -483,7 +484,7 @@ namespace KCDC::Features::Marker {
 
         // The replicas are still here and still want their markers.
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<KCDC::Features::Marker::Marker>([](KCDC::Features::Marker::Marker *marker) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Marker::Marker>([](KCDC::Features::Marker::Marker *marker) {
                 marker->Unbind();
             });
         }
@@ -498,7 +499,7 @@ namespace KCDC::Features::Marker {
             return;
         }
 
-        replication->ForEach<KCDC::Features::Marker::Marker>([](KCDC::Features::Marker::Marker *marker) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Marker::Marker>([](KCDC::Features::Marker::Marker *marker) {
             marker->Frame();
         });
     }

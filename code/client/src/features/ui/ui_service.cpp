@@ -1,5 +1,6 @@
 #include "ui_service.h"
 
+#include "common/module_support.h"
 #include "core/application.h"
 
 #include "shared/features/inventory/item_name_message.h"
@@ -28,7 +29,7 @@ namespace KCDC::Features::UI {
     }
 
     void UiService::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }

@@ -22,6 +22,7 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 #include <mafianet/get_time.h>
 
@@ -144,7 +145,7 @@ namespace KCDC::Features::Player {
     } // namespace
 
     void PlayerDuelService::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             Framework::Logging::GetLogger(kLogger)->error("Cannot register the combat ruling RPC: network peer is unavailable during client initialization");
             return;
@@ -155,7 +156,7 @@ namespace KCDC::Features::Player {
             }
             auto &service = KCDC::Core::gApplication->GetPlayerDuelService();
             auto reaction = message.reaction;
-            auto *peer    = Framework::CoreModules::GetNetworkPeer();
+            auto *peer    = KCDC::Common::GetNetworkClient();
             if (reaction.relayedAt != 0 && packet != nullptr && peer != nullptr && peer->GetPeer() != nullptr) {
                 reaction.relayedAt -= peer->GetPeer()->GetClockDifferential(packet->guid);
             }
@@ -176,7 +177,7 @@ namespace KCDC::Features::Player {
             // Presentations are fenced on this machine's clock, so the cancel
             // is shifted onto it the same way theirs were.
             Cancellation cancellation {command, 0};
-            auto *peer = Framework::CoreModules::GetNetworkPeer();
+            auto *peer = KCDC::Common::GetNetworkClient();
             if (packet == nullptr || peer == nullptr || peer->GetPeer() == nullptr) {
                 return;
             }
@@ -258,7 +259,7 @@ namespace KCDC::Features::Player {
         const SDK::Vec3 localPosition                      = localEntity != nullptr ? localEntity->GetWorldPos() : SDK::Vec3 {0.0F, 0.0F, 0.0F};
         const bool localStanceUp                           = localFighter != nullptr && localFighter->IsFightingStanceUp();
 
-        replication->ForEach<Human>([&](Human *human) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Human>([&](Human *human) {
             if (human->IsOwner()) {
                 return;
             }
@@ -340,7 +341,7 @@ namespace KCDC::Features::Player {
             }
         });
 
-        replication->ForEach<KCDC::Features::Npc::Npc>([&](KCDC::Features::Npc::Npc *npc) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Npc::Npc>([&](KCDC::Features::Npc::Npc *npc) {
             auto *actor = npc->ResolveActor();
             if (actor == nullptr) {
                 return;
@@ -641,7 +642,7 @@ namespace KCDC::Features::Player {
         const float coneCosine  = std::cos(glm::radians(kSoftTargetConeDegrees));
         std::uint64_t best      = 0;
         float bestDistanceSq    = kSoftTargetRange * kSoftTargetRange;
-        replication->ForEach<Human>([&](Human *human) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Human>([&](Human *human) {
             if (human->IsOwner() || !human->soul.CanAct() || human->ResolveActor() == nullptr) {
                 return;
             }
@@ -1255,7 +1256,7 @@ namespace KCDC::Features::Player {
             answer = _guardHistory.Judge(query.attackerNetworkId, query.attackGeneration);
         }
         answer.queryId = query.queryId;
-        auto *net      = Framework::CoreModules::GetNetworkPeer();
+        auto *net      = KCDC::Common::GetNetworkClient();
         if (net != nullptr) {
             net->BroadcastRPC(answer, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered, MafiaNet::UNASSIGNED_RAKNET_GUID, Framework::Networking::Channel::Presentation);
         }
@@ -1344,7 +1345,7 @@ namespace KCDC::Features::Player {
                 // simulates is the next simulator's to tell, not this one's.
                 if (npc != nullptr && npc->IsSimulating() && npc->spawnEpoch == reaction.incarnation && npc->stateEpoch == reaction.epoch && npc->intentRevision == reaction.combatRevision && reaction.IsSane()) {
                     Shared::RPC::NpcCombatReaction message {reaction};
-                    Framework::CoreModules::GetNetworkPeer()->BroadcastRPC(message, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered, MafiaNet::UNASSIGNED_RAKNET_GUID, Framework::Networking::Channel::Presentation);
+                    KCDC::Common::GetNetworkClient()->BroadcastRPC(message, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered, MafiaNet::UNASSIGNED_RAKNET_GUID, Framework::Networking::Channel::Presentation);
                 }
                 continue;
             }
@@ -1370,7 +1371,7 @@ namespace KCDC::Features::Player {
 
         _sendingPublications.clear();
 
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         for (Shared::RPC::CombatHitReport &report : _sendingReports) {
             if ((report.reporterNetworkId == 0 && !players.CompleteCombatHitReportFence(report)) || !report.IsSane() || net == nullptr) {
                 // Withheld and unreportable: a blow from a swing this machine

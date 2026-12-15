@@ -604,7 +604,7 @@ namespace KCDC::Features::Stash {
         if (_openHere == openHere) {
             return;
         }
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (openHere) {
             // OnOpened reports before AnimStash starts the local open clip.
             // Remove our stopped entry so shared-clip chests restart normally.
@@ -639,7 +639,7 @@ namespace KCDC::Features::Stash {
     void Stash::SendClosedFor(std::uint64_t stashNetworkId) {
         Shared::RPC::StashClosed closed;
         closed.stashNetworkId = stashNetworkId;
-        if (auto *net = Framework::CoreModules::GetNetworkPeer()) {
+        if (auto *net = KCDC::Common::GetNetworkClient()) {
             net->BroadcastRPC(closed, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
         }
     }
@@ -768,7 +768,7 @@ namespace KCDC::Features::Stash {
         if (_queuedUnits.empty() || _transferInFlight) {
             return;
         }
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr || _openedThroughNetwork == 0) {
             _queuedUnits.clear();
             return;
@@ -809,7 +809,7 @@ namespace KCDC::Features::Stash {
             _renewAt = NowMilliseconds() + kViewRenewalMs;
             Shared::RPC::StashOpened opened;
             opened.stashNetworkId = _openedThroughNetwork;
-            if (auto *net = Framework::CoreModules::GetNetworkPeer()) {
+            if (auto *net = KCDC::Common::GetNetworkClient()) {
                 net->BroadcastRPC(opened, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
             }
         }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <utils/safe_win32.h>
+
 #include "sdk/cryengine/action/i_movement_controller.h"
 #include "sdk/cryengine/entitysystem/i_entity.h"
 #include "sdk/cryengine/scriptsystem/i_script_table.h"
@@ -12,6 +14,8 @@
 
 #include <core_modules.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/network_client.h>
+#include <networking/replication/client_entities.h>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -163,6 +167,18 @@ namespace KCDC::Common {
      */
     SDK::XmlNodeRef LoadPrefabProperties(SDK::IEntity *entity, std::span<const Shared::Game::PrefabProperty> properties);
 
+    // --- The network client -------------------------------------------------
+
+    /**
+     * The client's network peer, typed as what it is. Framework 42 made the
+     * packet form of RegisterRPC/RegisterRawRPC public on NetworkClient only:
+     * the server's handlers take a Sender and the World instead. nullptr until
+     * the client instance has created its networking engine.
+     */
+    inline Framework::Networking::NetworkClient *GetNetworkClient() {
+        return static_cast<Framework::Networking::NetworkClient *>(Framework::CoreModules::GetNetworkPeer());
+    }
+
     // --- Walking replication ----------------------------------------------
 
     /**
@@ -181,7 +197,7 @@ namespace KCDC::Common {
         }
 
         T *found = nullptr;
-        replication->template ForEach<T>([&](T *candidate) {
+        Framework::Networking::Replication::ClientEntities(*replication).template ForEach<T>([&](T *candidate) {
             if (found == nullptr && candidate != nullptr && predicate(candidate)) {
                 found = candidate;
             }
@@ -193,7 +209,7 @@ namespace KCDC::Common {
     template <typename T>
     T *FindReplicaById(std::uint64_t networkId) {
         auto *replication = Framework::CoreModules::GetReplication();
-        return replication != nullptr && networkId != 0 ? replication->template GetEntity<T>(networkId) : nullptr;
+        return replication != nullptr && networkId != 0 ? Framework::Networking::Replication::ClientEntities(*replication).template GetEntity<T>(networkId) : nullptr;
     }
 
     // --- Token issue ------------------------------------------------------

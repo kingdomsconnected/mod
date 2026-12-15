@@ -1,6 +1,7 @@
 #include <utils/safe_win32.h>
 
 #include "features/player/player_inventory_service.h"
+#include "common/module_support.h"
 #include "features/items/custom_item_module.h"
 
 #include "core/application.h"
@@ -175,7 +176,7 @@ namespace KCDC::Features::Player {
 
     void PlayerInventoryService::Install() {
         KCDC::Features::Items::CustomItemModule::Install();
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -332,7 +333,7 @@ namespace KCDC::Features::Player {
     }
 
     void PlayerInventoryService::Acknowledge(bool applied, bool resync) {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -472,7 +473,7 @@ namespace KCDC::Features::Player {
             // next projection writes the server's properties back.
             _nativeDirty = true;
         }
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         for (std::size_t first = 0; net != nullptr && first < claims.size(); first += kWearClaimsPerMessage) {
             nlohmann::json batch = nlohmann::json::array();
             for (std::size_t index = first; index < std::min(claims.size(), first + kWearClaimsPerMessage); ++index) {
@@ -666,7 +667,7 @@ namespace KCDC::Features::Player {
             return false;
         }
         auto *owner = Human::FindLocal();
-        auto *net   = Framework::CoreModules::GetNetworkPeer();
+        auto *net   = KCDC::Common::GetNetworkClient();
         if (!_foodUse.request.empty() || !_world || !CanSpend() || _projectionPaused || _revision < _consumeHold || owner == nullptr || !owner->soul.CanAct() || net == nullptr || !ManagesNativeItem(item)) {
             return true;
         }
@@ -726,7 +727,7 @@ namespace KCDC::Features::Player {
             _consumeRelease = std::max(_consumeRelease, answer.value("revision", std::uint64_t {0}));
             KCDC::Shared::RPC::InventoryConsume receipt;
             receipt.body = nlohmann::json({{"kind", "foodReceipt"}, {"request", pending.request}, {"eaten", eaten}}).dump();
-            Framework::CoreModules::GetNetworkPeer()->BroadcastRPC(receipt, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+            KCDC::Common::GetNetworkClient()->BroadcastRPC(receipt, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
         }
         return true;
     }
@@ -807,7 +808,7 @@ namespace KCDC::Features::Player {
     }
 
     void PlayerInventoryService::SubmitConsume(nlohmann::json body, std::vector<std::uint64_t> repaired) {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -832,7 +833,7 @@ namespace KCDC::Features::Player {
         const auto spent               = _projection.TakeConsumption(runtime.inventory, [use, shot, useItem](std::uint64_t nativeId, const Shared::RPC::ItemClassId &itemClass) {
             return (shot && IsAmmunitionClass(itemClass)) || (use && nativeId == useItem && IsUsableClass(itemClass));
         });
-        if (spent.empty() || Framework::CoreModules::GetNetworkPeer() == nullptr) {
+        if (spent.empty() || KCDC::Common::GetNetworkClient() == nullptr) {
             return;
         }
         // One message per kind, split only where one would exceed the
@@ -930,7 +931,7 @@ namespace KCDC::Features::Player {
 
     void PlayerInventoryService::SendRecoveries() {
         DiscardExpiredRecoveries(NowMs());
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr || !IsSynced()) {
             return;
         }
@@ -1154,7 +1155,7 @@ namespace KCDC::Features::Player {
     }
 
     void PlayerInventoryService::ReportEquipment() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr || !CanSpend()) {
             _equipmentDirty = true;
             return;

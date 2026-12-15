@@ -14,6 +14,7 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 #include <algorithm>
 #include <cmath>
@@ -46,7 +47,7 @@ namespace KCDC::Features::Npc {
 
     void NpcService::Install() {
         NpcInventoryModule::Install();
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             Framework::Logging::GetLogger(kLogger)->error("NPC RPC installation has no network peer");
             return;
@@ -138,7 +139,7 @@ namespace KCDC::Features::Npc {
     void NpcService::PublishCombatBodies(Framework::Networking::Replication::ReplicationManager &replication) {
         CombatBodies &next = _combatBodies.Next();
         next.bodies.clear();
-        replication.ForEach<Npc>([&next](Npc *npc) {
+        Framework::Networking::Replication::ClientEntities(replication).ForEach<Npc>([&next](Npc *npc) {
             auto *actor = npc->ResolveActor();
             if (actor == nullptr) {
                 return;
@@ -198,7 +199,7 @@ namespace KCDC::Features::Npc {
 
         // Bodies first: an action queued on a body that has not been made yet has
         // nothing to play on, and this is the frame that makes it.
-        replication->ForEach<Npc>([](Npc *npc) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Npc>([](Npc *npc) {
             npc->Frame();
         });
         PublishCombatBodies(*replication);
@@ -239,7 +240,7 @@ namespace KCDC::Features::Npc {
         // entities are already gone, and asking the spawner to remove one would
         // reach into an entity system that has forgotten it.
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Npc>([](Npc *npc) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<Npc>([](Npc *npc) {
                 npc->Unbind();
             });
             PublishCombatBodies(*replication);
@@ -263,7 +264,7 @@ namespace KCDC::Features::Npc {
 
         Npc *best          = nullptr;
         float bestDistance = kInteractRange;
-        replication->ForEach<Npc>([&](Npc *npc) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Npc>([&](Npc *npc) {
             if (!npc->IsInteractable()) {
                 return;
             }
@@ -308,7 +309,7 @@ namespace KCDC::Features::Npc {
         if (now < _nextInteraction) {
             return;
         }
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }

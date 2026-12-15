@@ -1,5 +1,6 @@
 #include "custom_item_module.h"
 #include "inventory_use_service.h"
+#include "common/module_support.h"
 #include "core/application.h"
 #include "core/local_events.h"
 #include "core/obfuscation.h"
@@ -48,7 +49,7 @@ namespace KCDC::Features::Items {
     }
 
     void CustomItemModule::Install() {
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::CustomItemDefinitions>([](const KCDC::Shared::RPC::CustomItemDefinitions &message, MafiaNet::Packet *) {
+        KCDC::Common::GetNetworkClient()->RegisterRPC<KCDC::Shared::RPC::CustomItemDefinitions>([](const KCDC::Shared::RPC::CustomItemDefinitions &message, MafiaNet::Packet *) {
             if (!message.valid) {
                 return;
             }
@@ -61,7 +62,7 @@ namespace KCDC::Features::Items {
             }
             module._incoming.push_back(message.body);
         });
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::ItemStats>([](const KCDC::Shared::RPC::ItemStats &table, MafiaNet::Packet *) {
+        KCDC::Common::GetNetworkClient()->RegisterRPC<KCDC::Shared::RPC::ItemStats>([](const KCDC::Shared::RPC::ItemStats &table, MafiaNet::Packet *) {
             if (!table.IsSane()) {
                 return;
             }

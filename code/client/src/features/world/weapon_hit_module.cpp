@@ -132,7 +132,7 @@ namespace KCDC::Features::World {
             KCDC::Shared::RPC::WeaponHitReport report;
             report.levelHash = levelHash;
             report.hit       = WorldQueryService::ToWire(hit);
-            auto *net        = Framework::CoreModules::GetNetworkPeer();
+            auto *net        = KCDC::Common::GetNetworkClient();
             if (net != nullptr && levelHash != 0 && report.IsSane()) {
                 net->BroadcastRPC(report, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
             }

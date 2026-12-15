@@ -1,5 +1,6 @@
 #include "prop_service.h"
 
+#include "common/module_support.h"
 #include "common/spawn/spawn_budget.h"
 
 #include "core/application.h"
@@ -12,6 +13,7 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 namespace KCDC::Features::Prop {
     namespace {
@@ -20,7 +22,7 @@ namespace KCDC::Features::Prop {
     } // namespace
 
     void PropService::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             Framework::Logging::GetLogger("Prop")->error("Cannot register prop motion RPCs: network peer is unavailable during client initialization");
             return;
@@ -60,7 +62,7 @@ namespace KCDC::Features::Prop {
         auto *replication        = Framework::CoreModules::GetReplication();
         const MafiaNet::Time now = MafiaNet::GetTime();
         std::erase_if(_heldMotions, [&](const IncomingMotion &incoming) {
-            Prop *prop = replication != nullptr ? replication->GetEntity<Prop>(incoming.motion.propNetworkId) : nullptr;
+            Prop *prop = replication != nullptr ? Framework::Networking::Replication::ClientEntities(*replication).GetEntity<Prop>(incoming.motion.propNetworkId) : nullptr;
             if (prop != nullptr) {
                 prop->QueueMotion(incoming.motion, incoming.receivedAt);
                 return true;
@@ -134,7 +136,7 @@ namespace KCDC::Features::Prop {
         }
 
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Prop>([](Prop *prop) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<Prop>([](Prop *prop) {
                 prop->Unbind();
             });
         }
@@ -153,7 +155,7 @@ namespace KCDC::Features::Prop {
         // need their own ceiling: a map arriving whole on join is a few
         // frames of building, not one long one.
         KCDC::Common::Spawn::SpawnBudget budget(KCDC::Common::Spawn::kSpawnFrameBudget);
-        replication->ForEach<Prop>([&budget](Prop *prop) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Prop>([&budget](Prop *prop) {
             prop->Frame(budget);
         });
     }

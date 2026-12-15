@@ -38,6 +38,7 @@
 #include "sdk/wh/rpgmodule/c_health_value_effect.h"
 
 #include "common/replication/body_life.h"
+#include <networking/replication/client_entities.h>
 
 
 namespace KCDC::Features::Player {
@@ -421,7 +422,7 @@ namespace KCDC::Features::Player {
         auto *replication = Framework::CoreModules::GetReplication();
         Human *local      = nullptr;
         if (replication != nullptr) {
-            replication->ForEach<Human>([&](Human *human) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<Human>([&](Human *human) {
                 if (human->HasCapturedLocalSoul()) {
                     local = human;
                 }

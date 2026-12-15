@@ -2,6 +2,7 @@
 
 #include "social_emote_service.h"
 
+#include "common/module_support.h"
 #include "sdk/cryengine/action/i_mannequin_action.h"
 #include "sdk/wh/entitymodule/c_player.h"
 #include "core/application.h"
@@ -13,6 +14,7 @@
 #include <mafianet/get_time.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 #include <atomic>
 #include <map>
@@ -111,7 +113,7 @@ namespace KCDC::Features::Social {
     }
 
     void EmoteService::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -162,7 +164,7 @@ namespace KCDC::Features::Social {
 
     void EmoteService::NotifyActionEntered(SDK::IAction *action) {
         const auto id = ActionEntered(action);
-        auto *net     = Framework::CoreModules::GetNetworkPeer();
+        auto *net     = KCDC::Common::GetNetworkClient();
         if (id == 0 || action == _reportedEmoteAction || net == nullptr || _nextEmoteSequence == 0) {
             return;
         }
@@ -182,7 +184,7 @@ namespace KCDC::Features::Social {
             report.emoteId       = _reportedEmoteId;
             report.phase         = Shared::RPC::Emote::Stop;
             _reportedEmoteAction = nullptr;
-            if (auto *net = Framework::CoreModules::GetNetworkPeer()) {
+            if (auto *net = KCDC::Common::GetNetworkClient()) {
                 net->BroadcastRPC(report);
             }
         }
@@ -219,7 +221,7 @@ namespace KCDC::Features::Social {
         }
         auto *replication = Framework::CoreModules::GetReplication();
         for (const auto &event : events) {
-            auto *human = replication != nullptr ? replication->GetEntity<KCDC::Features::Player::Human>(event.actorNetworkId) : nullptr;
+            auto *human = replication != nullptr ? Framework::Networking::Replication::ClientEntities(*replication).GetEntity<KCDC::Features::Player::Human>(event.actorNetworkId) : nullptr;
             if (human == nullptr || human->IsOwner()) {
                 continue;
             }
@@ -242,7 +244,7 @@ namespace KCDC::Features::Social {
         else if (command > 0) {
             bool hasOwner = false;
             if (replication != nullptr) {
-                replication->ForEach<KCDC::Features::Player::Human>([&](KCDC::Features::Player::Human *human) { hasOwner = hasOwner || human->IsOwner(); });
+                Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Player::Human>([&](KCDC::Features::Player::Human *human) { hasOwner = hasOwner || human->IsOwner(); });
             }
             if (hasOwner && !Play(_local, SDK::wh::entitymodule::C_Player::GetInstance(), static_cast<std::uint16_t>(command))) {
                 Framework::Logging::GetLogger("Emotes")->warn("Emote {} could not be queued on the local actor", command);

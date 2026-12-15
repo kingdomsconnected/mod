@@ -34,6 +34,7 @@
 #include <mafianet/get_time.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 #include <algorithm>
 #include <map>
@@ -136,7 +137,7 @@ namespace KCDC::Features::Player {
             }
             Body result;
             if (auto *replication = Framework::CoreModules::GetReplication()) {
-                replication->ForEach<Human>([&](Human *human) {
+                Framework::Networking::Replication::ClientEntities(*replication).ForEach<Human>([&](Human *human) {
                     Body body(*human);
                     if (body.GetEntityId() == id) {
                         result = body;
@@ -999,7 +1000,7 @@ namespace KCDC::Features::Player {
     }
 
     void PlayerMissileService::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
 
         if (net == nullptr) {
             return;
@@ -1040,7 +1041,7 @@ namespace KCDC::Features::Player {
         auto *replication = Framework::CoreModules::GetReplication();
 
         if (replication != nullptr) {
-            replication->ForEach<Human>([&](Human *human) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<Human>([&](Human *human) {
                 if (human->IsOwner() || human->GetEntityId() != actor->GetEntityId()) {
                     return;
                 }
@@ -1147,13 +1148,13 @@ namespace KCDC::Features::Player {
         }
 
         // Queue release first; close-range impact can precede its callback.
-        replication->ForEach<Human>([this](Human *human) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Human>([this](Human *human) {
             if (!human->IsOwner()) {
                 ApplyWeapon(*human);
             }
         });
 
-        replication->ForEach<KCDC::Features::Npc::Npc>([this](auto *npc) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Npc::Npc>([this](auto *npc) {
             if (npc->IsSimulating()) {
                 npc->missile = CaptureState(npc->ResolveActor());
             }
@@ -1271,12 +1272,12 @@ namespace KCDC::Features::Player {
     // --- Local engine edges ------------------------------------------------
 
     void PlayerMissileService::NotifyLaunched(SDK::EntityId actorEntityId, const SDK::wh::entitymodule::MissileLaunch &launch) {
-        auto *net         = Framework::CoreModules::GetNetworkPeer();
+        auto *net         = KCDC::Common::GetNetworkClient();
         auto *replication = Framework::CoreModules::GetReplication();
         bool connected    = false;
 
         if (replication != nullptr) {
-            replication->ForEach<Human>([&](Human *human) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<Human>([&](Human *human) {
                 connected = connected || human->IsOwner();
             });
         }
@@ -1314,7 +1315,7 @@ namespace KCDC::Features::Player {
         _reportedMissileImpacts.erase(sequence);
         _reportedRetainedMissiles.erase(sequence);
 
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
 
         if (net != nullptr) {
             Shared::RPC::MissileEnded report;
@@ -1379,7 +1380,7 @@ namespace KCDC::Features::Player {
         action.complete = capture.queries->Good();
         capture.queries.reset();
 
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return true;
         }
@@ -1394,7 +1395,7 @@ namespace KCDC::Features::Player {
     }
 
     void PlayerMissileService::NotifyAmmunitionRetained(SDK::wh::entitymodule::CProjectile *projectile, SDK::wh::entitymodule::C_ItemHolder *destination, SDK::wh::entitymodule::C_Item *item) {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         Shared::RPC::MissileRetained report;
         if (const auto shot = _local.find(projectile); shot != _local.end() && shot->second.message.npcRevision != 0) {
             if (item != nullptr && shot->second.impactTarget != 0) {

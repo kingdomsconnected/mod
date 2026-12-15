@@ -73,7 +73,7 @@ namespace KCDC::Features::Buff {
         row.isPersistent             = definition.entry.persistent;
     }
     void CustomBuffModule::Install() {
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::CustomBuffDefinition>([](const KCDC::Shared::RPC::CustomBuffDefinition &message, MafiaNet::Packet *) {
+        KCDC::Common::GetNetworkClient()->RegisterRPC<KCDC::Shared::RPC::CustomBuffDefinition>([](const KCDC::Shared::RPC::CustomBuffDefinition &message, MafiaNet::Packet *) {
             if (!message.valid) {
                 return;
             }

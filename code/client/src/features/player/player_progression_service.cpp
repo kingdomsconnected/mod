@@ -101,7 +101,7 @@ namespace KCDC::Features::Player {
     } // namespace
 
     void PlayerProgressionService::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -404,7 +404,7 @@ namespace KCDC::Features::Player {
         }
         _lastGainSendAt = now;
 
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net != nullptr && request.IsSane()) {
             net->BroadcastRPC(request, MafiaNet::Priority::Low, MafiaNet::Reliability::ReliableOrdered);
         }
@@ -417,7 +417,7 @@ namespace KCDC::Features::Player {
             requests.swap(_learnRequests);
         }
 
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -631,7 +631,7 @@ namespace KCDC::Features::Player {
         _published          = digest;
         _published.revision = _revision;
 
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net != nullptr) {
             net->BroadcastRPC(_published, MafiaNet::Priority::Low, MafiaNet::Reliability::ReliableOrdered);
         }

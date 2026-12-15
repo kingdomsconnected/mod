@@ -45,7 +45,7 @@ namespace KCDC::Core {
          * the same connection, so events and poses share one timeline.
          */
         MafiaNet::Time ToLocalClock(MafiaNet::Time relayedAt, const MafiaNet::Packet *packet) {
-            auto *net = Framework::CoreModules::GetNetworkPeer();
+            auto *net = KCDC::Common::GetNetworkClient();
             if (relayedAt == 0 || packet == nullptr || net == nullptr || net->GetPeer() == nullptr) {
                 return 0;
             }
@@ -101,7 +101,7 @@ namespace KCDC::Core {
 
     void PresentationModule::Install() {
         KCDC_JUNK;
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr || !KCDC_OPAQUE_TRUE) {
             Framework::Logging::GetLogger(kLogger)->error("Cannot register presentation RPCs: network peer is unavailable during client initialization");
             return;
@@ -303,7 +303,7 @@ namespace KCDC::Core {
     }
 
     void PresentationModule::FlushOutgoing() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }

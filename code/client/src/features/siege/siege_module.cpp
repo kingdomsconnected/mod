@@ -33,6 +33,7 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 #include <algorithm>
 #include <cmath>
@@ -333,7 +334,7 @@ namespace KCDC::Features::Siege {
     }
 
     void SiegeModule::InstallRPCs() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -359,7 +360,7 @@ namespace KCDC::Features::Siege {
         Shared::RPC::SiegeUse use;
         use.engineNetworkId = engineNetworkId;
         use.action          = action;
-        if (auto *net = Framework::CoreModules::GetNetworkPeer()) {
+        if (auto *net = KCDC::Common::GetNetworkClient()) {
             net->BroadcastRPC(use, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
         }
     }
@@ -383,7 +384,7 @@ namespace KCDC::Features::Siege {
             const glm::vec3 from = KCDC::Common::ToGlm(body->GetWorldPos());
             float best           = kPromptReach;
             if (auto *replication = Framework::CoreModules::GetReplication()) {
-                replication->ForEach<SiegeEngine>([&](SiegeEngine *engine) {
+                Framework::Networking::Replication::ClientEntities(*replication).ForEach<SiegeEngine>([&](SiegeEngine *engine) {
                     if (!engine->usable || engine->GetEntityId() == 0 || engine->state == Shared::Entities::SiegeState::Wrecked) {
                         return;
                     }
@@ -691,7 +692,7 @@ namespace KCDC::Features::Siege {
         aim.engineNetworkId = engine.GetNetworkID();
         aim.target          = *look;
         if (aim.IsSane()) {
-            if (auto *net = Framework::CoreModules::GetNetworkPeer()) {
+            if (auto *net = KCDC::Common::GetNetworkClient()) {
                 net->BroadcastRPC(aim, MafiaNet::Priority::High, MafiaNet::Reliability::UnreliableSequenced);
             }
         }
@@ -840,7 +841,7 @@ namespace KCDC::Features::Siege {
         SiegeEngine *held      = nullptr;
         if (me != 0) {
             if (auto *replication = Framework::CoreModules::GetReplication()) {
-                replication->ForEach<SiegeEngine>([&](SiegeEngine *engine) {
+                Framework::Networking::Replication::ClientEntities(*replication).ForEach<SiegeEngine>([&](SiegeEngine *engine) {
                     if (engine->operatorNetworkId == me) {
                         role = Role::Operator;
                         held = engine;
@@ -951,7 +952,7 @@ namespace KCDC::Features::Siege {
         if (replication == nullptr || !serverClockKnown) {
             return;
         }
-        replication->ForEach<SiegeEngine>([&](SiegeEngine *engine) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<SiegeEngine>([&](SiegeEngine *engine) {
             if (engine->shotId == 0 || HasLaunched(engine->shotId)) {
                 return;
             }
@@ -1002,7 +1003,7 @@ namespace KCDC::Features::Siege {
         Shared::RPC::SiegeImpactReport report;
         report.shotId = shotId;
         report.point  = point;
-        if (auto *net = Framework::CoreModules::GetNetworkPeer()) {
+        if (auto *net = KCDC::Common::GetNetworkClient()) {
             net->BroadcastRPC(report, MafiaNet::Priority::High, MafiaNet::Reliability::Reliable);
         }
     }
@@ -1161,7 +1162,7 @@ namespace KCDC::Features::Siege {
             ClearFlights(false);
             LeaveRole();
             if (auto *replication = Framework::CoreModules::GetReplication()) {
-                replication->ForEach<SiegeEngine>([](SiegeEngine *engine) {
+                Framework::Networking::Replication::ClientEntities(*replication).ForEach<SiegeEngine>([](SiegeEngine *engine) {
                     engine->Unbind();
                 });
             }
@@ -1178,7 +1179,7 @@ namespace KCDC::Features::Siege {
         LaunchDueShots(now, offset, serverClockKnown);
 
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<SiegeEngine>([&](SiegeEngine *engine) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<SiegeEngine>([&](SiegeEngine *engine) {
                 engine->Frame(now, offset, serverClockKnown, frameSeconds);
             });
         }

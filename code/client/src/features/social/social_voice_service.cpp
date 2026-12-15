@@ -10,6 +10,7 @@
 #include "sdk/wh/c_wh_fmod_studio_wrapper.h"
 
 #include <core_modules.h>
+#include <networking/replication/client_entities.h>
 #include <external/imgui/widgets/nametag.h>
 #include <imgui.h>
 #include <logging/logger.h>
@@ -367,7 +368,7 @@ namespace KCDC::Features::Social {
         // Resolve each voice by its owning peer, exactly as the talk icon
         // does. Read replicated state on the game thread, never from FMOD.
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<KCDC::Features::Player::Human>([&](KCDC::Features::Player::Human *human) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Player::Human>([&](KCDC::Features::Player::Human *human) {
                 if (!human->IsOwner() && human->soul.valid && human->visorClosed) {
                     if (Voice *slot = Find(static_cast<std::uint64_t>(human->ownerGUID))) {
                         muffled[static_cast<std::size_t>(slot - _voices.data())] = true;

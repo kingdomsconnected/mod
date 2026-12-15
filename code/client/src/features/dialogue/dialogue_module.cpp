@@ -2,6 +2,7 @@
 
 #include "features/dialogue/dialogue_module.h"
 
+#include "common/module_support.h"
 #include "features/ui/native_element.h"
 
 #include "sdk/cryengine/scaleform/s_flash_display_info.h"
@@ -240,7 +241,7 @@ namespace KCDC::Features::Dialogue {
         if (row >= _page.options.size() || !_page.options[row].enabled) {
             return;
         }
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net != nullptr) {
             KCDC::Shared::RPC::DialogueChoice choice;
             choice.sessionId   = _page.sessionId;
@@ -257,7 +258,7 @@ namespace KCDC::Features::Dialogue {
             return;
         }
         const std::uint32_t session = _page.sessionId;
-        auto *net                   = Framework::CoreModules::GetNetworkPeer();
+        auto *net                   = KCDC::Common::GetNetworkClient();
         if (net != nullptr) {
             KCDC::Shared::RPC::DialogueClose close;
             close.sessionId = session;
@@ -389,7 +390,7 @@ namespace KCDC::Features::Dialogue {
     }
 
     void DialogueModule::InstallRPCs() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }

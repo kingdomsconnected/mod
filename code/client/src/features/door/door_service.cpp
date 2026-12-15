@@ -22,6 +22,7 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 #include <mafianet/get_time.h>
 
@@ -328,7 +329,7 @@ end
     }
 
     void DoorService::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             Framework::Logging::GetLogger(kLogger)->error("Cannot register door RPCs: network peer is unavailable during client initialization");
             return;
@@ -364,7 +365,7 @@ end
         // also holds, never. A copy left out is kept unbound, so it tells the
         // door its state again once it is the one shown.
         const std::uint32_t world = ViewerWorld();
-        replication->ForEach<Door>([this, world](Door *door) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Door>([this, world](Door *door) {
             const int rank = Shared::Game::WorldCopyRank(door->copyWorld, world);
             if (door->doorGuid == 0 || rank == 0) {
                 // A hung door this player is not shown does not stand for them.
@@ -456,7 +457,7 @@ end
         }
         auto *replication = Framework::CoreModules::GetReplication();
         if (replication != nullptr) {
-            replication->ForEach<Door>([](Door *door) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<Door>([](Door *door) {
                 door->ForgetNative();
                 door->Unbind();
             });
@@ -767,7 +768,7 @@ end
             std::lock_guard lock(_incomingMutex);
             queries.swap(_incomingNearestQueries);
         }
-        auto *net = queries.empty() ? nullptr : Framework::CoreModules::GetNetworkPeer();
+        auto *net = queries.empty() ? nullptr : KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }

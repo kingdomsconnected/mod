@@ -501,7 +501,7 @@ namespace KCDC::Features::Camera {
     // --- Shots ---------------------------------------------------------------
 
     void CameraControlService::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }

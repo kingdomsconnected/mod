@@ -6,6 +6,7 @@
 #include <core_modules.h>
 #include <logging/logger.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 namespace KCDC::Features::Area {
     void AreaCollisionService::Queue(std::uint64_t networkId) {
@@ -30,7 +31,7 @@ namespace KCDC::Features::Area {
         }
         Forget();
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<AreaCollision>([this](AreaCollision *area) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<AreaCollision>([this](AreaCollision *area) {
                 Queue(area->GetNetworkID());
             });
         }
@@ -160,7 +161,7 @@ namespace KCDC::Features::Area {
         auto *replication = Framework::CoreModules::GetReplication();
         for (const auto id : pending) {
             const auto key     = std::to_string(id);
-            const auto *entity = replication ? replication->GetEntity<AreaCollision>(id) : nullptr;
+            const auto *entity = replication ? Framework::Networking::Replication::ClientEntities(*replication).GetEntity<AreaCollision>(id) : nullptr;
             if (!entity) {
                 Remove(key);
                 continue;

@@ -270,8 +270,8 @@ namespace KCDC::Shared::Entities {
         }
 
         /** A horse in view must bring whoever is in the saddle with it. */
-        Framework::Networking::Replication::NetworkEntity *GetInterestDependency() override {
-            return riderNetworkId != 0 ? ResolveSibling(riderNetworkId) : nullptr;
+        uint64_t GetInterestDependency() override {
+            return riderNetworkId;
         }
 
         /**

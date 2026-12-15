@@ -1237,7 +1237,7 @@ namespace KCDC::Features::Horse {
             return;
         }
 
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -1317,7 +1317,7 @@ namespace KCDC::Features::Horse {
             return;
         }
 
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }

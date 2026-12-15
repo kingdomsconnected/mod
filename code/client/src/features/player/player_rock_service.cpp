@@ -23,7 +23,7 @@ namespace KCDC::Features::Player {
     }
 
     void PlayerRockService::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -36,7 +36,7 @@ namespace KCDC::Features::Player {
             return;
         }
         const SDK::EntityId localActorId = KCDC::Common::LocalActorEntityId();
-        auto *net                        = Framework::CoreModules::GetNetworkPeer();
+        auto *net                        = KCDC::Common::GetNetworkClient();
         const auto *local                = KCDC::Features::Player::Human::FindCapturedLocal();
         if (localActorId == 0 || projectile->GetOwnerEntityId() != localActorId || net == nullptr || local == nullptr) {
             return;

@@ -10,6 +10,7 @@
 #include <logging/logger.h>
 #include <networking/network_client.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 #include <mafianet/get_time.h>
 
@@ -59,7 +60,7 @@ namespace KCDC::Features::World {
         // once. More than one means the two peers disagree about the protocol.
         World *world   = nullptr;
         unsigned count = 0;
-        replication->ForEach<World>([&](World *entry) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<World>([&](World *entry) {
             world = entry;
             ++count;
         });
@@ -87,7 +88,7 @@ namespace KCDC::Features::World {
 
     void WorldService::Reset() {
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<World>([](World *world) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<World>([](World *world) {
                 world->ReleaseNative(true);
             });
         }

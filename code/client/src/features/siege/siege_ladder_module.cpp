@@ -13,6 +13,7 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 #include <cmath>
 #include <string>
@@ -55,7 +56,7 @@ namespace KCDC::Features::Siege {
     }
 
     void SiegeLadderModule::SendUse(std::uint64_t ladderNetworkId, Shared::RPC::SiegeLadderAction action) {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -91,7 +92,7 @@ namespace KCDC::Features::Siege {
         if (auto *replication = Framework::CoreModules::GetReplication()) {
             const glm::vec3 from = body != nullptr ? KCDC::Common::ToGlm(body->GetWorldPos()) : glm::vec3(0.0F);
             float best           = 1e9F;
-            replication->ForEach<SiegeLadder>([&](SiegeLadder *ladder) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<SiegeLadder>([&](SiegeLadder *ladder) {
                 bool atTop = false;
                 if (body != nullptr && !climbing && ladder->usable && ladder->GetEntityId() != 0) {
                     if (ladder->state == Shared::Entities::SiegeLadderState::Standing) {
@@ -149,7 +150,7 @@ namespace KCDC::Features::Siege {
     void SiegeLadderModule::Update() {
         if (_nativeContextLost.exchange(false)) {
             if (auto *replication = Framework::CoreModules::GetReplication()) {
-                replication->ForEach<SiegeLadder>([](SiegeLadder *ladder) {
+                Framework::Networking::Replication::ClientEntities(*replication).ForEach<SiegeLadder>([](SiegeLadder *ladder) {
                     ladder->Unbind();
                 });
             }
@@ -160,7 +161,7 @@ namespace KCDC::Features::Siege {
         const bool serverClockKnown = KCDC::Common::ServerClockDifferential(offset);
 
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<SiegeLadder>([&](SiegeLadder *ladder) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<SiegeLadder>([&](SiegeLadder *ladder) {
                 ladder->Frame(now, offset, serverClockKnown);
             });
         }

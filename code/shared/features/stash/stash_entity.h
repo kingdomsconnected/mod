@@ -105,8 +105,8 @@ namespace KCDC::Shared::Entities {
          */
         std::string model;
 
-        Framework::Networking::Replication::NetworkEntity *GetInterestDependency() override {
-            return contentsNetworkId != 0 ? ResolveSibling(contentsNetworkId) : nullptr;
+        uint64_t GetInterestDependency() override {
+            return contentsNetworkId;
         }
 
         void OnSerializeConstruction(Framework::Networking::Replication::FieldSerializer &fields) override {

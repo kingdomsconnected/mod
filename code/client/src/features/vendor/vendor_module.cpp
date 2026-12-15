@@ -24,6 +24,7 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 #include <algorithm>
 #include <iterator>
@@ -162,7 +163,7 @@ namespace KCDC::Features::Vendor {
             }
         }
 
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net != nullptr && basket.IsSane()) {
             net->BroadcastRPC(basket, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
             Framework::Logging::GetLogger(kLogger)->debug("Sent a basket of {} line(s) for session {}", basket.lines.size(), _sessionId);
@@ -249,7 +250,7 @@ namespace KCDC::Features::Vendor {
         SDK::wh::rpgmodule::C_Soul *keeper = nullptr;
         if (_npcNetworkId != 0) {
             auto *replication = Framework::CoreModules::GetReplication();
-            auto *npc         = replication != nullptr ? replication->GetEntity<Npc::Npc>(_npcNetworkId) : nullptr;
+            auto *npc         = replication != nullptr ? Framework::Networking::Replication::ClientEntities(*replication).GetEntity<Npc::Npc>(_npcNetworkId) : nullptr;
             auto *actor       = npc != nullptr ? npc->ResolveActor() : nullptr;
             keeper            = actor != nullptr ? actor->GetSoul() : nullptr;
         }
@@ -295,7 +296,7 @@ namespace KCDC::Features::Vendor {
         // that ended with the connection has nobody left to tell.
         const bool report = cause == CloseCause::Player || cause == CloseCause::Failed || cause == CloseCause::LevelChange;
         if (report && _sessionId != 0) {
-            if (auto *net = Framework::CoreModules::GetNetworkPeer()) {
+            if (auto *net = KCDC::Common::GetNetworkClient()) {
                 Shared::RPC::VendorClose message;
                 message.sessionId = _sessionId;
                 message.reason    = static_cast<std::uint8_t>(cause == CloseCause::Player ? Shared::RPC::VendorCloseReason::Closed : Shared::RPC::VendorCloseReason::Unavailable);
@@ -410,7 +411,7 @@ namespace KCDC::Features::Vendor {
     }
 
     void VendorModule::InstallRPCs() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }

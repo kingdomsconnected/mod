@@ -15,6 +15,7 @@
 
 #include <core_modules.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 #include <mafianet/get_time.h>
 
@@ -44,11 +45,13 @@ namespace KCDC::Scripting {
     std::unique_ptr<v8pp::class_<LocalPlayer>> LocalPlayer::_class;
 
     Shared::Entities::HumanEntity *Player::ResolveHuman() const {
-        return Framework::Networking::Replication::CheckedEntityCast<Shared::Entities::HumanEntity>(Resolve());
+        auto *replication = Framework::CoreModules::GetReplication();
+        return replication != nullptr ? Framework::Networking::Replication::ClientEntities(*replication).GetEntity<Shared::Entities::HumanEntity>(GetId()) : nullptr;
     }
 
     KCDC::Features::Player::Human *Player::ResolveReplica() const {
-        return Framework::Networking::Replication::CheckedEntityCast<KCDC::Features::Player::Human>(Resolve());
+        auto *replication = Framework::CoreModules::GetReplication();
+        return replication != nullptr ? Framework::Networking::Replication::ClientEntities(*replication).GetEntity<KCDC::Features::Player::Human>(GetId()) : nullptr;
     }
 
     bool Player::IsLocal() const {

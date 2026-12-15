@@ -15,6 +15,7 @@
 #include <core_modules.h>
 #include <logging/logger.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 #include <mafianet/get_time.h>
 
@@ -42,7 +43,7 @@ namespace KCDC::Features::Door {
 
     void GateService::Reset() {
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Gate>([](Gate *gate) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<Gate>([](Gate *gate) {
                 gate->Unbind(true);
             });
         }
@@ -90,7 +91,7 @@ namespace KCDC::Features::Door {
         // Every native pointer a replica held belonged to that world too, so
         // none may be touched again.
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Gate>([](Gate *gate) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<Gate>([](Gate *gate) {
                 gate->Unbind();
             });
         }
@@ -107,7 +108,7 @@ namespace KCDC::Features::Door {
         // also holds, never. A copy left out is kept unbound, so it binds the
         // gate again once it is the one shown.
         const std::uint32_t world = KCDC::Core::gApplication->GetPlayerInventoryService().SyncedWorld().value_or(MafiaNet::VIRTUAL_WORLD_GLOBAL);
-        replication->ForEach<Gate>([this, world](Gate *gate) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Gate>([this, world](Gate *gate) {
             const int rank = Shared::Game::WorldCopyRank(gate->copyWorld, world);
             if (gate->gateGuid == 0 || rank == 0) {
                 gate->Unbind();

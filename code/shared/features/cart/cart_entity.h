@@ -170,8 +170,8 @@ namespace KCDC::Shared::Entities {
         }
 
         /** A cart in view brings its driver with it. */
-        Framework::Networking::Replication::NetworkEntity *GetInterestDependency() override {
-            return Driver() != 0 ? ResolveSibling(Driver()) : nullptr;
+        uint64_t GetInterestDependency() override {
+            return Driver();
         }
 
         // --- Wire -------------------------------------------------------------

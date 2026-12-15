@@ -21,6 +21,7 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 #include <mafianet/get_time.h>
 
@@ -129,7 +130,7 @@ namespace KCDC::Features::Cart {
         const bool localInCart                    = localEntityId != 0 && ReadStay(localEntityId, localStay);
         const Shared::Game::CartControls controls = ReadControls();
 
-        replication->ForEach<Cart>([&](Cart *cart) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Cart>([&](Cart *cart) {
             const bool driving = localInCart && localNetworkId != 0 && cart->Driver() == localNetworkId && localStay.cartEntityId == cart->GetSeatEntityId(Shared::Entities::CartEntity::kSeatDriver) && IsSeatedState(localStay.state);
             cart->Frame(controls, driving, frameTime);
         });
@@ -277,7 +278,7 @@ namespace KCDC::Features::Cart {
     void CartService::PublishCarts() {
         std::vector<const SDK::wh::entitymodule::C_Cart *> carts;
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Cart>([&](Cart *cart) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<Cart>([&](Cart *cart) {
                 cart->CollectNativeCarts(carts);
             });
         }
@@ -443,7 +444,7 @@ namespace KCDC::Features::Cart {
     }
 
     void CartService::SendSeatRequest(std::uint64_t cartNetworkId, Shared::RPC::CartSeatRequest::Kind kind, std::uint8_t seat) {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -468,7 +469,7 @@ namespace KCDC::Features::Cart {
         Cart *assigned   = nullptr;
         std::size_t seat = Shared::Entities::CartEntity::kSeatCount;
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Cart>([&](Cart *cart) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<Cart>([&](Cart *cart) {
                 const std::size_t at = cart->SeatOf(localNetworkId);
                 if (assigned == nullptr && at < Shared::Entities::CartEntity::kSeatCount) {
                     assigned = cart;
@@ -714,7 +715,7 @@ namespace KCDC::Features::Cart {
         std::unordered_map<SDK::EntityId, Wanted> wanted;
         std::vector<SDK::EntityId> modCartEntities;
 
-        replication->ForEach<Cart>([&](Cart *cart) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<Cart>([&](Cart *cart) {
             if (cart->GetCart() == nullptr) {
                 return;
             }

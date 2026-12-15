@@ -20,6 +20,7 @@
 #include <logging/logger.h>
 #include <mafianet/get_time.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 #include <glm/gtc/quaternion.hpp>
 #include <cmath>
@@ -154,7 +155,7 @@ namespace KCDC::Features::Player {
         // Handed over outside the lock: placing a tool calls into the engine.
         auto *replication = !toolEvents.empty() ? Framework::CoreModules::GetReplication() : nullptr;
         if (replication != nullptr) {
-            replication->ForEach<KCDC::Features::Player::Human>([&](KCDC::Features::Player::Human *human) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Player::Human>([&](KCDC::Features::Player::Human *human) {
                 if (human->IsOwner()) {
                     return;
                 }
@@ -455,7 +456,7 @@ namespace KCDC::Features::Player {
         // one replayed here on somebody else's dog came back through the hook.
         auto *replication = Framework::CoreModules::GetReplication();
         if (replication != nullptr) {
-            replication->ForEach<KCDC::Features::Dog::Dog>([&](KCDC::Features::Dog::Dog *dog) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Dog::Dog>([&](KCDC::Features::Dog::Dog *dog) {
                 if (dog->IsOwner() && dog->GetEntityId() == dogEntityId) {
                     taken->partner = dog->GetNetworkID();
                 }
@@ -1473,7 +1474,7 @@ namespace KCDC::Features::Player {
         // copy of that dog that plays it, with this body as the partner.
         KCDC::Features::Dog::Dog *dog = nullptr;
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<KCDC::Features::Dog::Dog>([&](KCDC::Features::Dog::Dog *candidate) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Dog::Dog>([&](KCDC::Features::Dog::Dog *candidate) {
                 if (candidate->GetNetworkID() == bodyAction.partner) {
                     dog = candidate;
                 }

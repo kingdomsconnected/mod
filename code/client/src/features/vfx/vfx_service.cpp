@@ -29,6 +29,7 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/client_entities.h>
 
 namespace KCDC::Features::Vfx {
     namespace {
@@ -154,7 +155,7 @@ namespace KCDC::Features::Vfx {
     } // namespace
 
     void VfxService::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
         }
@@ -466,7 +467,7 @@ namespace KCDC::Features::Vfx {
 
         // The replicas are still here and still want their effects.
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<KCDC::Features::Vfx::Vfx>([](KCDC::Features::Vfx::Vfx *vfx) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Vfx::Vfx>([](KCDC::Features::Vfx::Vfx *vfx) {
                 vfx->Unbind();
             });
         }
@@ -528,7 +529,7 @@ namespace KCDC::Features::Vfx {
             return;
         }
 
-        replication->ForEach<KCDC::Features::Vfx::Vfx>([](KCDC::Features::Vfx::Vfx *vfx) {
+        Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Vfx::Vfx>([](KCDC::Features::Vfx::Vfx *vfx) {
             vfx->Frame();
         });
     }

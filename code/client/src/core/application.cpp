@@ -1,4 +1,5 @@
 #include "application.h"
+#include "common/module_support.h"
 #include "features/player/player_rock_service.h"
 
 #include "crash_context.h"
@@ -90,7 +91,7 @@ namespace KCDC::Core {
         KCDC::Features::Player::PlayerService::Install();
         KCDC::Features::Player::PlayerInventoryService::Install();
         KCDC::Features::UI::UiService::Install();
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::SetWorldBuilderAccess>([this](const KCDC::Shared::RPC::SetWorldBuilderAccess &access, MafiaNet::Packet *) {
+        KCDC::Common::GetNetworkClient()->RegisterRPC<KCDC::Shared::RPC::SetWorldBuilderAccess>([this](const KCDC::Shared::RPC::SetWorldBuilderAccess &access, MafiaNet::Packet *) {
             if (access.IsSane()) {
                 _worldBuilderAccess = access.enabled;
                 if (!access.enabled) {
@@ -98,18 +99,18 @@ namespace KCDC::Core {
                 }
             }
         });
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::AlchemyResponse>([this](const KCDC::Shared::RPC::AlchemyResponse &response, MafiaNet::Packet *) {
+        KCDC::Common::GetNetworkClient()->RegisterRPC<KCDC::Shared::RPC::AlchemyResponse>([this](const KCDC::Shared::RPC::AlchemyResponse &response, MafiaNet::Packet *) {
             if (response.valid) {
                 _alchemyService.OnServerResponse(response.body);
             }
         });
         KCDC::Features::Crafting::CustomRecipeModule::Install();
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::SmithingVerdict>([this](const KCDC::Shared::RPC::SmithingVerdict &verdict, MafiaNet::Packet *) {
+        KCDC::Common::GetNetworkClient()->RegisterRPC<KCDC::Shared::RPC::SmithingVerdict>([this](const KCDC::Shared::RPC::SmithingVerdict &verdict, MafiaNet::Packet *) {
             if (verdict.IsSane()) {
                 _smithingService.OnVerdict(verdict);
             }
         });
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::SmithingClosed>([this](const KCDC::Shared::RPC::SmithingClosed &closed, MafiaNet::Packet *) {
+        KCDC::Common::GetNetworkClient()->RegisterRPC<KCDC::Shared::RPC::SmithingClosed>([this](const KCDC::Shared::RPC::SmithingClosed &closed, MafiaNet::Packet *) {
             if (closed.IsSane()) {
                 _smithingService.OnClosed(closed);
             }
