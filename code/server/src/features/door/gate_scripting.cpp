@@ -42,20 +42,25 @@ namespace KCDC::Scripting {
             v8::HandleScope handleScope(isolate);
             v8::Local<v8::Context> context = isolate->GetCurrentContext();
 
-            auto *self = Self(info);
-            auto *gate = self != nullptr ? self->ResolveGate() : nullptr;
-            if (gate == nullptr) {
-                isolate->ThrowError(v8pp::to_v8(isolate, "gate.toggle: this gate is no longer on the server"));
-                return;
-            }
-
             // Anything but a boolean is not a direction, and means the same as none.
             std::optional<bool> direction;
             if (info.Length() >= 1 && info[0]->IsBoolean()) {
                 direction = info[0]->BooleanValue(isolate);
             }
 
-            const KCDC::Features::Door::GateService::ToggleResult result = ResolveGates().Toggle(*gate, direction);
+            auto *self = Self(info);
+            std::optional<KCDC::Features::Door::GateService::ToggleResult> toggled;
+            if (self != nullptr) {
+                const Framework::Networking::Replication::Ref<Shared::Entities::GateEntity> gate = self->ResolveGate();
+                if (gate) {
+                    toggled = ResolveGates().Toggle(*gate, direction);
+                }
+            }
+            if (!toggled.has_value()) {
+                isolate->ThrowError(v8pp::to_v8(isolate, "gate.toggle: this gate is no longer on the server"));
+                return;
+            }
+            const KCDC::Features::Door::GateService::ToggleResult &result = *toggled;
 
             v8::Local<v8::Object> answer = v8::Object::New(isolate);
             answer->Set(context, v8pp::to_v8(isolate, "accepted"), v8pp::to_v8(isolate, result.accepted)).Check();
@@ -73,8 +78,8 @@ namespace KCDC::Scripting {
             v8::Local<v8::Array> gates     = v8::Array::New(isolate);
 
             std::uint32_t index = 0;
-            for (auto *gate : ResolveGates().Collect(std::nullopt)) {
-                gates->Set(context, index++, WrapGate(isolate, gate->GetNetworkID())).Check();
+            for (const std::uint64_t gate : ResolveGates().Collect(std::nullopt)) {
+                gates->Set(context, index++, WrapGate(isolate, gate)).Check();
             }
 
             info.GetReturnValue().Set(gates);
@@ -109,8 +114,8 @@ namespace KCDC::Scripting {
                 return;
             }
 
-            Shared::Entities::GateEntity *gate = ResolveGates().Resolve(guid, WorldArg(info, 1));
-            info.GetReturnValue().Set(gate != nullptr ? WrapGate(isolate, gate->GetNetworkID()) : v8::Local<v8::Value>(v8::Null(isolate)));
+            const std::uint64_t gate = ResolveGates().Resolve(guid, WorldArg(info, 1));
+            info.GetReturnValue().Set(gate != 0 ? WrapGate(isolate, gate) : v8::Local<v8::Value>(v8::Null(isolate)));
         }
 
         // JS: Gate.nearest(position, radius, virtualWorld) -> Gate | null
@@ -127,28 +132,31 @@ namespace KCDC::Scripting {
             const glm::vec3 position = v8pp::convert<glm::vec3>::from_v8(isolate, info[0]);
             const float radius       = static_cast<float>(v8pp::from_v8<double>(isolate, info[1]));
 
-            Shared::Entities::GateEntity *gate = ResolveGates().Nearest(position, WorldArg(info, 2), radius);
-            info.GetReturnValue().Set(gate != nullptr ? WrapGate(isolate, gate->GetNetworkID()) : v8::Local<v8::Value>(v8::Null(isolate)));
+            const std::uint64_t gate = ResolveGates().Nearest(position, WorldArg(info, 2), radius);
+            info.GetReturnValue().Set(gate != 0 ? WrapGate(isolate, gate) : v8::Local<v8::Value>(v8::Null(isolate)));
         }
     } // namespace
 
-    Shared::Entities::GateEntity *Gate::ResolveGate() const {
-        return dynamic_cast<Shared::Entities::GateEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::GateEntity> Gate::ResolveGate() const {
+        return ResolveAs<Shared::Entities::GateEntity>();
     }
 
     std::string Gate::GetGuid() const {
-        auto *gate = ResolveGate();
-        return FormatLevelGuid(gate != nullptr ? gate->gateGuid : 0);
+        std::uint64_t gateGuid = 0;
+        if (const auto gate = ResolveGate()) {
+            gateGuid = gate->gateGuid;
+        }
+        return FormatLevelGuid(gateGuid);
     }
 
     std::string Gate::GetKind() const {
-        auto *gate = ResolveGate();
-        return gate != nullptr ? KCDC::Features::Door::GateService::Name(*gate) : std::string();
+        const auto gate = ResolveGate();
+        return gate ? KCDC::Features::Door::GateService::Name(*gate) : std::string();
     }
 
     std::string Gate::GetCycle() const {
-        auto *gate = ResolveGate();
-        if (gate == nullptr) {
+        const auto gate = ResolveGate();
+        if (!gate) {
             return std::string();
         }
         switch (gate->state) {
@@ -161,23 +169,23 @@ namespace KCDC::Scripting {
     }
 
     float Gate::GetOpenness() const {
-        auto *gate = ResolveGate();
-        return gate != nullptr ? KCDC::Features::Door::GateService::Openness(*gate) : 0.0F;
+        const auto gate = ResolveGate();
+        return gate ? KCDC::Features::Door::GateService::Openness(*gate) : 0.0F;
     }
 
     bool Gate::IsMoving() const {
-        auto *gate = ResolveGate();
-        return gate != nullptr && Shared::Entities::IsGateMoving(gate->state);
+        const auto gate = ResolveGate();
+        return gate && Shared::Entities::IsGateMoving(gate->state);
     }
 
     float Gate::GetOpenDuration() const {
-        auto *gate = ResolveGate();
-        return gate != nullptr ? static_cast<float>(gate->Asset().openDurationMs) / 1000.0F : 0.0F;
+        const auto gate = ResolveGate();
+        return gate ? static_cast<float>(gate->Asset().openDurationMs) / 1000.0F : 0.0F;
     }
 
     float Gate::GetCloseDuration() const {
-        auto *gate = ResolveGate();
-        return gate != nullptr ? static_cast<float>(gate->Asset().closeDurationMs) / 1000.0F : 0.0F;
+        const auto gate = ResolveGate();
+        return gate ? static_cast<float>(gate->Asset().closeDurationMs) / 1000.0F : 0.0F;
     }
 
     std::string Gate::ToString() const {

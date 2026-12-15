@@ -1,5 +1,6 @@
 #pragma once
 
+#include <networking/replication/world.h>
 #include <unordered_map>
 
 #include "shared/features/marker/marker_entity.h"
@@ -21,8 +22,8 @@ namespace KCDC::Scripting {
       public:
         Marker(std::uint64_t networkId): Framework::Scripting::Builtins::Entity(networkId) {}
 
-        // The live marker, or nullptr once it has been removed.
-        Shared::Entities::MarkerEntity *ResolveMarker() const;
+        // A write handle on the live marker, empty once it has been removed.
+        Framework::Networking::Replication::Ref<Shared::Entities::MarkerEntity> ResolveMarker() const;
 
         // Empty when this build's catalog does not have the marker's row.
         std::string GetMaterial() const;

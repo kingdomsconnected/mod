@@ -26,11 +26,18 @@ namespace KCDC::Features::LevelEdit {
             ++_revision;
         }
 
-        // The live edit that takes the level entity `guid` out of `virtualWorld`, or out of the global world, which every world sees; null while nothing does.
-        Shared::Entities::LevelEditEntity *RemovalOf(std::uint64_t guid, std::uint32_t virtualWorld) const;
+        // One live entity edit that takes a level entity out of the world, as `Removals` lists it: read under the edit's lock, kept as plain values.
+        struct Removal {
+            std::uint64_t networkId     = 0;
+            std::uint64_t guid          = 0;
+            std::uint32_t virtualWorld  = 0;
+        };
 
-        // Every live entity edit that takes an entity out of the world, for a service catching up after `Revision` moved.
-        std::vector<Shared::Entities::LevelEditEntity *> Removals() const;
+        // The network id of the live edit that takes the level entity `guid` out of `virtualWorld`, or out of the global world, which every world sees; 0 while nothing does. Reads each candidate edit in turn: call with no handle held.
+        std::uint64_t RemovalOf(std::uint64_t guid, std::uint32_t virtualWorld) const;
+
+        // Every live entity edit that takes an entity out of the world, for a service catching up after `Revision` moved. Reads each edit in turn: call with no handle held.
+        std::vector<Removal> Removals() const;
 
         // Bumped by every change LevelEdits makes, so a poller knows when to look again.
         std::uint64_t Revision() const {

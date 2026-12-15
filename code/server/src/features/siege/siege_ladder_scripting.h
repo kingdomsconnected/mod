@@ -2,6 +2,7 @@
 
 #include "shared/features/siege/siege_ladder_entity.h"
 
+#include <networking/replication/world.h>
 #include <scripting/builtins/entity.h>
 
 #include <v8.h>
@@ -20,8 +21,8 @@ namespace KCDC::Scripting {
       public:
         SiegeLadder(std::uint64_t networkId): Framework::Scripting::Builtins::Entity(networkId) {}
 
-        // The live ladder, or nullptr once it has been destroyed.
-        Shared::Entities::SiegeLadderEntity *ResolveLadder() const;
+        // A write handle on the live ladder, empty once it has been destroyed.
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeLadderEntity> ResolveLadder() const;
 
         // `siege`, `tall`, `short` or `low`.
         std::string GetKind() const;

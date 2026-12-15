@@ -29,7 +29,7 @@ namespace KCDC::Scripting {
         // JS: stonePile.destroy()
         void JS_Destroy(const v8::FunctionCallbackInfo<v8::Value> &info) {
             if (auto *self = Self(info)) {
-                KCDC::Features::Siege::StonePileService::Get().Destroy(self->ResolvePile());
+                KCDC::Features::Siege::StonePileService::Get().Destroy(self->GetId());
             }
         }
 
@@ -46,12 +46,12 @@ namespace KCDC::Scripting {
             const glm::quat rotation                    = info.Length() >= 2 ? ParseRotationArg(isolate, info[1], glm::quat(1.0F, 0.0F, 0.0F, 0.0F)) : glm::quat(1.0F, 0.0F, 0.0F, 0.0F);
             const MafiaNet::VirtualWorldId virtualWorld = VirtualWorldArg(info, 2).value_or(MafiaNet::VIRTUAL_WORLD_GLOBAL);
 
-            auto *pile = KCDC::Features::Siege::StonePileService::Get().Spawn(position, rotation, virtualWorld);
-            if (pile == nullptr) {
+            const std::uint64_t pileNetworkId = KCDC::Features::Siege::StonePileService::Get().Spawn(position, rotation, virtualWorld);
+            if (pileNetworkId == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "StonePile.spawn: failed to create entity"));
                 return;
             }
-            info.GetReturnValue().Set(WrapStonePile(isolate, pile->GetNetworkID()));
+            info.GetReturnValue().Set(WrapStonePile(isolate, pileNetworkId));
         }
 
         // JS: StonePile.all(virtualWorld?) -> StonePile[]
@@ -61,8 +61,8 @@ namespace KCDC::Scripting {
             v8::Local<v8::Context> context = isolate->GetCurrentContext();
             v8::Local<v8::Array> piles     = v8::Array::New(isolate);
             std::uint32_t index            = 0;
-            for (auto *pile : KCDC::Features::Siege::StonePileService::Collect(VirtualWorldArg(info, 0))) {
-                piles->Set(context, index++, WrapStonePile(isolate, pile->GetNetworkID())).Check();
+            for (const std::uint64_t pileNetworkId : KCDC::Features::Siege::StonePileService::Collect(VirtualWorldArg(info, 0))) {
+                piles->Set(context, index++, WrapStonePile(isolate, pileNetworkId)).Check();
             }
             info.GetReturnValue().Set(piles);
         }
@@ -92,52 +92,52 @@ namespace KCDC::Scripting {
         }
     } // namespace
 
-    Shared::Entities::StonePileEntity *StonePile::ResolvePile() const {
-        return dynamic_cast<Shared::Entities::StonePileEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::StonePileEntity> StonePile::ResolvePile() const {
+        return ResolveAs<Shared::Entities::StonePileEntity>();
     }
 
     std::int32_t StonePile::GetStones() const {
-        auto *pile = ResolvePile();
-        return pile != nullptr ? pile->stones : 0;
+        Framework::Networking::Replication::Ref<Shared::Entities::StonePileEntity> pile = ResolvePile();
+        return pile ? pile->stones : 0;
     }
 
     void StonePile::SetStones(std::int32_t stones) {
-        if (auto *pile = ResolvePile()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::StonePileEntity> pile = ResolvePile()) {
             pile->stones = stones < 0 ? Shared::Entities::StonePileEntity::kUnlimitedStones : stones;
         }
     }
 
     bool StonePile::IsUsable() const {
-        auto *pile = ResolvePile();
-        return pile != nullptr && pile->usable;
+        Framework::Networking::Replication::Ref<Shared::Entities::StonePileEntity> pile = ResolvePile();
+        return pile && pile->usable;
     }
 
     void StonePile::SetUsable(bool usable) {
-        if (auto *pile = ResolvePile()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::StonePileEntity> pile = ResolvePile()) {
             pile->usable = usable;
         }
     }
 
     float StonePile::GetDamage() const {
-        auto *pile = ResolvePile();
-        return pile != nullptr ? pile->damage : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::StonePileEntity> pile = ResolvePile();
+        return pile ? pile->damage : 0.0F;
     }
 
     void StonePile::SetDamage(float damage) {
-        auto *pile = ResolvePile();
-        if (pile != nullptr && std::isfinite(damage)) {
+        Framework::Networking::Replication::Ref<Shared::Entities::StonePileEntity> pile = ResolvePile();
+        if (pile && std::isfinite(damage)) {
             pile->damage = std::clamp(damage, 0.0F, Shared::Entities::StonePileEntity::kMaxDamage);
         }
     }
 
     float StonePile::GetDamageRadius() const {
-        auto *pile = ResolvePile();
-        return pile != nullptr ? pile->damageRadius : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::StonePileEntity> pile = ResolvePile();
+        return pile ? pile->damageRadius : 0.0F;
     }
 
     void StonePile::SetDamageRadius(float radius) {
-        auto *pile = ResolvePile();
-        if (pile != nullptr && std::isfinite(radius)) {
+        Framework::Networking::Replication::Ref<Shared::Entities::StonePileEntity> pile = ResolvePile();
+        if (pile && std::isfinite(radius)) {
             pile->damageRadius = std::clamp(radius, 0.0F, Shared::Entities::StonePileEntity::kMaxDamageRadius);
         }
     }

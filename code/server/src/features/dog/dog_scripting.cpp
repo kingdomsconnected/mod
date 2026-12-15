@@ -3,6 +3,7 @@
 #include "shared/scripting/rotation_arg.h"
 #include "core/scripting/script_context.h"
 #include "core/scripting/wrap.h"
+#include "core/tick_rpc.h"
 
 #include "features/dog/dog_verbs.h"
 
@@ -39,7 +40,7 @@ namespace KCDC::Scripting {
         // JS: dog.destroy()
         void JS_Destroy(const v8::FunctionCallbackInfo<v8::Value> &info) {
             if (auto *self = Self(info)) {
-                KCDC::Features::Dog::Dogs::Destroy(self->ResolveDog());
+                KCDC::Features::Dog::Dogs::Destroy(self->GetId());
             }
         }
 
@@ -57,7 +58,7 @@ namespace KCDC::Scripting {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Dog.giveTo: expected (player | null)"));
                 return;
             }
-            if (!KCDC::Features::Dog::Dogs::SetOwner(self->ResolveDog(), player != nullptr ? player->GetId() : 0)) {
+            if (!KCDC::Features::Dog::Dogs::SetOwner(self->GetId(), player != nullptr ? player->GetId() : 0)) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Dog.giveTo: not a connected player"));
             }
         }
@@ -74,10 +75,12 @@ namespace KCDC::Scripting {
             }
 
             // Spawned on its owner unless the caller says otherwise: a dog belongs beside the player it is given to, and the server has no engine to place it anywhere smarter.
-            auto *replication = Framework::CoreModules::GetReplication();
-            auto *ownerBody   = replication != nullptr ? replication->GetEntity<Shared::Entities::HumanEntity>(owner->GetId()) : nullptr;
-
-            glm::vec3 position = ownerBody != nullptr ? ownerBody->position : glm::vec3(0.0F);
+            glm::vec3 position(0.0F);
+            if (Framework::CoreModules::GetReplication() != nullptr) {
+                if (auto ownerBody = KCDC::Core::EntityWorld().Read<Shared::Entities::HumanEntity>(owner->GetId())) {
+                    position = ownerBody->position;
+                }
+            }
             glm::quat rotation {1.0F, 0.0F, 0.0F, 0.0F};
             std::string soulGuid;
             std::string name;
@@ -96,13 +99,13 @@ namespace KCDC::Scripting {
                 name = v8pp::from_v8<std::string>(isolate, info[4]);
             }
 
-            auto *dog = KCDC::Features::Dog::Dogs::Spawn(soulGuid, owner->GetId(), position, rotation, name);
-            if (dog == nullptr) {
+            const std::uint64_t dogNetworkId = KCDC::Features::Dog::Dogs::Spawn(soulGuid, owner->GetId(), position, rotation, name);
+            if (dogNetworkId == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Dog.spawn: failed to create entity"));
                 return;
             }
 
-            info.GetReturnValue().Set(WrapDog(isolate, dog->GetNetworkID()));
+            info.GetReturnValue().Set(WrapDog(isolate, dogNetworkId));
         }
 
         // JS: Dog.all() -> Dog[]
@@ -113,10 +116,11 @@ namespace KCDC::Scripting {
             v8::Local<v8::Array> dogs      = v8::Array::New(isolate);
 
             std::uint32_t index = 0;
-            if (auto *replication = Framework::CoreModules::GetReplication()) {
-                replication->ForEach<Shared::Entities::DogEntity>([&](Shared::Entities::DogEntity *dog) {
-                    dogs->Set(context, index++, WrapDog(isolate, dog->GetNetworkID())).Check();
-                });
+            if (Framework::CoreModules::GetReplication() != nullptr) {
+                // Ids only, read without a lock: wrapping one asks the world for nothing.
+                for (const std::uint64_t dogNetworkId : KCDC::Core::EntityWorld().IdsOf<Shared::Entities::DogEntity>()) {
+                    dogs->Set(context, index++, WrapDog(isolate, dogNetworkId)).Check();
+                }
             }
 
             info.GetReturnValue().Set(dogs);
@@ -137,27 +141,29 @@ namespace KCDC::Scripting {
         }
     } // namespace
 
-    Shared::Entities::DogEntity *Dog::ResolveDog() const {
-        return dynamic_cast<Shared::Entities::DogEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::DogEntity> Dog::ResolveDog() const {
+        return ResolveAs<Shared::Entities::DogEntity>();
     }
 
     std::string Dog::GetSoul() const {
-        auto *dog = ResolveDog();
-        return dog != nullptr ? dog->soulGuid : std::string();
+        auto dog = ResolveDog();
+        return dog ? dog->soulGuid : std::string();
     }
 
     std::string Dog::GetName() const {
-        auto *dog = ResolveDog();
-        return dog != nullptr ? dog->name : std::string();
+        auto dog = ResolveDog();
+        return dog ? dog->name : std::string();
     }
 
     void Dog::SetName(const std::string &name) {
-        KCDC::Features::Dog::Dogs::Rename(ResolveDog(), name);
+        if (auto dog = ResolveDog()) {
+            KCDC::Features::Dog::Dogs::Rename(&*dog, name);
+        }
     }
 
     std::uint64_t Dog::GetOwnerId() const {
-        auto *dog = ResolveDog();
-        return dog != nullptr ? dog->ownerNetworkId : 0;
+        auto dog = ResolveDog();
+        return dog ? dog->ownerNetworkId : 0;
     }
 
     v8::Local<v8::Value> Dog::GetOwnerHandle(v8::Isolate *isolate) const {
@@ -166,19 +172,19 @@ namespace KCDC::Scripting {
     }
 
     bool Dog::GetDestroyWithOwner() const {
-        auto *dog = ResolveDog();
-        return dog == nullptr || dog->destroyWithOwner;
+        auto dog = ResolveDog();
+        return !dog || dog->destroyWithOwner;
     }
 
     void Dog::SetDestroyWithOwner(bool destroy) {
-        if (auto *dog = ResolveDog()) {
+        if (auto dog = ResolveDog()) {
             dog->destroyWithOwner = destroy;
         }
     }
 
     std::uint32_t Dog::GetMode() const {
-        auto *dog = ResolveDog();
-        return dog != nullptr ? dog->mode : 0U;
+        auto dog = ResolveDog();
+        return dog ? dog->mode : 0U;
     }
 
     void Dog::SetMode(std::uint32_t mode) {
@@ -186,17 +192,17 @@ namespace KCDC::Scripting {
         if (mode > 7U) {
             return;
         }
-        KCDC::Features::Dog::Dogs::SetMode(ResolveDog(), static_cast<std::uint8_t>(mode));
+        KCDC::Features::Dog::Dogs::SetMode(GetId(), static_cast<std::uint8_t>(mode));
     }
 
     std::uint32_t Dog::GetObjective() const {
-        auto *dog = ResolveDog();
-        return dog != nullptr ? dog->objective : Shared::Entities::DogEntity::kNoObjective;
+        auto dog = ResolveDog();
+        return dog ? dog->objective : Shared::Entities::DogEntity::kNoObjective;
     }
 
     float Dog::GetMorale() const {
-        auto *dog = ResolveDog();
-        return dog != nullptr ? dog->morale : 0.0F;
+        auto dog = ResolveDog();
+        return dog ? dog->morale : 0.0F;
     }
 
     std::string Dog::ToString() const {

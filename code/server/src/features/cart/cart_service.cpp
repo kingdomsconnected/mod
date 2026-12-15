@@ -6,11 +6,19 @@
 #include "shared/features/cart/cart_entity.h"
 #include "shared/features/cart/cart_seat.h"
 
+#include "core/tick_rpc.h"
+
+#include "shared/features/player/player_entity.h"
+
 #include <core_modules.h>
-#include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
+#include <networking/sender.h>
 
 #include <glm/glm.hpp>
+
+#include <cstdint>
+#include <optional>
 
 namespace KCDC::Features::Cart {
     namespace {
@@ -55,8 +63,7 @@ namespace KCDC::Features::Cart {
     }
 
     void CartService::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
-        if (net == nullptr) {
+        if (KCDC::Core::GetNetworkServer() == nullptr) {
             return;
         }
 
@@ -66,43 +73,60 @@ namespace KCDC::Features::Cart {
         // stands. A climb report names the seat it is about, and
         // counts only while the player still sits there -- one in flight when
         // a script moved them must not climb the copies of the seat they left.
-        net->RegisterRPC<Shared::RPC::CartSeatRequest>([this](const Shared::RPC::CartSeatRequest &msg, MafiaNet::Packet *packet) {
-            auto *player = KCDC::Features::Player::Players::FromPacket(packet);
-            auto *cart   = Carts::Find(msg.cartNetworkId);
-            if (!msg.IsSane() || player == nullptr || cart == nullptr) {
+        KCDC::Core::RegisterTickRPC<Shared::RPC::CartSeatRequest>([this](const Shared::RPC::CartSeatRequest &msg, Framework::Networking::Sender sender) {
+            const std::uint64_t playerNetworkId = sender.Avatar();
+            if (!msg.IsSane() || playerNetworkId == 0 || Carts::Find(msg.cartNetworkId) == 0) {
                 return;
             }
 
             const auto kind = static_cast<Shared::RPC::CartSeatRequest::Kind>(msg.kind);
             switch (kind) {
-            case Shared::RPC::CartSeatRequest::Kind::Leave:
-                if (cart->SeatOf(player->GetNetworkID()) < Shared::Entities::CartEntity::kSeatCount) {
-                    Carts::Unseat(player->GetNetworkID());
+            case Shared::RPC::CartSeatRequest::Kind::Leave: {
+                bool seated = false;
+                {
+                    auto [cart, player] = KCDC::Core::EntityWorld().Read<Shared::Entities::CartEntity, Shared::Entities::HumanEntity>(msg.cartNetworkId, playerNetworkId);
+                    seated              = cart && player && cart->SeatOf(playerNetworkId) < Shared::Entities::CartEntity::kSeatCount;
+                }
+                // Unseat walks the carts: after this one is let go of.
+                if (seated) {
+                    Carts::Unseat(playerNetworkId);
                 }
                 return;
+            }
             case Shared::RPC::CartSeatRequest::Kind::Boarding:
             case Shared::RPC::CartSeatRequest::Kind::Seated:
-            case Shared::RPC::CartSeatRequest::Kind::Leaving:
-                if (msg.seat < Shared::Entities::CartEntity::kSeatCount && cart->seats[msg.seat] == player->GetNetworkID()) {
-                    Carts::MarkStage(cart, msg.seat, kind);
+            case Shared::RPC::CartSeatRequest::Kind::Leaving: {
+                auto [cart, player] = KCDC::Core::EntityWorld().Write<Shared::Entities::CartEntity, Shared::Entities::HumanEntity>(msg.cartNetworkId, playerNetworkId);
+                if (cart && player && msg.seat < Shared::Entities::CartEntity::kSeatCount && cart->seats[msg.seat] == playerNetworkId) {
+                    Carts::MarkStage(&*cart, msg.seat, kind);
                 }
                 return;
+            }
             case Shared::RPC::CartSeatRequest::Kind::Front:
             case Shared::RPC::CartSeatRequest::Kind::Back: break;
             }
 
-            if (!TakeTurn(_nextSeatRequest, player->ownerGUID, kSeatRequestIntervalMs) || !MafiaNet::VirtualWorldsCanSee(cart->GetVirtualWorld(), player->GetVirtualWorld()) || glm::distance(cart->position, player->position) > kMaxBoardingDistance) {
-                return;
+            std::optional<std::uint8_t> seat;
+            {
+                auto [cart, player] = KCDC::Core::EntityWorld().Read<Shared::Entities::CartEntity, Shared::Entities::HumanEntity>(msg.cartNetworkId, playerNetworkId);
+                if (!cart || !player) {
+                    return;
+                }
+                if (!TakeTurn(_nextSeatRequest, player->ownerGUID, kSeatRequestIntervalMs) || !MafiaNet::VirtualWorldsCanSee(cart->GetVirtualWorld(), player->GetVirtualWorld()) || glm::distance(cart->position, player->position) > kMaxBoardingDistance) {
+                    return;
+                }
+                // The side they stand on, across the body's heading from the lead point.
+                const glm::vec2 ahead = Shared::Game::CartHeading(cart->bodyYaw);
+                const glm::vec2 right = glm::vec2(ahead.y, -ahead.x);
+                const bool rightSide  = glm::dot(glm::vec2(player->position) - glm::vec2(cart->position), right) >= 0.0F;
+                const Shared::Entities::CartEntity &held = *cart;
+                seat                                     = Shared::Game::ChooseCartSeat(cart->Seats(), kind == Shared::RPC::CartSeatRequest::Kind::Front, rightSide, [&held](std::uint8_t candidate) {
+                    return held.seats[candidate] != 0;
+                });
             }
-            // The side they stand on, across the body's heading from the lead point.
-            const glm::vec2 ahead = Shared::Game::CartHeading(cart->bodyYaw);
-            const glm::vec2 right = glm::vec2(ahead.y, -ahead.x);
-            const bool rightSide  = glm::dot(glm::vec2(player->position) - glm::vec2(cart->position), right) >= 0.0F;
-            const auto seat       = Shared::Game::ChooseCartSeat(cart->Seats(), kind == Shared::RPC::CartSeatRequest::Kind::Front, rightSide, [cart](std::uint8_t candidate) {
-                return cart->seats[candidate] != 0;
-            });
+            // Seat takes the cart and the player itself, and raises a veto: after both are let go of.
             if (seat) {
-                Carts::Seat(cart, *seat, player->GetNetworkID());
+                Carts::Seat(msg.cartNetworkId, *seat, playerNetworkId);
             }
         });
     }

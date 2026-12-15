@@ -61,21 +61,22 @@ namespace KCDC::Features::Door {
         ToggleResult Toggle(KCDC::Shared::Entities::GateEntity &gate, std::optional<bool> open);
 
         /**
-         * The gate the level places nearest `position` within `radius`, or
-         * null. Measured from the catalog, so it finds gates in any virtual
+         * The network id of the gate the level places nearest `position`
+         * within `radius`, or 0. May build the gate: call with no handle held. Measured from the catalog, so it finds gates in any virtual
          * world whether or not anything there has reached them yet.
          */
-        KCDC::Shared::Entities::GateEntity *Nearest(const glm::vec3 &position, MafiaNet::VirtualWorldId virtualWorld, float radius);
+        std::uint64_t Nearest(const glm::vec3 &position, MafiaNet::VirtualWorldId virtualWorld, float radius);
 
-        /** Every gate built so far, in one virtual world or in all of them. */
-        std::vector<KCDC::Shared::Entities::GateEntity *> Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) const;
+        /** The network ids of every gate built so far, in one virtual world or in all of them. */
+        std::vector<std::uint64_t> Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) const;
 
         /**
          * The gate for one level GUID in one virtual world, built from its
-         * catalog row the first time anything there asks. Null only for a
-         * GUID the level does not place.
+         * catalog row the first time anything there asks; its network id.
+         * 0 only for a GUID the level does not place. May build the gate:
+         * call with no handle held.
          */
-        KCDC::Shared::Entities::GateEntity *Resolve(std::uint64_t gateGuid, MafiaNet::VirtualWorldId virtualWorld);
+        std::uint64_t Resolve(std::uint64_t gateGuid, MafiaNet::VirtualWorldId virtualWorld);
 
         /** What kind of gate this is -- `drawbridge`, `portcullis`. */
         static std::string Name(const KCDC::Shared::Entities::GateEntity &gate);
@@ -102,8 +103,7 @@ namespace KCDC::Features::Door {
         };
 
         struct GateRecord {
-            KCDC::Shared::Entities::GateEntity *entity = nullptr;
-            std::uint64_t networkId                    = 0;
+            std::uint64_t networkId = 0;
         };
 
         /**
@@ -115,9 +115,9 @@ namespace KCDC::Features::Door {
         static bool IsLive(const GateRecord &record);
 
         /** Creates one gate in one virtual world, open, as the level shows it. */
-        KCDC::Shared::Entities::GateEntity *Materialize(const KCDC::Shared::Game::GatePlacement &placement, MafiaNet::VirtualWorldId virtualWorld);
+        std::uint64_t Materialize(const KCDC::Shared::Game::GatePlacement &placement, MafiaNet::VirtualWorldId virtualWorld);
 
-        KCDC::Shared::Entities::GateEntity *Find(std::uint64_t gateGuid, MafiaNet::VirtualWorldId virtualWorld) const;
+        std::uint64_t Find(std::uint64_t gateGuid, MafiaNet::VirtualWorldId virtualWorld) const;
 
         /** How far open the gate is at `now`, 0 shut to 1 fully open. */
         static float OpennessAt(const KCDC::Shared::Entities::GateEntity &gate, std::uint64_t now);

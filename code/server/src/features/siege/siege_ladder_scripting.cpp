@@ -29,23 +29,31 @@ namespace KCDC::Scripting {
             return v8pp::class_<SiegeLadder>::unwrap_object(info.GetIsolate(), info.This());
         }
 
-        // The live ladder a prototype function was called on; throws and returns nullptr once it has gone.
-        Shared::Entities::SiegeLadderEntity *LiveSelf(const v8::FunctionCallbackInfo<v8::Value> &info, const char *verb) {
-            auto *self   = Self(info);
-            auto *ladder = self != nullptr ? self->ResolveLadder() : nullptr;
-            if (ladder == nullptr) {
+        // The live ladder a prototype function was called on; throws and returns an empty handle once it has gone.
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeLadderEntity> LiveSelf(const v8::FunctionCallbackInfo<v8::Value> &info, const char *verb) {
+            auto *self = Self(info);
+            Framework::Networking::Replication::Ref<Shared::Entities::SiegeLadderEntity> ladder;
+            if (self != nullptr) {
+                ladder = self->ResolveLadder();
+            }
+            if (!ladder) {
                 info.GetIsolate()->ThrowError(v8pp::to_v8(info.GetIsolate(), std::string("siegeLadder.") + verb + ": this ladder is no longer on the server"));
             }
             return ladder;
+        }
+
+        // The id of the live ladder a prototype function was called on, with nothing held; throws and returns 0 once it has gone.
+        std::uint64_t LiveSelfId(const v8::FunctionCallbackInfo<v8::Value> &info, const char *verb) {
+            return LiveSelf(info, verb).Id();
         }
 
         // JS: siegeLadder.push(player?) -> SiegeResult
         void JS_Push(const v8::FunctionCallbackInfo<v8::Value> &info) {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
-            if (auto *ladder = LiveSelf(info, "push")) {
-                const std::uint64_t pusher = info.Length() >= 1 ? PlayerArg(isolate, info[0]) : 0;
-                info.GetReturnValue().Set(SiegeResultObject(isolate, KCDC::Features::Siege::SiegeLadderService::Get().Push(*ladder, pusher)));
+            const std::uint64_t pusher = info.Length() >= 1 ? PlayerArg(isolate, info[0]) : 0;
+            if (const std::uint64_t ladderNetworkId = LiveSelfId(info, "push")) {
+                info.GetReturnValue().Set(SiegeResultObject(isolate, KCDC::Features::Siege::SiegeLadderService::Get().Push(ladderNetworkId, pusher)));
             }
         }
 
@@ -53,22 +61,22 @@ namespace KCDC::Scripting {
         void JS_Raise(const v8::FunctionCallbackInfo<v8::Value> &info) {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
-            if (auto *ladder = LiveSelf(info, "raise")) {
-                const std::uint64_t raiser = info.Length() >= 1 ? PlayerArg(isolate, info[0]) : 0;
-                info.GetReturnValue().Set(SiegeResultObject(isolate, KCDC::Features::Siege::SiegeLadderService::Get().Raise(*ladder, raiser)));
+            const std::uint64_t raiser = info.Length() >= 1 ? PlayerArg(isolate, info[0]) : 0;
+            if (const std::uint64_t ladderNetworkId = LiveSelfId(info, "raise")) {
+                info.GetReturnValue().Set(SiegeResultObject(isolate, KCDC::Features::Siege::SiegeLadderService::Get().Raise(ladderNetworkId, raiser)));
             }
         }
 
         // JS: siegeLadder.break()
         void JS_Break(const v8::FunctionCallbackInfo<v8::Value> &info) {
-            if (auto *ladder = LiveSelf(info, "break")) {
+            if (Framework::Networking::Replication::Ref<Shared::Entities::SiegeLadderEntity> ladder = LiveSelf(info, "break")) {
                 KCDC::Features::Siege::SiegeLadderService::Get().Break(*ladder);
             }
         }
 
         // JS: siegeLadder.repair()
         void JS_Repair(const v8::FunctionCallbackInfo<v8::Value> &info) {
-            if (auto *ladder = LiveSelf(info, "repair")) {
+            if (Framework::Networking::Replication::Ref<Shared::Entities::SiegeLadderEntity> ladder = LiveSelf(info, "repair")) {
                 KCDC::Features::Siege::SiegeLadderService::Get().Repair(*ladder);
             }
         }
@@ -76,7 +84,7 @@ namespace KCDC::Scripting {
         // JS: siegeLadder.destroy()
         void JS_Destroy(const v8::FunctionCallbackInfo<v8::Value> &info) {
             if (auto *self = Self(info)) {
-                KCDC::Features::Siege::SiegeLadderService::Get().Destroy(self->ResolveLadder());
+                KCDC::Features::Siege::SiegeLadderService::Get().Destroy(self->GetId());
             }
         }
 
@@ -100,12 +108,12 @@ namespace KCDC::Scripting {
             const glm::quat rotation                    = info.Length() >= 3 ? ParseRotationArg(isolate, info[2], glm::quat(1.0F, 0.0F, 0.0F, 0.0F)) : glm::quat(1.0F, 0.0F, 0.0F, 0.0F);
             const MafiaNet::VirtualWorldId virtualWorld = VirtualWorldArg(info, 3).value_or(MafiaNet::VIRTUAL_WORLD_GLOBAL);
 
-            auto *ladder = KCDC::Features::Siege::SiegeLadderService::Get().Spawn(assetIndex, position, rotation, virtualWorld);
-            if (ladder == nullptr) {
+            const std::uint64_t ladderNetworkId = KCDC::Features::Siege::SiegeLadderService::Get().Spawn(assetIndex, position, rotation, virtualWorld);
+            if (ladderNetworkId == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "SiegeLadder.spawn: failed to create entity"));
                 return;
             }
-            info.GetReturnValue().Set(WrapSiegeLadder(isolate, ladder->GetNetworkID()));
+            info.GetReturnValue().Set(WrapSiegeLadder(isolate, ladderNetworkId));
         }
 
         // JS: SiegeLadder.describe(kind) -> SiegeLadderKind | null
@@ -134,8 +142,8 @@ namespace KCDC::Scripting {
             v8::Local<v8::Context> context = isolate->GetCurrentContext();
             v8::Local<v8::Array> ladders   = v8::Array::New(isolate);
             std::uint32_t index            = 0;
-            for (auto *ladder : KCDC::Features::Siege::SiegeLadderService::Collect(VirtualWorldArg(info, 0))) {
-                ladders->Set(context, index++, WrapSiegeLadder(isolate, ladder->GetNetworkID())).Check();
+            for (const std::uint64_t ladderNetworkId : KCDC::Features::Siege::SiegeLadderService::Collect(VirtualWorldArg(info, 0))) {
+                ladders->Set(context, index++, WrapSiegeLadder(isolate, ladderNetworkId)).Check();
             }
             info.GetReturnValue().Set(ladders);
         }
@@ -165,44 +173,47 @@ namespace KCDC::Scripting {
         }
     } // namespace
 
-    Shared::Entities::SiegeLadderEntity *SiegeLadder::ResolveLadder() const {
-        return dynamic_cast<Shared::Entities::SiegeLadderEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::SiegeLadderEntity> SiegeLadder::ResolveLadder() const {
+        return ResolveAs<Shared::Entities::SiegeLadderEntity>();
     }
 
     std::string SiegeLadder::GetKind() const {
-        auto *ladder = ResolveLadder();
-        return ladder != nullptr ? std::string(ladder->Asset().name) : std::string();
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeLadderEntity> ladder = ResolveLadder();
+        return ladder ? std::string(ladder->Asset().name) : std::string();
     }
 
     std::string SiegeLadder::GetPose() const {
-        auto *ladder = ResolveLadder();
-        return ladder != nullptr ? std::string(Shared::Entities::SiegeLadderStateName(ladder->state)) : std::string();
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeLadderEntity> ladder = ResolveLadder();
+        return ladder ? std::string(Shared::Entities::SiegeLadderStateName(ladder->state)) : std::string();
     }
 
     float SiegeLadder::GetHeight() const {
-        auto *ladder = ResolveLadder();
-        return ladder != nullptr ? ladder->Asset().height : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeLadderEntity> ladder = ResolveLadder();
+        return ladder ? ladder->Asset().height : 0.0F;
     }
 
     bool SiegeLadder::IsClimbable() const {
-        auto *ladder = ResolveLadder();
-        return ladder != nullptr && ladder->IsClimbable();
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeLadderEntity> ladder = ResolveLadder();
+        return ladder && ladder->IsClimbable();
     }
 
     bool SiegeLadder::IsUsable() const {
-        auto *ladder = ResolveLadder();
-        return ladder != nullptr && ladder->usable;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeLadderEntity> ladder = ResolveLadder();
+        return ladder && ladder->usable;
     }
 
     void SiegeLadder::SetUsable(bool usable) {
-        if (auto *ladder = ResolveLadder()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::SiegeLadderEntity> ladder = ResolveLadder()) {
             ladder->usable = usable;
         }
     }
 
     v8::Local<v8::Value> SiegeLadder::GetPusherHandle(v8::Isolate *isolate) const {
-        auto *ladder = ResolveLadder();
-        return WrapPlayer(isolate, ladder != nullptr ? ladder->pusherNetworkId : 0);
+        std::uint64_t pusherNetworkId = 0;
+        if (Framework::Networking::Replication::Ref<Shared::Entities::SiegeLadderEntity> ladder = ResolveLadder()) {
+            pusherNetworkId = ladder->pusherNetworkId;
+        }
+        return WrapPlayer(isolate, pusherNetworkId);
     }
 
     std::string SiegeLadder::ToString() const {

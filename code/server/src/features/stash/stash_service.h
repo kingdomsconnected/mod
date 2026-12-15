@@ -1,6 +1,7 @@
 #pragma once
 
 #include "features/stash/stash_contents.h"
+#include "shared/features/player/player_entity.h"
 #include "shared/features/stash/stash_entity.h"
 #include "shared/features/stash/stash_rpc.h"
 #include "shared/game/stash_catalog.h"
@@ -8,6 +9,7 @@
 
 #include <mafianet/types.h>
 #include <mafianet/virtual_world.h>
+#include <networking/sender.h>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -62,30 +64,30 @@ namespace KCDC::Features::Stash {
          * `object_Model` or AnimStash.lua's own chest when it is empty;
          * `announce` false leaves raising `stashSpawn` to the caller.
          */
-        Shared::Entities::StashEntity *Spawn(const glm::vec3 &position, const glm::quat &rotation, std::uint32_t virtualWorld, const std::string &model = {}, bool announce = true);
+        std::uint64_t Spawn(const glm::vec3 &position, const glm::quat &rotation, std::uint32_t virtualWorld, const std::string &model = {}, bool announce = true);
 
         /** Whether every client can build a container with this `object_Model`: a .cgf, .cga or .cdf path. */
         static bool IsSpawnableModel(const std::string &model);
 
         /** Creates empty stock without a world entity. Only server scripts may open it. */
-        Shared::Entities::StashEntity *CreateVirtual(std::uint32_t virtualWorld);
+        std::uint64_t CreateVirtual(std::uint32_t virtualWorld);
 
-        /** Opens a virtual container for one connected player, subject to stashInteract. */
-        bool OpenVirtual(Shared::Entities::StashEntity &stash, std::uint64_t playerNetworkId);
+        /** Opens a virtual container for one connected player, subject to stashInteract. Raises that event synchronously: call with no handle held. */
+        bool OpenVirtual(std::uint64_t stashNetworkId, std::uint64_t playerNetworkId);
 
-        /** Removes one spawned container and forgets its contents. False for a level container or one this server does not own. */
-        bool Despawn(Shared::Entities::StashEntity *stash);
+        /** Removes one spawned container and forgets its contents. False for a level container, a container this server does not own, or an id that names no container. Call with no handle held. */
+        bool Despawn(std::uint64_t stashNetworkId);
 
         /** Removes scripted chests and virtual stock in one world or all worlds. Level containers stay. */
         std::size_t DespawnAll(std::optional<MafiaNet::VirtualWorldId> virtualWorld = std::nullopt);
 
-        /** Every live container, in one virtual world or in all of them. */
-        std::vector<Shared::Entities::StashEntity *> Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) const;
+        /** The network ids of every live container, in one virtual world or in all of them. */
+        std::vector<std::uint64_t> Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) const;
 
-        /** How many rows the server is holding for one container. */
+        /** How many rows the server is holding for one container. Takes the container: call with no handle held. */
         std::size_t ContentCount(std::uint64_t stashNetworkId) const;
 
-        /** The body that has this container's contents open, or 0 when nobody has. */
+        /** The body that has this container's contents open, or 0 when nobody has. Takes the container: call with no handle held. */
         std::uint64_t HolderOf(std::uint64_t stashNetworkId) const;
 
         /** The stock a container opens: its master's for a linked child. Null for a container this server does not know. */
@@ -94,26 +96,26 @@ namespace KCDC::Features::Stash {
         /**
          * Spawns a container at a player's body and moves their items into it
          * (reason `drop`), keeping the units they wear when `keepEquipped`.
-         * Null, with no container left behind, when nothing would move.
+         * 0, with no container left behind, when nothing would move.
          */
-        Shared::Entities::StashEntity *DropInventory(std::uint64_t playerId, bool keepEquipped);
+        std::uint64_t DropInventory(std::uint64_t playerId, bool keepEquipped);
 
-        /** After a script changed a container's stock: tells the player who has it open, and raises `stashInventoryChanged`. */
-        void ContentsChanged(Shared::Entities::StashEntity &stash);
+        /** After a script changed a container's stock: tells the player who has it open, and raises `stashInventoryChanged`. Call with no handle held. */
+        void ContentsChanged(std::uint64_t stashNetworkId);
 
-        /** The container catalogued under one EntityGuid in one virtual world, level or spawned, or null. */
-        Shared::Entities::StashEntity *Find(std::uint64_t guid, MafiaNet::VirtualWorldId virtualWorld) const;
+        /** The container catalogued under one EntityGuid in one virtual world, level or spawned, or 0. */
+        std::uint64_t Find(std::uint64_t guid, MafiaNet::VirtualWorldId virtualWorld) const;
 
         /**
          * As Find, but a container the level places is built on first ask in a
          * virtual world other than the global one, where every one already
          * exists from boot. A spawned container lives in the world it was
-         * spawned in only. Null for a GUID neither the level nor a script placed.
+         * spawned in only. 0 for a GUID neither the level nor a script placed.
          */
-        Shared::Entities::StashEntity *Resolve(std::uint64_t guid, MafiaNet::VirtualWorldId virtualWorld);
+        std::uint64_t Resolve(std::uint64_t guid, MafiaNet::VirtualWorldId virtualWorld);
 
-        /** The container nearest a point in one virtual world, level or spawned, within `maxDistance`; null for none. */
-        Shared::Entities::StashEntity *Nearest(const glm::vec3 &position, MafiaNet::VirtualWorldId virtualWorld, float maxDistance);
+        /** The container nearest a point in one virtual world, level or spawned, within `maxDistance`; 0 for none. */
+        std::uint64_t Nearest(const glm::vec3 &position, MafiaNet::VirtualWorldId virtualWorld, float maxDistance);
 
         /** A container's catalog entry: the level's placement, or the one appended when it was spawned. */
         const Shared::Game::StashPlacement *PlacementOf(const Shared::Entities::StashEntity &stash) const;
@@ -166,7 +168,9 @@ namespace KCDC::Features::Stash {
         };
 
         struct CatalogRecord {
-            Shared::Entities::StashEntity *entity         = nullptr;
+            std::uint64_t networkId                       = 0;
+            /** The container whose stock it opens: its master's for a linked child, its own otherwise. Fixed at creation. */
+            std::uint64_t contentsId                      = 0;
             const Shared::Game::StashPlacement *placement = nullptr; // never null once indexed
         };
 
@@ -182,35 +186,37 @@ namespace KCDC::Features::Stash {
         };
 
         /** Drops a spawned container's catalog entry and its index record. */
-        void ForgetSpawned(Shared::Entities::StashEntity &stash);
+        void ForgetSpawned(const StashIdentity &stash);
 
         /** Creates one level container in one virtual world, in the state the level builds it in. */
-        Shared::Entities::StashEntity *Materialize(const Shared::Game::StashPlacement &placement, MafiaNet::VirtualWorldId virtualWorld);
+        std::uint64_t Materialize(const Shared::Game::StashPlacement &placement, MafiaNet::VirtualWorldId virtualWorld);
 
         /** The container whose contents and lease a container uses: its master's, or its own. */
         static std::uint64_t ContentsIdOf(Shared::Entities::StashEntity &stash);
 
-        void OnTransfer(const Shared::RPC::StashInventoryTransfer &transfer, MafiaNet::Packet *packet);
-        void OnOpened(const Shared::RPC::StashOpened &opened, MafiaNet::Packet *packet);
-        void OnClosed(const Shared::RPC::StashClosed &closed, MafiaNet::Packet *packet);
-        void OnInteractRequest(const Shared::RPC::StashInteractRequest &request, MafiaNet::Packet *packet);
-        void OnLockReport(const Shared::RPC::StashLockReport &report, MafiaNet::Packet *packet);
+        void OnTransfer(const Shared::RPC::StashInventoryTransfer &transfer, const Framework::Networking::Sender &sender);
+        void OnOpened(const Shared::RPC::StashOpened &opened, const Framework::Networking::Sender &sender);
+        void OnClosed(const Shared::RPC::StashClosed &closed, const Framework::Networking::Sender &sender);
+        void OnInteractRequest(const Shared::RPC::StashInteractRequest &request, const Framework::Networking::Sender &sender);
+        void OnLockReport(const Shared::RPC::StashLockReport &report, const Framework::Networking::Sender &sender);
 
         /** The live grant this connection holds on a container, or null. Matched on the container itself or on the contents it opens. */
         Grant *FindGrant(MafiaNet::PeerGuid peer, std::uint64_t stashNetworkId, bool byContents);
 
         void SendVerdict(MafiaNet::PeerGuid guid, const Shared::RPC::StashInteractRequest &request, bool allowed) const;
         bool CanAccessContainer(const Shared::Entities::HumanEntity &player, const Shared::Entities::StashEntity &stash) const;
-        /** World, readiness, lock and exclusive access for a script opening virtual stock; never distance. */
-        bool CanOpenVirtual(Shared::Entities::StashEntity &stash, std::uint64_t playerNetworkId) const;
+        /** World, readiness, lock and exclusive access for a script opening virtual stock; never distance. Asks the world for nothing. */
+        bool CanOpenVirtual(Shared::Entities::StashEntity &stash, const Shared::Entities::HumanEntity &player, std::uint64_t playerNetworkId) const;
         void SendSnapshot(std::uint64_t playerNetworkId, std::uint64_t stashNetworkId, const std::string &code, SnapshotAccess access = SnapshotAccess::HeldView);
         static StashIdentity IdentityOf(Shared::Entities::StashEntity &stash);
         /** Lowers the lid of a container its viewer let go of. */
         void Released(const StashIdentity &stash);
         /** Tells the holder of a container about to go that its screen closes. */
         void NotifyHolderClosed(const StashIdentity &stash);
-        /** Tells one player the server closed their view of a container. */
+        /** Tells one player the server closed their view of a container. Reads the player's connection: call with no handle held. */
         void SendClosed(std::uint64_t playerNetworkId, std::uint64_t stashNetworkId) const;
+        /** The same, to a connection already known; asks the world for nothing. */
+        void SendClosedTo(MafiaNet::PeerGuid owner, std::uint64_t stashNetworkId) const;
         /** Every container sharing this stock shows whether it holds anything. */
         void RefreshHasContents(std::uint64_t contentsId);
         /** Raises what happened to containers, after the inventory changes it caused. */

@@ -2,6 +2,7 @@
 
 #include "shared/features/siege/stone_pile_entity.h"
 
+#include <networking/replication/world.h>
 #include <scripting/builtins/entity.h>
 
 #include <glm/glm.hpp>
@@ -22,8 +23,8 @@ namespace KCDC::Scripting {
       public:
         StonePile(std::uint64_t networkId): Framework::Scripting::Builtins::Entity(networkId) {}
 
-        // The live pile, or nullptr once it has been destroyed.
-        Shared::Entities::StonePileEntity *ResolvePile() const;
+        // A write handle on the live pile, empty once it has been destroyed.
+        Framework::Networking::Replication::Ref<Shared::Entities::StonePileEntity> ResolvePile() const;
 
         std::int32_t GetStones() const;
         void SetStones(std::int32_t stones);

@@ -3,6 +3,7 @@
 #include "shared/inventory_property_policy.h"
 
 #include "core/server.h"
+#include "core/tick_rpc.h"
 #include "features/inventory/inventory.h"
 #include "features/inventory/inventory_service.h"
 #include "features/player/player_roster.h"
@@ -17,15 +18,21 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <optional>
 #include <utility>
 
 namespace KCDC::Features::Vendor {
     namespace {
         constexpr const char *kLogger = "Vendor";
 
-        Shared::Entities::HumanEntity *ResolvePlayer(std::uint64_t playerId) {
+        /** The connection that owns a player's body, or nothing when the id names no player. Takes and lets go of a handle: call with none held. */
+        std::optional<MafiaNet::PeerGuid> OwnerOf(std::uint64_t playerId) {
             auto *replication = Framework::CoreModules::GetReplication();
-            return replication != nullptr && playerId != 0 ? replication->GetEntity<Shared::Entities::HumanEntity>(playerId) : nullptr;
+            if (replication == nullptr || playerId == 0) {
+                return std::nullopt;
+            }
+            const Framework::Networking::Replication::ConstRef<Shared::Entities::HumanEntity> player = KCDC::Core::EntityWorld().Read<Shared::Entities::HumanEntity>(playerId);
+            return player ? std::optional<MafiaNet::PeerGuid>(player->ownerGUID) : std::nullopt;
         }
 
         const Shared::Game::ItemClassEntry &Money() {
@@ -67,11 +74,11 @@ namespace KCDC::Features::Vendor {
         }
         _installed = true;
 
-        net->RegisterRPC<Shared::RPC::VendorBasket>([](const Shared::RPC::VendorBasket &basket, MafiaNet::Packet *packet) {
-            VendorService::Get().OnBasket(basket, packet);
+        KCDC::Core::RegisterTickRPC<Shared::RPC::VendorBasket>([](const Shared::RPC::VendorBasket &basket, Framework::Networking::Sender sender) {
+            VendorService::Get().OnBasket(basket, sender);
         });
-        net->RegisterRPC<Shared::RPC::VendorClose>([](const Shared::RPC::VendorClose &message, MafiaNet::Packet *packet) {
-            VendorService::Get().OnClose(message, packet);
+        KCDC::Core::RegisterTickRPC<Shared::RPC::VendorClose>([](const Shared::RPC::VendorClose &message, Framework::Networking::Sender sender) {
+            VendorService::Get().OnClose(message, sender);
         });
     }
 
@@ -154,10 +161,10 @@ namespace KCDC::Features::Vendor {
     }
 
     std::uint32_t VendorService::Open(std::uint32_t vendorId, std::uint64_t playerId, std::uint64_t npcNetworkId) {
-        Vendor *vendor = Find(vendorId);
-        auto *player   = ResolvePlayer(playerId);
-        auto *net      = Framework::CoreModules::GetNetworkPeer();
-        if (vendor == nullptr || player == nullptr || net == nullptr) {
+        Vendor *vendor                                = Find(vendorId);
+        const std::optional<MafiaNet::PeerGuid> owner = OwnerOf(playerId);
+        auto *net                                     = Framework::CoreModules::GetNetworkPeer();
+        if (vendor == nullptr || !owner.has_value() || net == nullptr) {
             return 0;
         }
 
@@ -183,7 +190,7 @@ namespace KCDC::Features::Vendor {
         if (!vendor->purse.has_value()) {
             open.flags |= static_cast<std::uint8_t>(Shared::RPC::VendorFlags::BottomlessPurse);
         }
-        net->SendRPC(open, MafiaNet::ToGuid(player->ownerGUID), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        net->SendRPC(open, MafiaNet::ToGuid(*owner), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
         SendStock(sessionId, session, *vendor);
 
         _sessions.insert_or_assign(sessionId, session);
@@ -199,13 +206,13 @@ namespace KCDC::Features::Vendor {
         }
         const Session closed = *session;
 
-        auto *net    = Framework::CoreModules::GetNetworkPeer();
-        auto *player = ResolvePlayer(closed.playerId);
-        if (net != nullptr && player != nullptr) {
+        auto *net                                     = Framework::CoreModules::GetNetworkPeer();
+        const std::optional<MafiaNet::PeerGuid> owner = OwnerOf(closed.playerId);
+        if (net != nullptr && owner.has_value()) {
             Shared::RPC::VendorClose message;
             message.sessionId = sessionId;
             message.reason    = static_cast<std::uint8_t>(reason);
-            net->SendRPC(message, MafiaNet::ToGuid(player->ownerGUID), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+            net->SendRPC(message, MafiaNet::ToGuid(*owner), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
         }
 
         _sessions.erase(sessionId);
@@ -236,16 +243,16 @@ namespace KCDC::Features::Vendor {
         Scripting::Events::VendorClosed(vendorId, playerId, static_cast<std::uint8_t>(Shared::RPC::VendorCloseReason::Interrupted));
     }
 
-    void VendorService::OnClose(const Shared::RPC::VendorClose &message, MafiaNet::Packet *packet) {
+    void VendorService::OnClose(const Shared::RPC::VendorClose &message, const Framework::Networking::Sender &sender) {
         auto *replication = Framework::CoreModules::GetReplication();
-        if (packet == nullptr || !message.IsSane() || replication == nullptr) {
+        if (!message.IsSane() || replication == nullptr) {
             return;
         }
-        auto *player     = replication->GetViewerAs<Shared::Entities::HumanEntity>(MafiaNet::ToPeerGuid(packet->guid));
-        Session *session = FindSession(message.sessionId);
+        const std::uint64_t playerId = Player::Players::Find(sender.Avatar());
+        Session *session             = FindSession(message.sessionId);
         // A close for a session that is not this player's own, or that the
         // server already ended, is a late report about something gone.
-        if (player == nullptr || session == nullptr || session->playerId != player->GetNetworkID()) {
+        if (playerId == 0 || session == nullptr || session->playerId != playerId) {
             return;
         }
         const Session closed = *session;
@@ -254,14 +261,14 @@ namespace KCDC::Features::Vendor {
         Scripting::Events::VendorClosed(closed.vendorId, closed.playerId, message.reason);
     }
 
-    void VendorService::OnBasket(const Shared::RPC::VendorBasket &basket, MafiaNet::Packet *packet) {
+    void VendorService::OnBasket(const Shared::RPC::VendorBasket &basket, const Framework::Networking::Sender &sender) {
         auto *replication = Framework::CoreModules::GetReplication();
-        if (packet == nullptr || !basket.IsSane() || replication == nullptr) {
+        if (!basket.IsSane() || replication == nullptr) {
             return;
         }
-        auto *player     = replication->GetViewerAs<Shared::Entities::HumanEntity>(MafiaNet::ToPeerGuid(packet->guid));
-        Session *session = FindSession(basket.sessionId);
-        if (player == nullptr || session == nullptr || session->playerId != player->GetNetworkID()) {
+        const std::uint64_t playerId = Player::Players::Find(sender.Avatar());
+        Session *session             = FindSession(basket.sessionId);
+        if (playerId == 0 || session == nullptr || session->playerId != playerId) {
             return;
         }
         Vendor *vendor = Find(session->vendorId);
@@ -504,9 +511,9 @@ namespace KCDC::Features::Vendor {
     }
 
     void VendorService::SendStock(std::uint32_t sessionId, const Session &session, const Vendor &vendor) const {
-        auto *net    = Framework::CoreModules::GetNetworkPeer();
-        auto *player = ResolvePlayer(session.playerId);
-        if (net == nullptr || player == nullptr) {
+        auto *net                                     = Framework::CoreModules::GetNetworkPeer();
+        const std::optional<MafiaNet::PeerGuid> owner = OwnerOf(session.playerId);
+        if (net == nullptr || !owner.has_value()) {
             return;
         }
 
@@ -527,19 +534,19 @@ namespace KCDC::Features::Vendor {
                 message.buys.push_back(Shared::RPC::VendorBuyRow {Shared::Game::ItemClassIdFromGuid(row.item->guid), row.price});
             }
         }
-        net->SendRPC(message, MafiaNet::ToGuid(player->ownerGUID), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        net->SendRPC(message, MafiaNet::ToGuid(*owner), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
     }
 
     void VendorService::SendResult(std::uint64_t playerId, std::uint32_t sessionId, Shared::RPC::VendorOutcome outcome) const {
-        auto *net    = Framework::CoreModules::GetNetworkPeer();
-        auto *player = ResolvePlayer(playerId);
-        if (net == nullptr || player == nullptr) {
+        auto *net                                     = Framework::CoreModules::GetNetworkPeer();
+        const std::optional<MafiaNet::PeerGuid> owner = OwnerOf(playerId);
+        if (net == nullptr || !owner.has_value()) {
             return;
         }
         Shared::RPC::VendorResult result;
         result.sessionId = sessionId;
         result.outcome   = static_cast<std::uint8_t>(outcome);
-        net->SendRPC(result, MafiaNet::ToGuid(player->ownerGUID), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        net->SendRPC(result, MafiaNet::ToGuid(*owner), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
     }
 
     VendorService::Vendor *VendorService::Find(std::uint32_t vendorId) {

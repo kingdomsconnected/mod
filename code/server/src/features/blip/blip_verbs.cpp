@@ -7,18 +7,19 @@
 #include <core_modules.h>
 #include <logging/logger.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 
 namespace KCDC::Features::Blip {
     namespace {
         constexpr const char *kLogger = "Blip";
     } // namespace
 
-    std::vector<Shared::Entities::BlipEntity *> Blips::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
-        std::vector<Shared::Entities::BlipEntity *> blips;
+    std::vector<std::uint64_t> Blips::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
+        std::vector<std::uint64_t> blips;
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Shared::Entities::BlipEntity>([&](Shared::Entities::BlipEntity *blip) {
-                if (Shared::Entities::InWorld(blip, virtualWorld)) {
-                    blips.push_back(blip);
+            replication->GetWorld().ForEachRead<Shared::Entities::BlipEntity>([&](Framework::Networking::Replication::ConstRef<Shared::Entities::BlipEntity> &blip) {
+                if (Shared::Entities::InWorld(&*blip, virtualWorld)) {
+                    blips.push_back(blip.Id());
                 }
             });
         }
@@ -38,19 +39,19 @@ namespace KCDC::Features::Blip {
         return label.substr(0, length);
     }
 
-    Shared::Entities::BlipEntity *Blips::Place(const glm::vec3 &position, const BlipLook &look, std::uint32_t virtualWorld, MafiaNet::PeerGuid viewer) {
+    std::uint64_t Blips::Place(const glm::vec3 &position, const BlipLook &look, std::uint32_t virtualWorld, MafiaNet::PeerGuid viewer) {
         if (!Shared::Game::IsFinite(position) || Shared::Game::BlipIconOf(look.icon) == nullptr) {
-            return nullptr;
+            return 0;
         }
 
         auto *replication = Framework::CoreModules::GetReplication();
         if (replication == nullptr) {
-            return nullptr;
+            return 0;
         }
 
-        auto *blip = replication->CreateEntity<Shared::Entities::BlipEntity>();
-        if (blip == nullptr) {
-            return nullptr;
+        Framework::Networking::Replication::Ref<Shared::Entities::BlipEntity> blip = replication->GetWorld().Create<Shared::Entities::BlipEntity>();
+        if (!blip) {
+            return 0;
         }
 
         // All before the entity replicates, so it rides the construction
@@ -70,8 +71,8 @@ namespace KCDC::Features::Blip {
         blip->streaming.alwaysVisible = true;
         blip->streaming.targetGUID    = viewer;
 
-        Framework::Logging::GetLogger(kLogger)->info("Placed blip {} ({}) in world {} at {:.2f}, {:.2f}, {:.2f}", blip->GetNetworkID(), Shared::Game::BlipIconOf(look.icon)->name, virtualWorld, position.x, position.y, position.z);
-        return blip;
+        Framework::Logging::GetLogger(kLogger)->info("Placed blip {} ({}) in world {} at {:.2f}, {:.2f}, {:.2f}", blip.Id(), Shared::Game::BlipIconOf(look.icon)->name, virtualWorld, position.x, position.y, position.z);
+        return blip.Id();
     }
 
     void Blips::SetLook(Shared::Entities::BlipEntity *blip, const BlipLook &look) {
@@ -91,15 +92,18 @@ namespace KCDC::Features::Blip {
             return;
         }
 
+        // Allowed with the blip's own handle held: it goes once the handle is let go.
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->DestroyEntity(blip);
+            replication->GetWorld().Destroy(blip->GetNetworkID());
         }
     }
 
     std::size_t Blips::DestroyAll(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
-        const std::vector<Shared::Entities::BlipEntity *> doomed = Collect(virtualWorld);
-        for (Shared::Entities::BlipEntity *blip : doomed) {
-            Destroy(blip);
+        const std::vector<std::uint64_t> doomed = Collect(virtualWorld);
+        for (const std::uint64_t blipNetworkId : doomed) {
+            if (Framework::Networking::Replication::Ref<Shared::Entities::BlipEntity> blip = Framework::CoreModules::GetReplication()->GetWorld().Write<Shared::Entities::BlipEntity>(blipNetworkId)) {
+                Destroy(&*blip);
+            }
         }
         return doomed.size();
     }

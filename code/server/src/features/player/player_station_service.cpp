@@ -2,6 +2,7 @@
 #include "features/smart_object/smart_object_service.h"
 
 #include "core/server.h"
+#include "core/tick_rpc.h"
 #include "features/dice/dice_service.h"
 #include "shared/game/crafting_catalog.h"
 #include "shared/game/dice_catalog.h"
@@ -21,14 +22,14 @@ namespace KCDC::Features::Player {
 
     void StationService::Install() {
         _records.clear();
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<Shared::RPC::DiceScene>([this](const Shared::RPC::DiceScene &report, MafiaNet::Packet *packet) {
-            if (packet != nullptr && report.IsSane()) {
-                ReceiveScene(report, MafiaNet::ToPeerGuid(packet->guid));
+        KCDC::Core::RegisterTickRPC<Shared::RPC::DiceScene>([this](const Shared::RPC::DiceScene &report, Framework::Networking::Sender sender) {
+            if (report.IsSane()) {
+                ReceiveScene(report, sender.Guid());
             }
         });
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<Shared::RPC::PlayerStation>([this](const Shared::RPC::PlayerStation &report, MafiaNet::Packet *packet) {
-            if (packet != nullptr && report.IsSane()) {
-                Receive(report, MafiaNet::ToPeerGuid(packet->guid));
+        KCDC::Core::RegisterTickRPC<Shared::RPC::PlayerStation>([this](const Shared::RPC::PlayerStation &report, Framework::Networking::Sender sender) {
+            if (report.IsSane()) {
+                Receive(report, sender.Guid());
             }
         });
     }
@@ -89,9 +90,10 @@ namespace KCDC::Features::Player {
         return false;
     }
 
+    // Allowed runs with the player held: it reads the dice and smart object services, never the world.
     void StationService::Receive(const Shared::RPC::PlayerStation &report, MafiaNet::PeerGuid peer) {
-        auto *human = Framework::CoreModules::GetReplication()->GetViewerAs<Shared::Entities::HumanEntity>(peer);
-        if (human == nullptr || report.epoch != human->stateEpoch || report.incarnation != human->soul.incarnation) {
+        auto human = KCDC::Core::EntityWorld().Write<Shared::Entities::HumanEntity>(Framework::CoreModules::GetReplication()->GetViewerId(peer));
+        if (!human || report.epoch != human->stateEpoch || report.incarnation != human->soul.incarnation) {
             return;
         }
         auto found = _records.find(human->GetNetworkID());
@@ -120,8 +122,8 @@ namespace KCDC::Features::Player {
     }
 
     void StationService::ReceiveScene(const Shared::RPC::DiceScene &report, MafiaNet::PeerGuid peer) {
-        auto *human = Framework::CoreModules::GetReplication()->GetViewerAs<Shared::Entities::HumanEntity>(peer);
-        if (human == nullptr || human->stateEpoch != report.epoch || human->soul.incarnation != report.incarnation) {
+        auto human = KCDC::Core::EntityWorld().Write<Shared::Entities::HumanEntity>(Framework::CoreModules::GetReplication()->GetViewerId(peer));
+        if (!human || human->stateEpoch != report.epoch || human->soul.incarnation != report.incarnation) {
             return;
         }
         const auto found = _records.find(human->GetNetworkID());
@@ -151,11 +153,12 @@ namespace KCDC::Features::Player {
     }
 
     void StationService::Update() {
-        auto *replication = Framework::CoreModules::GetReplication();
+        auto &world = KCDC::Core::EntityWorld();
         for (auto it = _records.begin(); it != _records.end();) {
-            auto *human  = replication->GetEntity<Shared::Entities::HumanEntity>(it->first);
+            // One player at a time, let go before the next.
+            auto human   = world.Write<Shared::Entities::HumanEntity>(it->first);
             auto &record = it->second;
-            if (human == nullptr) {
+            if (!human) {
                 it = _records.erase(it);
                 continue;
             }
@@ -178,7 +181,7 @@ namespace KCDC::Features::Player {
 
     void StationService::Forget(std::uint64_t player) {
         _records.erase(player);
-        if (auto *human = Framework::CoreModules::GetReplication()->GetEntity<Shared::Entities::HumanEntity>(player)) {
+        if (auto human = KCDC::Core::EntityWorld().Write<Shared::Entities::HumanEntity>(player)) {
             human->station   = {};
             human->diceScene = {};
         }

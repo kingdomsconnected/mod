@@ -5,6 +5,8 @@
 #include "shared/scripting/json_value.h"
 #include "shared/scripting/level_guid.h"
 
+#include "core/tick_rpc.h"
+
 #include <core_modules.h>
 #include <networking/replication/replication_manager.h>
 #include <scripting/v8pp_types.h>
@@ -78,12 +80,13 @@ namespace KCDC::Scripting {
                 isolate->ThrowError(v8pp::to_v8(isolate, "SmartObject.spawn: " + error));
                 return;
             }
-            Shared::Entities::SmartObjectEntity *object = Objects().Spawn(definition, WorldArg(info, 1), error);
-            if (object == nullptr) {
+            const MafiaNet::VirtualWorldId virtualWorld = WorldArg(info, 1);
+            const std::uint64_t objectNetworkId         = Objects().Spawn(definition, virtualWorld, error);
+            if (objectNetworkId == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "SmartObject.spawn: " + error));
                 return;
             }
-            info.GetReturnValue().Set(WrapSmartObject(isolate, object->GetNetworkID()));
+            info.GetReturnValue().Set(WrapSmartObject(isolate, objectNetworkId));
         }
 
         // JS: SmartObject.all(virtualWorld?) -> SmartObject[]
@@ -93,8 +96,8 @@ namespace KCDC::Scripting {
             v8::Local<v8::Context> context = isolate->GetCurrentContext();
             v8::Local<v8::Array> objects   = v8::Array::New(isolate);
             std::uint32_t index            = 0;
-            for (auto *object : Objects().Collect(OptionalWorldArg(info, 0))) {
-                objects->Set(context, index++, WrapSmartObject(isolate, object->GetNetworkID())).Check();
+            for (const std::uint64_t objectNetworkId : Objects().Collect(OptionalWorldArg(info, 0))) {
+                objects->Set(context, index++, WrapSmartObject(isolate, objectNetworkId)).Check();
             }
             info.GetReturnValue().Set(objects);
         }
@@ -188,66 +191,78 @@ namespace KCDC::Scripting {
 
         // JS: smartObject.destroy() -> void
         void JS_Destroy(const v8::FunctionCallbackInfo<v8::Value> &info) {
-            SmartObject *self                           = Self(info);
-            Shared::Entities::SmartObjectEntity *object = self != nullptr ? self->ResolveObject() : nullptr;
-            if (object != nullptr) {
+            SmartObject *self = Self(info);
+            if (self == nullptr) {
+                return;
+            }
+            if (auto object = self->ResolveObject()) {
                 Objects().Despawn(*object);
             }
         }
 
         // JS: smartObject.toJSON() -> SmartObjectDefinition | null
         void JS_ToJSON(const v8::FunctionCallbackInfo<v8::Value> &info) {
-            SmartObject *self                                 = Self(info);
-            Shared::Entities::SmartObjectEntity *object       = self != nullptr ? self->ResolveObject() : nullptr;
-            const Shared::Game::SmartObjectDefinition *placed = object != nullptr ? Objects().DefinitionOf(*object) : nullptr;
-            if (placed == nullptr) {
+            SmartObject *self = Self(info);
+            nlohmann::json json;
+            bool found = false;
+            if (self != nullptr) {
+                auto object                                       = self->ResolveObject();
+                const Shared::Game::SmartObjectDefinition *placed = object ? Objects().DefinitionOf(*object) : nullptr;
+                if (placed != nullptr) {
+                    json  = Shared::Game::SmartObjectDefinitionToJson(*placed);
+                    found = true;
+                }
+            }
+            // Turned into a script value once the object is let go of: parsing it runs script.
+            if (!found) {
                 info.GetReturnValue().SetNull();
                 return;
             }
-            info.GetReturnValue().Set(JsonValue(info.GetIsolate(), Shared::Game::SmartObjectDefinitionToJson(*placed)));
+            info.GetReturnValue().Set(JsonValue(info.GetIsolate(), json));
         }
     } // namespace
 
-    Shared::Entities::SmartObjectEntity *SmartObject::ResolveObject() const {
-        auto *replication = Framework::CoreModules::GetReplication();
-        return replication != nullptr ? replication->GetEntity<Shared::Entities::SmartObjectEntity>(GetId()) : nullptr;
+    Framework::Networking::Replication::Ref<Shared::Entities::SmartObjectEntity> SmartObject::ResolveObject() const {
+        return ResolveAs<Shared::Entities::SmartObjectEntity>();
     }
 
     std::string SmartObject::GetBlueprint() const {
-        const auto *object = ResolveObject();
-        const auto *layout = object != nullptr ? object->Blueprint() : nullptr;
+        const auto object  = ResolveObject();
+        const auto *layout = object ? object->Blueprint() : nullptr;
         return layout != nullptr ? std::string(layout->name) : std::string();
     }
 
     std::string SmartObject::GetKind() const {
-        const auto *object = ResolveObject();
-        const auto *layout = object != nullptr ? object->Blueprint() : nullptr;
+        const auto object  = ResolveObject();
+        const auto *layout = object ? object->Blueprint() : nullptr;
         return layout != nullptr ? Shared::Game::SmartObjectKindName(layout->kind) : std::string();
     }
 
     std::string SmartObject::GetName() const {
-        auto *object                                      = ResolveObject();
-        const Shared::Game::SmartObjectDefinition *placed = object != nullptr ? Objects().DefinitionOf(*object) : nullptr;
+        auto object                                       = ResolveObject();
+        const Shared::Game::SmartObjectDefinition *placed = object ? Objects().DefinitionOf(*object) : nullptr;
         return placed != nullptr ? placed->name : std::string();
     }
 
     bool SmartObject::IsBare() const {
-        const auto *object = ResolveObject();
-        return object != nullptr && object->bare;
+        const auto object = ResolveObject();
+        return object && object->bare;
     }
 
     std::string SmartObject::GetStationGuid() const {
-        const auto *object = ResolveObject();
-        const auto *layout = object != nullptr ? object->Blueprint() : nullptr;
+        const auto object  = ResolveObject();
+        const auto *layout = object ? object->Blueprint() : nullptr;
         return layout != nullptr && layout->stationPart >= 0 ? FormatLevelGuid(object->PartGuid(static_cast<std::size_t>(layout->stationPart))) : std::string();
     }
 
     v8::Local<v8::Value> SmartObject::GetSeats(v8::Isolate *isolate) const {
         nlohmann::json seats = nlohmann::json::array();
-        const auto *object   = ResolveObject();
-        if (const auto *layout = object != nullptr ? object->Blueprint() : nullptr) {
-            for (const std::size_t part : SeatParts(*layout)) {
-                seats.push_back(FormatLevelGuid(object->PartGuid(part)));
+        {
+            const auto object = ResolveObject();
+            if (const auto *layout = object ? object->Blueprint() : nullptr) {
+                for (const std::size_t part : SeatParts(*layout)) {
+                    seats.push_back(FormatLevelGuid(object->PartGuid(part)));
+                }
             }
         }
         return JsonValue(isolate, seats);
@@ -260,8 +275,8 @@ namespace KCDC::Scripting {
     }
 
     v8::Local<v8::Value> WrapSmartObject(v8::Isolate *isolate, std::uint64_t networkId) {
-        auto *replication = Framework::CoreModules::GetReplication();
-        if (replication == nullptr || networkId == 0 || replication->GetEntity<Shared::Entities::SmartObjectEntity>(networkId) == nullptr) {
+        // The id table only, no handle: a wrapper is made from any thread, with handles held or not.
+        if (Framework::CoreModules::GetReplication() == nullptr || networkId == 0 || !KCDC::Core::EntityWorld().Is<Shared::Entities::SmartObjectEntity>(networkId)) {
             return v8::Null(isolate);
         }
         SmartObject::GetClass(isolate);

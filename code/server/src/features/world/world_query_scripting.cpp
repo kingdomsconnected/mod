@@ -22,6 +22,7 @@
 
 #include <core_modules.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 #include <scripting/builtins/entity.h>
 #include <scripting/v8pp_types.h>
 
@@ -49,11 +50,11 @@ namespace KCDC::Scripting {
             return Server::Get()->GetWorldQueries();
         }
 
-        /** The body the first argument names, or null. */
-        KCDC::Shared::Entities::HumanEntity *CallerArg(const v8::FunctionCallbackInfo<v8::Value> &info) {
+        /** The network id of the body the first argument names, or 0. Asks the world's table of ids only. */
+        std::uint64_t CallerArg(const v8::FunctionCallbackInfo<v8::Value> &info) {
             auto *handle      = info.Length() >= 1 ? v8pp::class_<Framework::Scripting::Builtins::Entity>::unwrap_object(info.GetIsolate(), info[0]) : nullptr;
             auto *replication = Framework::CoreModules::GetReplication();
-            return handle != nullptr && replication != nullptr ? replication->GetEntity<KCDC::Shared::Entities::HumanEntity>(handle->GetId()) : nullptr;
+            return handle != nullptr && replication != nullptr && replication->GetWorld().Is<KCDC::Shared::Entities::HumanEntity>(handle->GetId()) ? handle->GetId() : 0;
         }
 
         /** A finite world-space point in that slot, or false. */
@@ -145,8 +146,8 @@ namespace KCDC::Scripting {
             v8::Isolate *isolate           = info.GetIsolate();
             v8::Local<v8::Context> context = isolate->GetCurrentContext();
 
-            KCDC::Shared::Entities::HumanEntity *caller = CallerArg(info);
-            if (caller == nullptr) {
+            const std::uint64_t callerNetworkId = CallerArg(info);
+            if (callerNetworkId == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, std::string(usage) + ": the first argument must be a player"));
                 return;
             }
@@ -167,11 +168,19 @@ namespace KCDC::Scripting {
             auto pending = std::make_shared<PendingPromise>(isolate, context, resolver);
 
             // The answer lands on the server tick, so the isolate is re-entered rather than held open.
-            const bool asked = ResolveQueries().Ask(*caller, std::move(query), [pending, format](const KCDC::Features::World::WorldQueryService::Answer &answer) {
-                pending->Settle([&](v8::Isolate *iso, v8::Local<v8::Context>) {
-                    return format(iso, answer);
-                });
-            });
+            // Settle may run its callback later, on the script thread: it holds its own copy of the answer.
+            bool asked = false;
+            {
+                // Ask reads the caller's connection and asks the world for nothing more.
+                Framework::Networking::Replication::Ref<KCDC::Shared::Entities::HumanEntity> caller = Framework::CoreModules::GetReplication()->GetWorld().Write<KCDC::Shared::Entities::HumanEntity>(callerNetworkId);
+                if (caller) {
+                    asked = ResolveQueries().Ask(*caller, std::move(query), [pending, format](const KCDC::Features::World::WorldQueryService::Answer &answer) {
+                        pending->Settle([answer, format](v8::Isolate *iso, v8::Local<v8::Context>) {
+                            return format(iso, answer);
+                        });
+                    });
+                }
+            }
 
             if (!asked) {
                 KCDC::Features::World::WorldQueryService::Answer refused;
@@ -278,31 +287,31 @@ namespace KCDC::Scripting {
             AskAndPromise(info, "World.entitiesInRadius", std::move(query), &RadiusToObject);
         }
 
-        /** The script handle for whatever a replica turns out to be, or null for a type script has none for. */
-        v8::Local<v8::Value> WrapReplica(v8::Isolate *isolate, Framework::Networking::Replication::NetworkEntity *entity) {
-            const std::uint64_t networkId = entity->GetNetworkID();
-            if (dynamic_cast<KCDC::Shared::Entities::HumanEntity *>(entity) != nullptr) {
+        /** The script handle for whatever a replica turns out to be, or null for a type script has none for. Asks the world's table of types only. */
+        v8::Local<v8::Value> WrapReplica(v8::Isolate *isolate, std::uint64_t networkId) {
+            Framework::Networking::Replication::World &world = Framework::CoreModules::GetReplication()->GetWorld();
+            if (world.Is<KCDC::Shared::Entities::HumanEntity>(networkId)) {
                 return WrapPlayer(isolate, networkId);
             }
-            if (dynamic_cast<KCDC::Shared::Entities::HorseEntity *>(entity) != nullptr) {
+            if (world.Is<KCDC::Shared::Entities::HorseEntity>(networkId)) {
                 return WrapHorse(isolate, networkId);
             }
-            if (dynamic_cast<KCDC::Shared::Entities::DogEntity *>(entity) != nullptr) {
+            if (world.Is<KCDC::Shared::Entities::DogEntity>(networkId)) {
                 return WrapDog(isolate, networkId);
             }
-            if (dynamic_cast<KCDC::Shared::Entities::PropEntity *>(entity) != nullptr) {
+            if (world.Is<KCDC::Shared::Entities::PropEntity>(networkId)) {
                 return WrapProp(isolate, networkId);
             }
-            if (dynamic_cast<KCDC::Shared::Entities::GroundItemEntity *>(entity) != nullptr) {
+            if (world.Is<KCDC::Shared::Entities::GroundItemEntity>(networkId)) {
                 return WrapGroundItem(isolate, networkId);
             }
-            if (dynamic_cast<KCDC::Shared::Entities::DoorEntity *>(entity) != nullptr) {
+            if (world.Is<KCDC::Shared::Entities::DoorEntity>(networkId)) {
                 return WrapDoor(isolate, networkId);
             }
-            if (dynamic_cast<KCDC::Shared::Entities::GateEntity *>(entity) != nullptr) {
+            if (world.Is<KCDC::Shared::Entities::GateEntity>(networkId)) {
                 return WrapGate(isolate, networkId);
             }
-            if (dynamic_cast<KCDC::Shared::Entities::StashEntity *>(entity) != nullptr) {
+            if (world.Is<KCDC::Shared::Entities::StashEntity>(networkId)) {
                 return WrapStash(isolate, networkId);
             }
             return v8::Null(isolate);
@@ -329,16 +338,17 @@ namespace KCDC::Scripting {
             const MafiaNet::VirtualWorldId virtualWorld = info.Length() > 2 && info[2]->IsNumber() ? static_cast<MafiaNet::VirtualWorldId>(v8pp::from_v8<double>(isolate, info[2])) : MafiaNet::VIRTUAL_WORLD_GLOBAL;
             const float radiusSquared                   = static_cast<float>(radius * radius);
 
-            std::vector<std::pair<float, Framework::Networking::Replication::NetworkEntity *>> found;
+            // Ids only: each replica is wrapped after the walk, with nothing held.
+            std::vector<std::pair<float, std::uint64_t>> found;
             if (auto *replication = Framework::CoreModules::GetReplication()) {
-                replication->ForEachEntity([&](Framework::Networking::Replication::NetworkEntity *entity) {
-                    if (entity == nullptr || entity->GetVirtualWorld() != virtualWorld) {
+                replication->GetWorld().ForEachRead<Framework::Networking::Replication::NetworkEntity>([&](Framework::Networking::Replication::ConstRef<Framework::Networking::Replication::NetworkEntity> &entity) {
+                    if (entity->GetVirtualWorld() != virtualWorld) {
                         return;
                     }
                     const glm::vec3 separation  = entity->position - position;
                     const float distanceSquared = glm::dot(separation, separation);
                     if (distanceSquared <= radiusSquared) {
-                        found.emplace_back(distanceSquared, entity);
+                        found.emplace_back(distanceSquared, entity.Id());
                     }
                 });
             }

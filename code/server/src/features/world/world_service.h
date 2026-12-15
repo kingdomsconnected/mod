@@ -91,15 +91,45 @@ namespace KCDC::Features::World {
         std::string ExecuteCommand(const std::vector<std::string> &args);
 
       private:
+        /** Which revision a publish announces, beside the clock it always carries. */
+        enum class Changed : std::uint8_t {
+            None,
+            Clock,
+            Weather,
+            Rain,
+            Wind
+        };
+
+        /**
+         * What this service last wrote to the world entity, kept here as well.
+         * The entity is the server's alone, so the copy is exact; the getters
+         * read it, so none of them has to take the entity -- and a getter that
+         * returns a reference returns one that outlives any handle.
+         */
+        struct Replicated {
+            float timeScale = 15;
+            std::string sourcePreset;
+            std::string targetPreset;
+            std::int64_t weatherStartMs    = 0;
+            std::int64_t weatherDurationMs = 0;
+            glm::vec3 wind {0.0F};
+            float rainIntensity = 0;
+            float rainAmount    = 1;
+        };
+
         void Tick(std::uint64_t now);
         bool AdvanceTo(std::int64_t target);
-        void Publish();
+
+        /** Writes the clock, the soak and `_replicated` onto the world entity, bumping its sequence and the revision `changed` names. Takes the entity: call with no handle held. */
+        void Publish(Changed changed = Changed::None);
         std::string Describe() const;
 
         /** Raises `worldDayChange` when the clock has crossed midnight, whether it walked over or a verb jumped past. */
         void ReportDayChange(std::int64_t previousDay) const;
 
-        KCDC::Shared::Entities::WorldEntity *_entity = nullptr;
+        /** The world entity's network id, 0 before `Install`. */
+        std::uint64_t _entityId                       = 0;
+        Replicated _replicated;
         std::int64_t _worldTimeMs                     = 0;
         std::uint64_t _realTimeMs                     = 0;
         double _fraction                              = 0;

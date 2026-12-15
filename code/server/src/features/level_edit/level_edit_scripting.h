@@ -1,5 +1,6 @@
 #pragma once
 
+#include <networking/replication/world.h>
 #include <unordered_map>
 
 #include "shared/features/level_edit/level_edit_entity.h"
@@ -19,8 +20,8 @@ namespace KCDC::Scripting {
       public:
         explicit LevelEdit(std::uint64_t networkId): _networkId(networkId) {}
 
-        // The live edit, or nullptr once it has been restored.
-        Shared::Entities::LevelEditEntity *Resolve() const;
+        // A write handle on the live edit, empty once it has been restored.
+        Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> Resolve() const;
 
         double GetId() const {
             return static_cast<double>(_networkId);

@@ -3,6 +3,7 @@
 #include "core/interest_config.h"
 #include "shared/features/ground_item/ground_item_entity.h"
 #include "shared/features/player/player_entity.h"
+#include "test_world.h"
 
 #include <networking/network_peer.h>
 #include <networking/replication/replication_connection.h>
@@ -26,13 +27,13 @@ namespace {
     };
 
     void CollectInterest(Framework::Networking::Replication::ReplicationManager &server, Framework::Networking::Replication::NetworkEntity *viewer, MafiaNet::PeerGuid viewerGuid, const std::unordered_set<Framework::Networking::Replication::NetworkEntity *> &previous, std::unordered_set<Framework::Networking::Replication::NetworkEntity *> &out) {
-        const Framework::Networking::Replication::InterestGrid &interest = server.Interest();
+        const Framework::Networking::Replication::InterestGrid &interest = Framework::Networking::Replication::TestAccess::Interest(server);
         Framework::Networking::Replication::SlotSet previousSlots;
         for (Framework::Networking::Replication::NetworkEntity *entity : previous) {
             previousSlots.Set(interest.SlotOf(entity));
         }
         std::vector<std::uint32_t> slots;
-        interest.CollectVisible(viewer, viewerGuid, previousSlots, server.MainScratch(), slots);
+        interest.CollectVisible(viewer, viewerGuid, previousSlots, Framework::Networking::Replication::TestAccess::MainScratch(server), slots);
         for (const std::uint32_t slot : slots) {
             out.insert(interest.EntityAt(slot));
         }
@@ -55,19 +56,19 @@ void GroundItemReplicationTests() {
 
     const auto firstPeer         = MafiaNet::ToPeerGuid(MafiaNet::RakNetGUID(1001));
     const auto latePeer          = MafiaNet::ToPeerGuid(MafiaNet::RakNetGUID(1002));
-    auto *firstViewer            = server->CreateEntity<KCDC::Shared::Entities::HumanEntity>();
-    auto *lateViewer             = server->CreateEntity<KCDC::Shared::Entities::HumanEntity>();
+    auto *firstViewer            = KCDC::Tests::TestWorld::Make<KCDC::Shared::Entities::HumanEntity>(server);
+    auto *lateViewer             = KCDC::Tests::TestWorld::Make<KCDC::Shared::Entities::HumanEntity>(server);
     firstViewer->position        = {100.0F, 100.0F, 20.0F};
     lateViewer->position         = {110.0F, 100.0F, 20.0F};
     firstViewer->streaming.range = lateViewer->streaming.range = KCDC::Shared::Entities::HumanEntity::kStreamRange;
     firstViewer->SetVirtualWorld(5);
     lateViewer->SetVirtualWorld(5);
-    server->SetViewer(firstPeer, firstViewer);
+    server->SetViewer(firstPeer, firstViewer->GetNetworkID());
 
     constexpr std::size_t kGroundItemBudget = 64;
     std::vector<KCDC::Shared::Entities::GroundItemEntity *> drops;
     for (std::uint32_t i = 0; i < 130; ++i) {
-        auto *drop                  = server->CreateEntity<KCDC::Shared::Entities::GroundItemEntity>();
+        auto *drop                  = KCDC::Tests::TestWorld::Make<KCDC::Shared::Entities::GroundItemEntity>(server);
         drop->position              = {90.0F + static_cast<float>(i), 102.0F, 20.0F};
         drop->rotation              = glm::identity<glm::quat>();
         drop->restPosition          = drop->position;
@@ -86,11 +87,11 @@ void GroundItemReplicationTests() {
         drop->SetVirtualWorld(5);
         drops.push_back(drop);
     }
-    auto *otherWorld            = server->CreateEntity<KCDC::Shared::Entities::GroundItemEntity>();
+    auto *otherWorld            = KCDC::Tests::TestWorld::Make<KCDC::Shared::Entities::GroundItemEntity>(server);
     otherWorld->position        = firstViewer->position;
     otherWorld->streaming.range = KCDC::Shared::Entities::GroundItemEntity::kStreamRange;
     otherWorld->SetVirtualWorld(6);
-    auto *distant            = server->CreateEntity<KCDC::Shared::Entities::GroundItemEntity>();
+    auto *distant            = KCDC::Tests::TestWorld::Make<KCDC::Shared::Entities::GroundItemEntity>(server);
     distant->position        = {2000.0F, 2000.0F, 20.0F};
     distant->streaming.range = KCDC::Shared::Entities::GroundItemEntity::kStreamRange;
     distant->SetVirtualWorld(5);
@@ -98,7 +99,7 @@ void GroundItemReplicationTests() {
     server->RebuildInterest();
     const std::unordered_set<Framework::Networking::Replication::NetworkEntity *> noPrevious;
     std::unordered_set<Framework::Networking::Replication::NetworkEntity *> firstVisible;
-    CollectInterest(*server,firstViewer, firstPeer, noPrevious, firstVisible);
+    CollectInterest(*server, firstViewer, firstPeer, noPrevious, firstVisible);
     std::size_t visibleDrops = 0;
     for (auto *drop : drops) {
         visibleDrops += firstVisible.contains(drop) ? 1 : 0;
@@ -108,8 +109,8 @@ void GroundItemReplicationTests() {
 
     // A fresh connection has no past interest or drop events. Its initial
     // construction list must contain the stacks already on the ground.
-    server->SetViewer(latePeer, lateViewer);
-    auto *lateConnection = server->AllocConnection(MafiaNet::SystemAddress(), MafiaNet::ToGuid(latePeer));
+    server->SetViewer(latePeer, lateViewer->GetNetworkID());
+    auto *lateConnection = Framework::Networking::Replication::TestAccess::AllocConnection(*server, MafiaNet::SystemAddress(), MafiaNet::ToGuid(latePeer));
     DataStructures::List<MafiaNet::Replica3 *> construct;
     DataStructures::List<MafiaNet::Replica3 *> destroy;
     lateConnection->QueryReplicaList(construct, destroy);
@@ -133,7 +134,7 @@ void GroundItemReplicationTests() {
 
     for (auto *drop : drops) {
         KCDC::Shared::Entities::GroundItemEntity observer;
-        observer.replicaManager = client;
+        observer.replicaManager = Framework::Networking::Replication::TestAccess::Base(client);
         MafiaNet::BitStream construction;
         drop->SerializeConstruction(&construction, lateConnection);
         RequireGroundReplication(observer.DeserializeConstruction(&construction, nullptr), "ground construction seed is readable");
@@ -147,11 +148,11 @@ void GroundItemReplicationTests() {
     }
 
     std::unordered_set<Framework::Networking::Replication::NetworkEntity *> lateVisible;
-    CollectInterest(*server,lateViewer, latePeer, noPrevious, lateVisible);
+    CollectInterest(*server, lateViewer, latePeer, noPrevious, lateVisible);
     lateViewer->position = {1800.0F, 100.0F, 20.0F};
     server->RebuildInterest();
     std::unordered_set<Framework::Networking::Replication::NetworkEntity *> streamedOut;
-    CollectInterest(*server,lateViewer, latePeer, lateVisible, streamedOut);
+    CollectInterest(*server, lateViewer, latePeer, lateVisible, streamedOut);
     for (auto *drop : drops) {
         RequireGroundReplication(!streamedOut.contains(drop), "leaving range removes drops from observer interest");
     }
@@ -159,13 +160,13 @@ void GroundItemReplicationTests() {
     lateViewer->position = firstViewer->position;
     server->RebuildInterest();
     std::unordered_set<Framework::Networking::Replication::NetworkEntity *> returned;
-    CollectInterest(*server,lateViewer, latePeer, streamedOut, returned);
+    CollectInterest(*server, lateViewer, latePeer, streamedOut, returned);
     for (auto *drop : drops) {
         returnedDrops += returned.contains(drop) ? 1 : 0;
     }
     RequireGroundReplication(returnedDrops == kGroundItemBudget, "returning to the area restores the stacks without a new drop event");
     KCDC::Shared::Entities::GroundItemEntity returnedObserver;
-    returnedObserver.replicaManager = client;
+    returnedObserver.replicaManager = Framework::Networking::Replication::TestAccess::Base(client);
     MafiaNet::BitStream returnedSeed;
     moved->SerializeConstruction(&returnedSeed, lateConnection);
     RequireGroundReplication(returnedObserver.DeserializeConstruction(&returnedSeed, nullptr) && returnedObserver.restPosition == moved->restPosition && returnedObserver.restRotation == moved->restRotation && !returnedObserver.resting,
@@ -190,23 +191,23 @@ void GroundItemReplicationTests() {
     lateViewer->SetVirtualWorld(6);
     server->RebuildInterest();
     std::unordered_set<Framework::Networking::Replication::NetworkEntity *> changedWorld;
-    CollectInterest(*server,lateViewer, latePeer, returned, changedWorld);
+    CollectInterest(*server, lateViewer, latePeer, returned, changedWorld);
     RequireGroundReplication(changedWorld.contains(otherWorld), "changing virtual world admits its own nearby ground stock");
     for (auto *drop : drops) {
         RequireGroundReplication(!changedWorld.contains(drop), "changing virtual world removes previous world ground stock");
     }
 
     KCDC::Shared::Entities::GroundItemEntity forged;
-    forged.replicaManager = server;
+    forged.replicaManager = Framework::Networking::Replication::TestAccess::Base(server);
     forged.ownerGUID      = latePeer;
     RequireGroundReplication(!forged.QueryRemoteConstruction(lateConnection), "a client cannot construct a ground stack of its own");
     forged.replicaManager = nullptr;
-    server->DeallocConnection(lateConnection);
+    Framework::Networking::Replication::TestAccess::DeallocConnection(*server, lateConnection);
     for (auto *drop : drops) {
-        server->DestroyEntity(drop);
+        KCDC::Tests::TestWorld::Destroy(server, drop);
     }
-    server->DestroyEntity(otherWorld);
-    server->DestroyEntity(distant);
-    server->DestroyEntity(firstViewer);
-    server->DestroyEntity(lateViewer);
+    KCDC::Tests::TestWorld::Destroy(server, otherWorld);
+    KCDC::Tests::TestWorld::Destroy(server, distant);
+    KCDC::Tests::TestWorld::Destroy(server, firstViewer);
+    KCDC::Tests::TestWorld::Destroy(server, lateViewer);
 }

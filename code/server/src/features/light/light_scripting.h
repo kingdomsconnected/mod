@@ -1,17 +1,19 @@
 #pragma once
 
 #include "shared/features/light/light_entity.h"
+#include <networking/replication/world.h>
 #include <memory>
 #include <scripting/builtins/entity.h>
 #include <unordered_map>
 #include <v8.h>
 #include <v8pp/class.hpp>
+#include <cstdint>
 
 namespace KCDC::Scripting {
     class Light final: public Framework::Scripting::Builtins::Entity {
       public:
         explicit Light(std::uint64_t id): Framework::Scripting::Builtins::Entity(id) {}
-        Shared::Entities::LightEntity *ResolveLight() const;
+        Framework::Networking::Replication::Ref<Shared::Entities::LightEntity> ResolveLight() const;
         glm::vec3 GetColor() const;
         void SetColor(v8::Isolate *isolate, v8::Local<v8::Value> value);
         float GetIntensity() const;

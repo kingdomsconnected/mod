@@ -10,6 +10,7 @@
 
 #include <core_modules.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 #include <scripting/v8pp_types.h>
 
 #include <v8pp/convert.hpp>
@@ -49,12 +50,12 @@ namespace KCDC::Scripting {
             return Shared::Game::LevelEditDefinitionFromJson(nlohmann::json::parse(*text, nullptr, false), definition, error);
         }
 
-        v8::Local<v8::Array> EditsToArray(v8::Isolate *isolate, const std::vector<Shared::Entities::LevelEditEntity *> &edits) {
+        v8::Local<v8::Array> EditsToArray(v8::Isolate *isolate, const std::vector<std::uint64_t> &edits) {
             v8::Local<v8::Context> context = isolate->GetCurrentContext();
             v8::Local<v8::Array> array     = v8::Array::New(isolate, static_cast<int>(edits.size()));
             std::uint32_t index            = 0;
-            for (Shared::Entities::LevelEditEntity *edit : edits) {
-                array->Set(context, index++, WrapLevelEdit(isolate, edit->GetNetworkID())).Check();
+            for (const std::uint64_t editNetworkId : edits) {
+                array->Set(context, index++, WrapLevelEdit(isolate, editNetworkId)).Check();
             }
             return array;
         }
@@ -71,12 +72,12 @@ namespace KCDC::Scripting {
                 return;
             }
 
-            auto *edit = KCDC::Features::LevelEdit::LevelEdits::Apply(definition, WorldOrGlobal(info, 1), error);
-            if (edit == nullptr) {
+            const std::uint64_t editNetworkId = KCDC::Features::LevelEdit::LevelEdits::Apply(definition, WorldOrGlobal(info, 1), error);
+            if (editNetworkId == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "LevelEdit.apply: " + error));
                 return;
             }
-            info.GetReturnValue().Set(WrapLevelEdit(isolate, edit->GetNetworkID()));
+            info.GetReturnValue().Set(WrapLevelEdit(isolate, editNetworkId));
         }
 
         // JS: LevelEdit.all(virtualWorld?) -> LevelEdit[]
@@ -108,36 +109,54 @@ namespace KCDC::Scripting {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
             auto *self = Self(info);
-            auto *edit = self != nullptr ? self->Resolve() : nullptr;
 
-            if (edit == nullptr || info.Length() < 1 || !info[0]->IsObject()) {
-                info.GetReturnValue().Set(false);
-                return;
+            // The last move's rotation and scale are read first, and the edit let go before the arguments are: reading them can run script.
+            glm::quat movedRotation(1.0F, 0.0F, 0.0F, 0.0F);
+            glm::vec3 movedScale(1.0F);
+            {
+                Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> edit;
+                if (self != nullptr) {
+                    edit = self->Resolve();
+                }
+                if (!edit || info.Length() < 1 || !info[0]->IsObject()) {
+                    info.GetReturnValue().Set(false);
+                    return;
+                }
+                movedRotation = edit->movedRotation;
+                movedScale    = edit->movedScale;
             }
             // Read the way every spawn verb reads its pose, called directly for the reason ParseRotationArg gives. Left out, the rotation and scale stay as the last move had them; Move refuses anything not finite.
             const glm::vec3 position = v8pp::convert<glm::vec3>::from_v8(isolate, info[0]);
-            const glm::quat rotation = info.Length() > 1 ? ParseRotationArg(isolate, info[1], edit->movedRotation) : edit->movedRotation;
-            glm::vec3 scale          = edit->movedScale;
+            const glm::quat rotation = info.Length() > 1 ? ParseRotationArg(isolate, info[1], movedRotation) : movedRotation;
+            glm::vec3 scale          = movedScale;
             if (info.Length() > 2 && info[2]->IsNumber()) {
                 scale = glm::vec3(static_cast<float>(v8pp::from_v8<double>(isolate, info[2])));
             }
             else if (info.Length() > 2 && info[2]->IsObject()) {
                 scale = v8pp::convert<glm::vec3>::from_v8(isolate, info[2]);
             }
-            info.GetReturnValue().Set(KCDC::Features::LevelEdit::LevelEdits::Move(edit, position, rotation, scale));
+            bool moved = false;
+            if (Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> edit = self->Resolve()) {
+                moved = KCDC::Features::LevelEdit::LevelEdits::Move(&*edit, position, rotation, scale);
+            }
+            info.GetReturnValue().Set(moved);
         }
 
         // JS: edit.clearMove()
         void JS_ClearMove(const v8::FunctionCallbackInfo<v8::Value> &info) {
             if (auto *self = Self(info)) {
-                KCDC::Features::LevelEdit::LevelEdits::ClearMove(self->Resolve());
+                if (Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> edit = self->Resolve()) {
+                    KCDC::Features::LevelEdit::LevelEdits::ClearMove(&*edit);
+                }
             }
         }
 
         // JS: edit.restore()
         void JS_Restore(const v8::FunctionCallbackInfo<v8::Value> &info) {
             if (auto *self = Self(info)) {
-                KCDC::Features::LevelEdit::LevelEdits::Restore(self->Resolve());
+                if (Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> edit = self->Resolve()) {
+                    KCDC::Features::LevelEdit::LevelEdits::Restore(&*edit);
+                }
             }
         }
 
@@ -146,72 +165,83 @@ namespace KCDC::Scripting {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
             auto *self = Self(info);
-            auto *edit = self != nullptr ? self->Resolve() : nullptr;
-            if (edit == nullptr) {
-                info.GetReturnValue().SetNull();
-                return;
+            std::string json;
+            {
+                Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> edit;
+                if (self != nullptr) {
+                    edit = self->Resolve();
+                }
+                if (!edit) {
+                    info.GetReturnValue().SetNull();
+                    return;
+                }
+                // The shared writer, so what a script saves is exactly a map's `world` entry.
+                json = Shared::Game::LevelEditDefinitionToJson(edit->Describe()).dump();
             }
-            // The shared writer, so what a script saves is exactly a map's `world` entry.
-            info.GetReturnValue().Set(ParseJsonValue(isolate, Shared::Game::LevelEditDefinitionToJson(edit->Describe()).dump(), v8::Null(isolate)));
+            info.GetReturnValue().Set(ParseJsonValue(isolate, json, v8::Null(isolate)));
         }
     } // namespace
 
-    Shared::Entities::LevelEditEntity *LevelEdit::Resolve() const {
+    Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> LevelEdit::Resolve() const {
         auto *replication = Framework::CoreModules::GetReplication();
-        return replication != nullptr && _networkId != 0 ? replication->GetEntity<Shared::Entities::LevelEditEntity>(_networkId) : nullptr;
+        return replication != nullptr && _networkId != 0 ? replication->GetWorld().Write<Shared::Entities::LevelEditEntity>(_networkId) : Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity>();
     }
 
     bool LevelEdit::Exists() const {
-        return Resolve() != nullptr;
+        // The world's table of ids only: the edit is not taken.
+        auto *replication = Framework::CoreModules::GetReplication();
+        return replication != nullptr && _networkId != 0 && replication->GetWorld().Is<Shared::Entities::LevelEditEntity>(_networkId);
     }
 
     std::string LevelEdit::GetKind() const {
-        const auto *edit = Resolve();
-        if (edit == nullptr) {
+        const Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> edit = Resolve();
+        if (!edit) {
             return std::string();
         }
         return Shared::Game::LevelEditKindToString(edit->kind);
     }
 
     std::string LevelEdit::GetName() const {
-        const auto *edit = Resolve();
-        return edit != nullptr ? edit->name : std::string();
+        const Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> edit = Resolve();
+        return edit ? edit->name : std::string();
     }
 
     std::string LevelEdit::GetGuid() const {
-        const auto *edit = Resolve();
-        return edit != nullptr && edit->kind == Shared::Game::LevelEditKind::Entity ? FormatLevelGuid(edit->guid) : std::string();
+        const Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> edit = Resolve();
+        return edit && edit->kind == Shared::Game::LevelEditKind::Entity ? FormatLevelGuid(edit->guid) : std::string();
     }
 
     double LevelEdit::GetVirtualWorld() const {
-        const auto *edit = Resolve();
-        return edit != nullptr ? static_cast<double>(edit->GetVirtualWorld()) : 0.0;
+        const Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> edit = Resolve();
+        return edit ? static_cast<double>(edit->GetVirtualWorld()) : 0.0;
     }
 
     bool LevelEdit::IsHidden() const {
-        const auto *edit = Resolve();
-        return edit != nullptr && edit->hidden;
+        const Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> edit = Resolve();
+        return edit && edit->hidden;
     }
 
     void LevelEdit::SetHidden(bool hidden) {
-        KCDC::Features::LevelEdit::LevelEdits::SetHidden(Resolve(), hidden);
+        if (Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> edit = Resolve()) {
+            KCDC::Features::LevelEdit::LevelEdits::SetHidden(&*edit, hidden);
+        }
     }
 
     std::string LevelEdit::GetModel() const {
-        const auto *edit = Resolve();
-        return edit != nullptr ? edit->model : std::string();
+        const Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> edit = Resolve();
+        return edit ? edit->model : std::string();
     }
 
     void LevelEdit::SetModel(const std::string &model) {
         std::string error;
-        if (auto *edit = Resolve(); edit != nullptr && !KCDC::Features::LevelEdit::LevelEdits::SetModel(edit, model, error)) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> edit = Resolve(); edit && !KCDC::Features::LevelEdit::LevelEdits::SetModel(&*edit, model, error)) {
             throw std::invalid_argument("levelEdit.model: " + error);
         }
     }
 
     bool LevelEdit::IsMoved() const {
-        const auto *edit = Resolve();
-        return edit != nullptr && edit->moved;
+        const Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> edit = Resolve();
+        return edit && edit->moved;
     }
 
     std::string LevelEdit::ToString() const {
@@ -226,7 +256,7 @@ namespace KCDC::Scripting {
 
     v8::Local<v8::Value> WrapLevelEdit(v8::Isolate *isolate, std::uint64_t levelEditNetworkId) {
         auto *replication = Framework::CoreModules::GetReplication();
-        if (replication == nullptr || levelEditNetworkId == 0 || replication->GetEntity<Shared::Entities::LevelEditEntity>(levelEditNetworkId) == nullptr) {
+        if (replication == nullptr || levelEditNetworkId == 0 || !replication->GetWorld().Is<Shared::Entities::LevelEditEntity>(levelEditNetworkId)) {
             return v8::Null(isolate);
         }
         LevelEdit::GetClass(isolate);

@@ -1,6 +1,7 @@
 #include "social_scoreboard_service.h"
 
 #include "core/server.h"
+#include "core/tick_rpc.h"
 
 #include "shared/features/player/player_entity.h"
 
@@ -37,11 +38,11 @@ namespace KCDC::Features::Social {
 
     void ScoreboardService::Install(bool enabled) {
         _enabled = enabled;
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::ScoreboardRequest>([this](const KCDC::Shared::RPC::ScoreboardRequest &request, MafiaNet::Packet *packet) {
-            if (!_enabled || !request.IsSane() || packet == nullptr) {
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::ScoreboardRequest>([this](const KCDC::Shared::RPC::ScoreboardRequest &request, Framework::Networking::Sender sender) {
+            if (!_enabled || !request.IsSane()) {
                 return;
             }
-            Answer(request, MafiaNet::ToPeerGuid(packet->guid));
+            Answer(request, sender);
         });
     }
 
@@ -55,12 +56,19 @@ namespace KCDC::Features::Social {
         OnRosterChanged();
     }
 
-    void ScoreboardService::Answer(const KCDC::Shared::RPC::ScoreboardRequest &request, MafiaNet::PeerGuid guid) {
-        auto *replication = Framework::CoreModules::GetReplication();
-        auto *net         = Framework::CoreModules::GetNetworkPeer();
-        auto *asker       = replication != nullptr ? replication->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(guid) : nullptr;
-        if (asker == nullptr || net == nullptr) {
+    void ScoreboardService::Answer(const KCDC::Shared::RPC::ScoreboardRequest &request, const Framework::Networking::Sender &sender) {
+        auto *net                     = KCDC::Core::GetNetworkServer();
+        const MafiaNet::PeerGuid guid = sender.Guid();
+        if (net == nullptr) {
             return;
+        }
+        std::uint16_t localSlot = MafiaNet::UNASSIGNED_PLAYER_INDEX;
+        {
+            const auto asker = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity>(sender.Avatar());
+            if (!asker) {
+                return;
+            }
+            localSlot = asker->playerIndex;
         }
 
         // The first ask of a connection is always answered, whatever the clock says.
@@ -72,11 +80,12 @@ namespace KCDC::Features::Social {
 
         KCDC::Shared::RPC::Scoreboard answer;
         answer.revision   = _revision;
-        answer.localSlot  = asker->playerIndex;
+        answer.localSlot  = localSlot;
         answer.maxPlayers = static_cast<std::uint16_t>(std::clamp<std::int32_t>(KCDC::Server::Get()->GetOptions().maxPlayers, 0, std::numeric_limits<std::uint16_t>::max()));
         answer.names      = request.knownRevision != _revision;
 
-        replication->ForEach<KCDC::Shared::Entities::HumanEntity>([&](KCDC::Shared::Entities::HumanEntity *human) {
+        // GetPing touches only the transport, never the world, so it is safe with each body held.
+        KCDC::Core::EntityWorld().ForEachRead<KCDC::Shared::Entities::HumanEntity>([&](Framework::Networking::Replication::ConstRef<KCDC::Shared::Entities::HumanEntity> &human) {
             // Only connections: a body with no slot is nobody's avatar.
             if (human->playerIndex == MafiaNet::UNASSIGNED_PLAYER_INDEX || answer.rows.size() >= KCDC::Shared::RPC::kMaxScoreboardRows) {
                 return;
@@ -92,6 +101,6 @@ namespace KCDC::Features::Social {
             answer.rows.push_back(std::move(row));
         });
 
-        net->SendRPC(answer, MafiaNet::ToGuid(guid), MafiaNet::Priority::Medium, MafiaNet::Reliability::ReliableOrdered);
+        net->SendRPC(answer, sender.Connection(), MafiaNet::Priority::Medium, MafiaNet::Reliability::ReliableOrdered);
     }
 } // namespace KCDC::Features::Social

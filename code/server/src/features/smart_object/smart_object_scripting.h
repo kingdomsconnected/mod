@@ -2,6 +2,7 @@
 
 #include "shared/features/smart_object/smart_object_entity.h"
 
+#include <networking/replication/world.h>
 #include <scripting/builtins/entity.h>
 
 #include <v8.h>
@@ -20,7 +21,7 @@ namespace KCDC::Scripting {
       public:
         SmartObject(std::uint64_t networkId): Framework::Scripting::Builtins::Entity(networkId) {}
 
-        Shared::Entities::SmartObjectEntity *ResolveObject() const;
+        Framework::Networking::Replication::Ref<Shared::Entities::SmartObjectEntity> ResolveObject() const;
 
         std::string GetBlueprint() const;
         std::string GetKind() const;

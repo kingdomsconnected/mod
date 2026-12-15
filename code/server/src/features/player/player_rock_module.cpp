@@ -1,6 +1,7 @@
 #include "features/player/player_rock_module.h"
 
 #include "core/peer_relay.h"
+#include "core/tick_rpc.h"
 #include "shared/features/player/player_entity.h"
 
 #include <core_modules.h>
@@ -10,29 +11,32 @@
 
 namespace KCDC::Features::Player {
     void Rock::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
-        net->RegisterRPC<KCDC::Shared::RPC::RockLaunched>([this](const auto &message, MafiaNet::Packet *packet) { OnLaunched(message, packet); });
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::RockLaunched>([this](const KCDC::Shared::RPC::RockLaunched &message, Framework::Networking::Sender sender) { OnLaunched(message, sender); });
     }
 
-    void Rock::OnLaunched(const KCDC::Shared::RPC::RockLaunched &message, MafiaNet::Packet *packet) {
-        if (packet == nullptr || !message.IsSane()) {
+    void Rock::OnLaunched(const KCDC::Shared::RPC::RockLaunched &message, const Framework::Networking::Sender &sender) {
+        if (!message.IsSane()) {
             return;
         }
-        auto *replication = Framework::CoreModules::GetReplication();
-        auto *thrower     = replication->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(MafiaNet::ToPeerGuid(packet->guid));
-        if (thrower == nullptr || !thrower->transformReady || !thrower->soul.CanAct() || thrower->soul.incarnation != message.incarnation || thrower->stateEpoch != message.epoch) {
-            return;
+        auto relay                      = message;
+        MafiaNet::PeerGuid throwerOwner = MafiaNet::UNASSIGNED_PEER_GUID;
+        {
+            auto thrower = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity>(sender.Avatar());
+            if (!thrower || !thrower->transformReady || !thrower->soul.CanAct() || thrower->soul.incarnation != message.incarnation || thrower->stateEpoch != message.epoch) {
+                return;
+            }
+            if (!_players[thrower->GetNetworkID()].Accept(message, thrower->position, MafiaNet::GetTime())) {
+                return;
+            }
+            relay.throwerNetworkId = thrower->GetNetworkID();
+            throwerOwner           = thrower->ownerGUID;
         }
-        if (!_players[thrower->GetNetworkID()].Accept(message, thrower->position, MafiaNet::GetTime())) {
-            return;
-        }
-        auto relay             = message;
-        relay.throwerNetworkId = thrower->GetNetworkID();
-        KCDC::RelayToStreamingPeers(relay, *thrower);
+        // Relayed with the thrower let go: the relay asks for the body itself.
+        KCDC::RelayToStreamingPeers(relay, relay.throwerNetworkId, throwerOwner);
     }
 
     void Rock::Update() {
-        auto *replication = Framework::CoreModules::GetReplication();
-        std::erase_if(_players, [replication](const auto &entry) { return replication->GetEntity<KCDC::Shared::Entities::HumanEntity>(entry.first) == nullptr; });
+        auto &world = KCDC::Core::EntityWorld();
+        std::erase_if(_players, [&world](const auto &entry) { return !world.Is<KCDC::Shared::Entities::HumanEntity>(entry.first); });
     }
 } // namespace KCDC::Features::Player

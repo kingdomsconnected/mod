@@ -3,6 +3,7 @@
 #include "core/scripting/script_context.h"
 #include "core/scripting/wrap.h"
 #include "core/server.h"
+#include "core/tick_rpc.h"
 #include "features/gathering/gathering_scripting.h"
 
 #include "shared/features/npc/npc_entity.h"
@@ -155,17 +156,34 @@ namespace KCDC::Scripting {
 
         // The pose and world of any entity handle, or false for one that has gone or has not reported a pose yet.
         bool EntityPose(v8::Isolate *isolate, v8::Local<v8::Value> value, glm::vec3 &position, MafiaNet::VirtualWorldId &virtualWorld) {
-            auto *handle      = v8pp::class_<Framework::Scripting::Builtins::Entity>::unwrap_object(isolate, value);
-            auto *replication = Framework::CoreModules::GetReplication();
-            auto *entity      = handle != nullptr && replication != nullptr ? replication->GetEntityByNetworkID(handle->GetId()) : nullptr;
-            if (entity == nullptr) {
+            auto *handle = v8pp::class_<Framework::Scripting::Builtins::Entity>::unwrap_object(isolate, value);
+            if (handle == nullptr) {
                 return false;
             }
+            // The type is read off the table of ids, so the entity is taken once, as what it is.
+            const std::uint64_t networkId = handle->GetId();
+            auto &world                   = KCDC::Core::EntityWorld();
             // A body sits at the origin until its owner reports a pose.
-            if (auto *human = replication->GetEntity<Shared::Entities::HumanEntity>(handle->GetId()); human != nullptr && !human->transformReady) {
-                return false;
+            if (world.Is<Shared::Entities::HumanEntity>(networkId)) {
+                const auto human = world.Read<Shared::Entities::HumanEntity>(networkId);
+                if (!human || !human->transformReady) {
+                    return false;
+                }
+                position     = human->position;
+                virtualWorld = human->GetVirtualWorld();
+                return true;
             }
-            if (auto *npc = replication->GetEntity<Shared::Entities::NpcEntity>(handle->GetId()); npc != nullptr && !npc->transformReady) {
+            if (world.Is<Shared::Entities::NpcEntity>(networkId)) {
+                const auto npc = world.Read<Shared::Entities::NpcEntity>(networkId);
+                if (!npc || !npc->transformReady) {
+                    return false;
+                }
+                position     = npc->position;
+                virtualWorld = npc->GetVirtualWorld();
+                return true;
+            }
+            const auto entity = world.Read<Framework::Networking::Replication::NetworkEntity>(networkId);
+            if (!entity) {
                 return false;
             }
             position     = entity->position;
@@ -930,6 +948,9 @@ namespace KCDC::Scripting {
 
     namespace Events {
         void AreaCrossed(bool enter, std::uint32_t areaHandle, std::uint64_t networkId, KCDC::Features::Area::AreaOccupantKind kind, bool matchingVirtualWorld) {
+            // On the script thread this emit dispatches at once and its handlers may take entities, so it is raised
+            // with no handle held: from AreaService::RaisePending at the end of the tick's Update, and from
+            // AreaService::Destroy, which a binding calls holding only area records. Wrapping the occupant takes no handle.
             WithScriptContext([&](v8::Isolate *isolate, v8::Local<v8::Context> context, Framework::Scripting::ResourceManager *resources) {
                 const v8::Local<v8::Value> occupant = WrapOccupant(isolate, networkId, kind);
                 if (occupant->IsNull()) {

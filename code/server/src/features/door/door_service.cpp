@@ -1,6 +1,9 @@
 #include "door_service.h"
 #include "door_scripting.h"
 
+#include "core/peer_relay.h"
+#include "core/tick_rpc.h"
+
 #include "features/level_edit/level_edit_module.h"
 #include "features/level_edit/level_edit_verbs.h"
 
@@ -73,18 +76,18 @@ namespace KCDC::Features::Door {
             return;
         }
 
-        net->RegisterRPC<KCDC::Shared::RPC::DoorNearestAnswer>([this](const KCDC::Shared::RPC::DoorNearestAnswer &answer, MafiaNet::Packet *packet) {
-            QueueNearestAnswer(answer, packet);
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::DoorNearestAnswer>([this](const KCDC::Shared::RPC::DoorNearestAnswer &answer, Framework::Networking::Sender sender) {
+            QueueNearestAnswer(answer, sender);
         });
     }
 
-    void DoorService::QueueNearestAnswer(const KCDC::Shared::RPC::DoorNearestAnswer &answer, MafiaNet::Packet *packet) {
-        if (packet == nullptr || !answer.IsSane()) {
+    void DoorService::QueueNearestAnswer(const KCDC::Shared::RPC::DoorNearestAnswer &answer, const Framework::Networking::Sender &sender) {
+        if (!answer.IsSane()) {
             return;
         }
         std::scoped_lock lock(_incomingMutex);
         if (_incomingNearestAnswers.size() < kMaxIncomingNearestAnswers) {
-            _incomingNearestAnswers.emplace_back(answer, MafiaNet::ToPeerGuid(packet->guid));
+            _incomingNearestAnswers.emplace_back(answer, sender.Guid());
         }
     }
 
@@ -115,23 +118,26 @@ namespace KCDC::Features::Door {
 
     bool DoorService::IsLive(const DoorRecord &record) {
         auto *replication = Framework::CoreModules::GetReplication();
-        return replication != nullptr && replication->GetEntityByNetworkID(record.networkId) != nullptr;
+        return replication != nullptr && record.networkId != 0 && KCDC::Core::EntityWorld().Exists(record.networkId);
     }
 
-    KCDC::Shared::Entities::DoorEntity *DoorService::Materialize(const KCDC::Shared::Game::DoorPlacement &placement, MafiaNet::VirtualWorldId virtualWorld, const KCDC::Shared::Entities::SpawnedDoor *spawned) {
-        if (auto *existing = Find(placement.guid, virtualWorld)) {
+    std::uint64_t DoorService::Materialize(const KCDC::Shared::Game::DoorPlacement &placement, MafiaNet::VirtualWorldId virtualWorld, const KCDC::Shared::Entities::SpawnedDoor *spawned) {
+        if (const std::uint64_t existing = Find(placement.guid, virtualWorld); existing != 0) {
             return existing;
         }
         // A level edit has the door out of this world: there is nothing to build.
         if (spawned == nullptr && IsRemoved(placement.guid, virtualWorld)) {
-            return nullptr;
+            return 0;
         }
 
         auto *replication = Framework::CoreModules::GetReplication();
-        auto *entity      = replication != nullptr ? replication->CreateEntity<KCDC::Shared::Entities::DoorEntity>() : nullptr;
-        if (entity == nullptr) {
+        Framework::Networking::Replication::Ref<KCDC::Shared::Entities::DoorEntity> entity;
+        if (replication != nullptr) {
+            entity = KCDC::Core::EntityWorld().Create<KCDC::Shared::Entities::DoorEntity>();
+        }
+        if (!entity) {
             Framework::Logging::GetLogger(kLogger)->error("Could not create a door entity for {:016x}; is '{}' registered?", placement.guid, KCDC::Shared::Entities::DoorEntity::kTypeName);
-            return nullptr;
+            return 0;
         }
 
         // Closed, and locked exactly when AnimDoor:Reset would lock it, so a
@@ -157,14 +163,13 @@ namespace KCDC::Features::Door {
             Framework::Logging::GetLogger(kLogger)->info("Door {:016x} in world {} built again: its copy was destroyed, with the resource that asked for it", placement.guid, virtualWorld);
         }
         DoorRecord record;
-        record.entity    = entity;
         record.networkId = entity->GetNetworkID();
         record.placement = &placement;
         _index.insert_or_assign(key, record);
-        return entity;
+        return record.networkId;
     }
 
-    KCDC::Shared::Entities::DoorEntity *DoorService::Find(std::uint64_t doorGuid, MafiaNet::VirtualWorldId virtualWorld) const {
+    std::uint64_t DoorService::Find(std::uint64_t doorGuid, MafiaNet::VirtualWorldId virtualWorld) const {
         DoorKey key;
         key.virtualWorld = virtualWorld;
         key.doorGuid     = doorGuid;
@@ -174,29 +179,29 @@ namespace KCDC::Features::Door {
         }
         const auto found = _index.find(key);
         // A copy a level edit has just taken out reads as gone before the tick takes it down.
-        return found != _index.end() && IsLive(found->second) && !IsRemoved(doorGuid, virtualWorld) ? found->second.entity : nullptr;
+        return found != _index.end() && IsLive(found->second) && !IsRemoved(doorGuid, virtualWorld) ? found->second.networkId : 0;
     }
 
-    KCDC::Shared::Entities::DoorEntity *DoorService::Resolve(std::uint64_t doorGuid, MafiaNet::VirtualWorldId virtualWorld) {
-        if (auto *door = Find(doorGuid, virtualWorld)) {
+    std::uint64_t DoorService::Resolve(std::uint64_t doorGuid, MafiaNet::VirtualWorldId virtualWorld) {
+        if (const std::uint64_t door = Find(doorGuid, virtualWorld); door != 0) {
             return door;
         }
         const auto catalogued = _catalog.find(doorGuid);
-        return catalogued != _catalog.end() ? Materialize(*catalogued->second, virtualWorld) : nullptr;
+        return catalogued != _catalog.end() ? Materialize(*catalogued->second, virtualWorld) : 0;
     }
 
     bool DoorService::IsRemoved(std::uint64_t doorGuid, MafiaNet::VirtualWorldId virtualWorld) const {
-        return _catalog.contains(doorGuid) && KCDC::Features::LevelEdit::LevelEditModule::Get().RemovalOf(doorGuid, virtualWorld) != nullptr;
+        return _catalog.contains(doorGuid) && KCDC::Features::LevelEdit::LevelEditModule::Get().RemovalOf(doorGuid, virtualWorld) != 0;
     }
 
     std::vector<DoorService::RemovedDoor> DoorService::CollectRemoved(std::optional<MafiaNet::VirtualWorldId> virtualWorld) const {
         std::vector<RemovedDoor> removed;
-        for (const auto *edit : KCDC::Features::LevelEdit::LevelEditModule::Get().Removals()) {
-            const auto placement = _catalog.find(edit->guid);
-            if (placement == _catalog.end() || (virtualWorld.has_value() && edit->GetVirtualWorld() != *virtualWorld)) {
+        for (const KCDC::Features::LevelEdit::LevelEditModule::Removal &edit : KCDC::Features::LevelEdit::LevelEditModule::Get().Removals()) {
+            const auto placement = _catalog.find(edit.guid);
+            if (placement == _catalog.end() || (virtualWorld.has_value() && edit.virtualWorld != *virtualWorld)) {
                 continue;
             }
-            removed.push_back(RemovedDoor {edit->guid, edit->GetVirtualWorld(), placement->second});
+            removed.push_back(RemovedDoor {edit.guid, edit.virtualWorld, placement->second});
         }
         return removed;
     }
@@ -223,7 +228,7 @@ namespace KCDC::Features::Door {
         definition.className = "AnimDoor";
         definition.at        = glm::vec3(placement.positionX, placement.positionY, placement.positionZ);
         definition.hidden    = true;
-        if (KCDC::Features::LevelEdit::LevelEdits::Apply(definition, virtualWorld, error) == nullptr) {
+        if (KCDC::Features::LevelEdit::LevelEdits::Apply(definition, virtualWorld, error) == 0) {
             return false;
         }
         ReconcileRemovals();
@@ -232,11 +237,17 @@ namespace KCDC::Features::Door {
     }
 
     bool DoorService::Unremove(std::uint64_t doorGuid, MafiaNet::VirtualWorldId virtualWorld) {
-        auto *edit = KCDC::Features::LevelEdit::LevelEditModule::Get().RemovalOf(doorGuid, virtualWorld);
-        if (edit == nullptr || edit->GetVirtualWorld() != virtualWorld || !_catalog.contains(doorGuid)) {
+        const std::uint64_t editNetworkId = KCDC::Features::LevelEdit::LevelEditModule::Get().RemovalOf(doorGuid, virtualWorld);
+        if (editNetworkId == 0 || !_catalog.contains(doorGuid)) {
             return false;
         }
-        KCDC::Features::LevelEdit::LevelEdits::Restore(edit);
+        {
+            auto edit = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::LevelEditEntity>(editNetworkId);
+            if (!edit || edit->GetVirtualWorld() != virtualWorld) {
+                return false;
+            }
+            KCDC::Features::LevelEdit::LevelEdits::Restore(&*edit);
+        }
         ReconcileRemovals();
         Framework::Logging::GetLogger(kLogger)->info("Door {:016x} put back in world {}", doorGuid, virtualWorld);
         return true;
@@ -254,19 +265,19 @@ namespace KCDC::Features::Door {
         const std::uint64_t revision = KCDC::Features::LevelEdit::LevelEditModule::Get().Revision();
         if (revision != _seenEditRevision) {
             _seenEditRevision = revision;
-            for (const auto *edit : KCDC::Features::LevelEdit::LevelEditModule::Get().Removals()) {
-                if (!_catalog.contains(edit->guid)) {
+            for (const KCDC::Features::LevelEdit::LevelEditModule::Removal &edit : KCDC::Features::LevelEdit::LevelEditModule::Get().Removals()) {
+                if (!_catalog.contains(edit.guid)) {
                     continue;
                 }
-                const MafiaNet::VirtualWorldId removedFrom = edit->GetVirtualWorld();
+                const MafiaNet::VirtualWorldId removedFrom = edit.virtualWorld;
                 for (auto entry = _index.begin(); entry != _index.end();) {
-                    const bool covered = entry->first.doorGuid == edit->guid && (removedFrom == MafiaNet::VIRTUAL_WORLD_GLOBAL || entry->first.virtualWorld == removedFrom);
+                    const bool covered = entry->first.doorGuid == edit.guid && (removedFrom == MafiaNet::VIRTUAL_WORLD_GLOBAL || entry->first.virtualWorld == removedFrom);
                     if (!covered) {
                         ++entry;
                         continue;
                     }
                     if (IsLive(entry->second)) {
-                        replication->DestroyEntity(entry->second.entity);
+                        KCDC::Core::EntityWorld().Destroy(entry->second.networkId);
                     }
                     if (std::find(_removed.begin(), _removed.end(), entry->first) == _removed.end()) {
                         _removed.push_back(entry->first);
@@ -291,25 +302,25 @@ namespace KCDC::Features::Door {
         });
     }
 
-    KCDC::Shared::Entities::DoorEntity *DoorService::Spawn(const KCDC::Shared::Game::DoorDefinition &definition, MafiaNet::VirtualWorldId virtualWorld, std::string &error) {
+    std::uint64_t DoorService::Spawn(const KCDC::Shared::Game::DoorDefinition &definition, MafiaNet::VirtualWorldId virtualWorld, std::string &error) {
         const std::uint16_t modelIndex             = KCDC::Shared::Game::ResolveDoorModel(definition.model);
         const KCDC::Shared::Game::DoorModel *model = KCDC::Shared::Game::DoorModelAt(modelIndex);
         if (model == nullptr) {
             error = "'" + definition.model + "' is not a door model";
-            return nullptr;
+            return 0;
         }
         // The door's wire format carries positions within the world's bounds only.
         if (!KCDC::Shared::Game::IsWorldPosition(definition.position) || !KCDC::Shared::Game::IsUsableRotation(definition.rotation)) {
             error = "the position is outside the world or the rotation is not finite";
-            return nullptr;
+            return 0;
         }
         if (definition.name.size() > KCDC::Shared::Game::DoorDefinition::kMaxNameLength) {
             error = "the name is longer than 64 bytes";
-            return nullptr;
+            return 0;
         }
         if (!definition.keyItem.empty() && (!KCDC::Shared::Game::ItemClassIdFromGuid(definition.keyItem).IsValid() || KCDC::Shared::Game::FindItemClass(definition.keyItem) == nullptr)) {
             error = "keyItem '" + definition.keyItem + "' is not an item class this build knows";
-            return nullptr;
+            return 0;
         }
 
         const std::uint64_t serial   = _nextHungSerial++;
@@ -347,13 +358,13 @@ namespace KCDC::Features::Door {
         placement.dynamicKey                         = false;
         placement.model                              = modelIndex;
 
-        auto *entity = Materialize(placement, virtualWorld, &hung->spawned);
-        if (entity == nullptr) {
+        const std::uint64_t entity = Materialize(placement, virtualWorld, &hung->spawned);
+        if (entity == 0) {
             error = "the door entity could not be created";
-            return nullptr;
+            return 0;
         }
         _hung.emplace(placement.guid, std::move(hung));
-        Framework::Logging::GetLogger(kLogger)->info("Hung door {:016x} ('{}') in world {} at {:.2f}, {:.2f}, {:.2f}", entity->doorGuid, model->path, virtualWorld, position.x, position.y, position.z);
+        Framework::Logging::GetLogger(kLogger)->info("Hung door {:016x} ('{}') in world {} at {:.2f}, {:.2f}, {:.2f}", placement.guid, model->path, virtualWorld, position.x, position.y, position.z);
         return entity;
     }
 
@@ -367,8 +378,8 @@ namespace KCDC::Features::Door {
         key.doorGuid     = door.doorGuid;
         _index.erase(key);
         _hung.erase(hung);
-        if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->DestroyEntity(&door);
+        if (Framework::CoreModules::GetReplication() != nullptr) {
+            KCDC::Core::EntityWorld().Destroy(door.GetNetworkID());
         }
     }
 
@@ -405,7 +416,7 @@ namespace KCDC::Features::Door {
         key.virtualWorld = door.GetVirtualWorld();
         key.doorGuid     = door.doorGuid;
         const auto found = _index.find(key);
-        return found != _index.end() && found->second.entity == &door ? &found->second : nullptr;
+        return found != _index.end() && found->second.networkId == const_cast<KCDC::Shared::Entities::DoorEntity &>(door).GetNetworkID() ? &found->second : nullptr;
     }
 
     const KCDC::Shared::Game::DoorPlacement *DoorService::PlacementOf(const KCDC::Shared::Entities::DoorEntity &door) const {
@@ -423,18 +434,32 @@ namespace KCDC::Features::Door {
         ++door.stateToken;
     }
 
-    void DoorService::ProcessInteraction(const KCDC::Shared::RPC::DoorInteraction &interaction, KCDC::Shared::Entities::HumanEntity &actor) {
+    void DoorService::ProcessInteraction(const KCDC::Shared::RPC::DoorInteraction &interaction, std::uint64_t actorNetworkId) {
         const auto logger = Framework::Logging::GetLogger(kLogger);
         if (interaction.levelHash != _levelHash) {
-            logger->warn("Rejected door interaction from actor {} for level {:#x}; server level '{}' hashes to {:#x}", actor.GetNetworkID(), interaction.levelHash, _level, _levelHash);
+            logger->warn("Rejected door interaction from actor {} for level {:#x}; server level '{}' hashes to {:#x}", actorNetworkId, interaction.levelHash, _level, _levelHash);
             return;
         }
 
-        const MafiaNet::VirtualWorldId virtualWorld = actor.GetVirtualWorld();
-        auto *door                                  = Resolve(interaction.doorGuid, virtualWorld);
-        DoorRecord *record                          = door != nullptr ? FindRecord(door->doorGuid, door->copyWorld) : nullptr;
+        // The actor's world names the copy; the door is resolved, and perhaps
+        // built, with nothing held, then both are taken together.
+        MafiaNet::VirtualWorldId virtualWorld = MafiaNet::VIRTUAL_WORLD_GLOBAL;
+        {
+            const Framework::Networking::Replication::ConstRef<KCDC::Shared::Entities::HumanEntity> actor = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity>(actorNetworkId);
+            if (!actor) {
+                return;
+            }
+            virtualWorld = actor->GetVirtualWorld();
+        }
+        const std::uint64_t doorNetworkId = Resolve(interaction.doorGuid, virtualWorld);
+
+        auto [actor, door] = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::DoorEntity>(actorNetworkId, doorNetworkId);
+        if (!actor) {
+            return;
+        }
+        DoorRecord *record = door ? FindRecord(door->doorGuid, door->copyWorld) : nullptr;
         if (record == nullptr) {
-            logger->warn("Rejected door interaction from actor {} for {:016x}: {}", actor.GetNetworkID(), interaction.doorGuid, IsRemoved(interaction.doorGuid, virtualWorld) ? "a level edit has the door out of this world" : "no such door");
+            logger->warn("Rejected door interaction from actor {} for {:016x}: {}", actorNetworkId, interaction.doorGuid, IsRemoved(interaction.doorGuid, virtualWorld) ? "a level edit has the door out of this world" : "no such door");
             return;
         }
 
@@ -443,16 +468,16 @@ namespace KCDC::Features::Door {
         report.locked                                 = door->locked;
         report.lockedByServer                         = record->lockedByServer;
         report.usable                                 = door->usable;
-        report.actorX                                 = actor.position.x;
-        report.actorY                                 = actor.position.y;
-        report.actorZ                                 = actor.position.z;
+        report.actorX                                 = actor->position.x;
+        report.actorY                                 = actor->position.y;
+        report.actorZ                                 = actor->position.z;
         report.event                                  = interaction.event;
         report.reportedOpen                           = interaction.open;
         report.reportedLocked                         = interaction.locked;
         const KCDC::Shared::Game::DoorVerdict verdict = KCDC::Shared::Game::EvaluateDoorReport(*record->placement, report);
 
         if (verdict.refusal != nullptr) {
-            logger->warn("Refused door {} on {:016x} by actor {}: {}", EventName(interaction.event), interaction.doorGuid, actor.GetNetworkID(), verdict.refusal);
+            logger->warn("Refused door {} on {:016x} by actor {}: {}", EventName(interaction.event), interaction.doorGuid, actorNetworkId, verdict.refusal);
             Correct(*door);
             return;
         }
@@ -468,10 +493,12 @@ namespace KCDC::Features::Door {
         else {
             // Every change is put to the scripts before any of it is applied. A
             // handler that changes the door itself has decided for this report.
-            const std::uint64_t doorNetworkId  = door->GetNetworkID();
-            const std::uint64_t actorNetworkId = actor.GetNetworkID();
-            const std::uint32_t tokenBefore    = door->stateToken;
-            bool accepted                      = true;
+            // The handlers run synchronously and may reach either entity, so
+            // both are let go for them.
+            const std::uint32_t tokenBefore = door->stateToken;
+            actor.Reset();
+            door.Reset();
+            bool accepted = true;
             // A refused change ends the report: the push behind a refused
             // unlock never happens, so it is not put to the handlers.
             for (std::size_t index = 0; index < verdict.actionCount && accepted; ++index) {
@@ -479,12 +506,13 @@ namespace KCDC::Features::Door {
             }
             // A handler can take the door down, out of the world, or the actor
             // away: nothing from before the events is used without a look-up.
-            auto *replication = Framework::CoreModules::GetReplication();
-            door              = replication != nullptr ? replication->GetEntity<KCDC::Shared::Entities::DoorEntity>(doorNetworkId) : nullptr;
-            record            = door != nullptr ? FindRecord(door->doorGuid, door->copyWorld) : nullptr;
-            if (record == nullptr || replication->GetEntityByNetworkID(actorNetworkId) == nullptr || IsRemoved(door->doorGuid, door->copyWorld)) {
+            auto [actorAfter, doorAfter] = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::DoorEntity>(actorNetworkId, doorNetworkId);
+            record                       = doorAfter ? FindRecord(doorAfter->doorGuid, doorAfter->copyWorld) : nullptr;
+            if (record == nullptr || !actorAfter || IsRemoved(doorAfter->doorGuid, doorAfter->copyWorld)) {
                 return;
             }
+            actor = std::move(actorAfter);
+            door  = std::move(doorAfter);
             if (!accepted || door->stateToken != tokenBefore) {
                 Correct(*door);
                 return;
@@ -505,32 +533,23 @@ namespace KCDC::Features::Door {
         }
 
         KCDC::Shared::RPC::DoorInteraction relay = interaction;
-        relay.actorNetworkId                     = actor.GetNetworkID();
+        relay.actorNetworkId                     = actorNetworkId;
         relay.open                               = verdict.open;
         relay.locked                             = verdict.locked;
         relay.copyWorld                          = door->copyWorld;
-        RelayInteraction(relay, actor);
+        const MafiaNet::PeerGuid actorOwner      = actor->ownerGUID;
+        // The relay asks for the actor's streaming peers: nothing may be held.
+        actor.Reset();
+        door.Reset();
+        RelayInteraction(relay, actorNetworkId, actorOwner);
     }
 
     // Only a viewer with the acting body streamed in can replay its half --
     // exactly the peers that have it constructed. A viewer outside still gets
     // the door entity's state.
-    std::size_t DoorService::RelayInteraction(KCDC::Shared::RPC::DoorInteraction &interaction, KCDC::Shared::Entities::HumanEntity &actor) const {
-        auto *replication = Framework::CoreModules::GetReplication();
-        auto *net         = Framework::CoreModules::GetNetworkPeer();
-        if (replication == nullptr || net == nullptr) {
-            return 0;
-        }
-
-        std::size_t recipients = 0;
-        interaction.relayedAt  = MafiaNet::GetTime();
-        replication->ForEachStreamingPeer(&actor, [&](MafiaNet::PeerGuid peer) {
-            if (peer != actor.ownerGUID) {
-                net->SendRPC(interaction, MafiaNet::ToGuid(peer), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered, Framework::Networking::Channel::Presentation);
-                ++recipients;
-            }
-        });
-        return recipients;
+    std::size_t DoorService::RelayInteraction(KCDC::Shared::RPC::DoorInteraction &interaction, std::uint64_t actorNetworkId, MafiaNet::PeerGuid actorOwner) const {
+        interaction.relayedAt = MafiaNet::GetTime();
+        return KCDC::RelayToStreamingPeers(interaction, actorNetworkId, actorOwner, Framework::Networking::Channel::Presentation);
     }
 
     void DoorService::SetLock(KCDC::Shared::Entities::DoorEntity &door, bool locked) {
@@ -577,8 +596,9 @@ namespace KCDC::Features::Door {
         if (IsRemoved(guid, world)) {
             return true;
         }
-        if (const auto *door = Find(guid, world)) {
-            return !door->locked;
+        if (const std::uint64_t doorId = Find(guid, world); doorId != 0) {
+            const Framework::Networking::Replication::ConstRef<KCDC::Shared::Entities::DoorEntity> door = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::DoorEntity>(doorId);
+            return !door || !door->locked;
         }
         const auto placement = _catalog.find(guid);
         return placement == _catalog.end() || !placement->second->startsLocked;
@@ -588,7 +608,11 @@ namespace KCDC::Features::Door {
         if (IsRemoved(guid, world)) {
             return Shared::Game::DoorPassage::Ready;
         }
-        auto *door = Resolve(guid, world);
+        const std::uint64_t doorId = Resolve(guid, world);
+        Framework::Networking::Replication::Ref<KCDC::Shared::Entities::DoorEntity> door;
+        if (doorId != 0) {
+            door = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::DoorEntity>(doorId);
+        }
         if (!door) {
             return Shared::Game::DoorPassage::Blocked;
         }
@@ -646,9 +670,17 @@ namespace KCDC::Features::Door {
             return;
         }
 
-        auto *replication = Framework::CoreModules::GetReplication();
-        auto *caller      = replication != nullptr ? replication->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(sender) : nullptr;
-        if (caller == nullptr) {
+        auto *replication                    = Framework::CoreModules::GetReplication();
+        MafiaNet::VirtualWorldId callerWorld = MafiaNet::VIRTUAL_WORLD_GLOBAL;
+        bool callerFound                     = false;
+        if (replication != nullptr) {
+            const Framework::Networking::Replication::ConstRef<KCDC::Shared::Entities::HumanEntity> caller = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity>(replication->GetViewerId(sender));
+            if (caller) {
+                callerFound = true;
+                callerWorld = caller->GetVirtualWorld();
+            }
+        }
+        if (!callerFound) {
             SettleNearest(answer.requestId, NearestDoor {false, "Your body is no longer on the server.", 0, {}, 0.0F, false, false});
             return;
         }
@@ -661,22 +693,22 @@ namespace KCDC::Features::Door {
             return;
         }
 
-        if (Resolve(answer.doorGuid, caller->GetVirtualWorld()) == nullptr) {
-            SettleNearest(answer.requestId, NearestDoor {false, IsRemoved(answer.doorGuid, caller->GetVirtualWorld()) ? "That door has been taken out." : "The level places no such door.", 0, {}, 0.0F, false, false});
+        if (Resolve(answer.doorGuid, callerWorld) == 0) {
+            SettleNearest(answer.requestId, NearestDoor {false, IsRemoved(answer.doorGuid, callerWorld) ? "That door has been taken out." : "The level places no such door.", 0, {}, 0.0F, false, false});
             return;
         }
 
         SettleNearest(answer.requestId, NearestDoor {true, {}, answer.doorGuid, answer.name, answer.distance, answer.open, answer.locked});
     }
 
-    std::vector<KCDC::Shared::Entities::DoorEntity *> DoorService::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) const {
-        std::vector<KCDC::Shared::Entities::DoorEntity *> doors;
+    std::vector<std::uint64_t> DoorService::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) const {
+        std::vector<std::uint64_t> doors;
         doors.reserve(_index.size());
         for (const auto &entry : _index) {
-            if (entry.second.entity == nullptr || (virtualWorld.has_value() && entry.first.virtualWorld != *virtualWorld) || !IsLive(entry.second) || IsRemoved(entry.first.doorGuid, entry.first.virtualWorld)) {
+            if (entry.second.networkId == 0 || (virtualWorld.has_value() && entry.first.virtualWorld != *virtualWorld) || !IsLive(entry.second) || IsRemoved(entry.first.doorGuid, entry.first.virtualWorld)) {
                 continue;
             }
-            doors.push_back(entry.second.entity);
+            doors.push_back(entry.second.networkId);
         }
         return doors;
     }

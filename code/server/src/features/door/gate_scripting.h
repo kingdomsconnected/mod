@@ -1,5 +1,6 @@
 #pragma once
 
+#include <networking/replication/world.h>
 #include <unordered_map>
 
 #include "shared/features/door/gate_entity.h"
@@ -25,7 +26,7 @@ namespace KCDC::Scripting {
         Gate(std::uint64_t networkId): Framework::Scripting::Builtins::Entity(networkId) {}
 
         // The live gate, or nullptr once it has gone.
-        Shared::Entities::GateEntity *ResolveGate() const;
+        Framework::Networking::Replication::Ref<Shared::Entities::GateEntity> ResolveGate() const;
 
         // The level's own EntityGuid, as sixteen hex digits.
         std::string GetGuid() const;

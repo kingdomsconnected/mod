@@ -4,10 +4,10 @@
 #include "npc_inventory_module.h"
 
 #include "core/server.h"
+#include "core/tick_rpc.h"
 #include "features/animation/animation_verbs.h"
 #include "features/navigation/navigation_service.h"
 #include "features/npc/npc_scripting.h"
-#include "features/player/player_combatant.h"
 
 #include "shared/entity_filter.h"
 #include "shared/features/npc/npc_rpc.h"
@@ -22,6 +22,8 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
+#include <networking/sender.h>
 
 #include <mafianet/get_time.h>
 #include <mafianet/virtual_world.h>
@@ -109,56 +111,123 @@ namespace KCDC::Features::Npc {
             Republish(npc, order);
         }
 
-        /** Attack orders only name a live replicated combatant in the same world. */
-        bool CanAttack(Shared::Entities::NpcEntity *npc, std::uint64_t targetId) {
-            if (npc == nullptr || !npc->alive || targetId == npc->GetNetworkID()) {
-                return false;
+        /**
+         * What an order is told of the body it follows, pursues or flees,
+         * copied out under a read handle of its own so that nothing else is
+         * held while it is taken.
+         */
+        struct TargetView {
+            /** It resolved, as any entity. */
+            bool exists = false;
+            /** It is a player or an NPC, the only bodies an attack may name. */
+            bool combatant = false;
+            bool ready     = false;
+            bool valid     = false;
+            bool canAct    = false;
+            glm::vec3 position {0.0F};
+            MafiaNet::VirtualWorldId virtualWorld = MafiaNet::VIRTUAL_WORLD_GLOBAL;
+        };
+
+        /** Reads the entity a network id names. Takes its own handle: call with none held. */
+        TargetView ReadTarget(std::uint64_t networkId) {
+            TargetView view;
+            if (networkId == 0 || Replication() == nullptr) {
+                return view;
             }
-            const auto target = KCDC::Features::Player::Combatant::Find(targetId);
-            if (!target || !MafiaNet::VirtualWorldsCanSee(npc->GetVirtualWorld(), target.entity->GetVirtualWorld()) || glm::distance(npc->position, target.Position()) > Shared::Game::NpcIntent::kMaxAttackRange) {
-                return false;
+            Framework::Networking::Replication::World &world = KCDC::Core::EntityWorld();
+            if (Framework::Networking::Replication::ConstRef<Shared::Entities::NpcEntity> npc = world.Read<Shared::Entities::NpcEntity>(networkId)) {
+                view.exists       = true;
+                view.combatant    = true;
+                view.ready        = npc->transformReady;
+                view.valid        = npc->alive;
+                view.canAct       = npc->alive;
+                view.position     = npc->position;
+                view.virtualWorld = npc->GetVirtualWorld();
+                return view;
             }
-            return target.Ready() && target.Valid() && target.CanAct();
+            if (Framework::Networking::Replication::ConstRef<Shared::Entities::HumanEntity> human = world.Read<Shared::Entities::HumanEntity>(networkId)) {
+                view.exists       = true;
+                view.combatant    = true;
+                view.ready        = human->transformReady;
+                view.valid        = human->soul.valid;
+                view.canAct       = human->soul.CanAct();
+                view.position     = human->position;
+                view.virtualWorld = human->GetVirtualWorld();
+                return view;
+            }
+            if (Framework::Networking::Replication::ConstRef<Framework::Networking::Replication::NetworkEntity> entity = world.Read<Framework::Networking::Replication::NetworkEntity>(networkId)) {
+                view.exists       = true;
+                view.position     = entity->position;
+                view.virtualWorld = entity->GetVirtualWorld();
+            }
+            return view;
         }
 
-        /** What an order is told about its NPC this tick. */
-        NpcOrderContext ContextFor(Shared::Entities::NpcEntity *npc, const NpcOrder &order, MafiaNet::Time now) {
+        /** Attack orders only name a live replicated combatant in the same world. */
+        bool CanAttack(const Shared::Entities::NpcEntity &npc, std::uint64_t npcNetworkId, std::uint64_t targetId, const TargetView &target) {
+            if (!npc.alive || targetId == npcNetworkId) {
+                return false;
+            }
+            if (!target.combatant || !MafiaNet::VirtualWorldsCanSee(npc.GetVirtualWorld(), target.virtualWorld) || glm::distance(npc.position, target.position) > Shared::Game::NpcIntent::kMaxAttackRange) {
+                return false;
+            }
+            return target.ready && target.valid && target.canAct;
+        }
+
+        /**
+         * What an order is told about its NPC, from the NPC alone: enough for
+         * a command, a patrol or a status read. Asks the world for nothing, so
+         * a verb may call it with the NPC's handle held. The follow target and
+         * the door callback are added by `GatherContext`.
+         */
+        NpcOrderContext ContextFor(const Shared::Entities::NpcEntity &npc, MafiaNet::Time now) {
             NpcOrderContext context;
             context.now            = now;
-            context.position       = npc->position;
-            context.hasSimulator   = npc->ownerGUID != MafiaNet::UNASSIGNED_PEER_GUID;
-            context.active         = npc->alive && !Shared::Game::HasFlag(npc->flags, Shared::Game::NpcFlags::Frozen);
+            context.position       = npc.position;
+            context.hasSimulator   = npc.ownerGUID != MafiaNet::UNASSIGNED_PEER_GUID;
+            context.active         = npc.alive && !Shared::Game::HasFlag(npc.flags, Shared::Game::NpcFlags::Frozen);
             context.meshReady      = Server::Get()->GetNavigation().IsReady();
-            context.reportStatus   = npc->intentStatus;
-            context.reportRevision = npc->statusRevision;
-            context.intentRevision = npc->intentRevision;
-            if (npc->CanOpenDoors()) {
-                context.doorPassage = [npc, now](std::uint64_t guid) { return Server::Get()->GetDoors().PreparePassage(guid, npc->GetVirtualWorld(), npc->position, now); };
-            }
-            if (order.Goal().kind == Shared::Game::NpcIntentKind::Follow || (order.Goal().kind == Shared::Game::NpcIntentKind::Attack && CanAttack(npc, order.Goal().targetNetworkId))) {
-                auto *replication = Replication();
-                auto *target      = replication != nullptr ? replication->GetEntityByNetworkID(order.Goal().targetNetworkId) : nullptr;
-                if (target != nullptr && MafiaNet::VirtualWorldsCanSee(npc->GetVirtualWorld(), target->GetVirtualWorld())) {
-                    context.followTarget = target->position;
-                }
-            }
+            context.reportStatus   = npc.intentStatus;
+            context.reportRevision = npc.statusRevision;
+            context.intentRevision = npc.intentRevision;
             return context;
         }
 
-        /** The player entity behind a NetworkID, or null. */
-        Shared::Entities::HumanEntity *Player(std::uint64_t networkId) {
-            auto *replication = Replication();
-            return replication != nullptr && networkId != 0 ? replication->GetEntity<Shared::Entities::HumanEntity>(networkId) : nullptr;
-        }
-
-        /** The NetworkID of the avatar belonging to a connection, or 0. */
-        std::uint64_t PlayerIdOf(MafiaNet::PeerGuid guid) {
-            auto *replication = Replication();
-            if (replication == nullptr || guid == MafiaNet::UNASSIGNED_PEER_GUID) {
-                return 0;
+        /**
+         * What an order is told about its NPC this tick, with the follow
+         * target and the door callback. Reads the target and then the NPC,
+         * each under a handle of its own: call with no handle held. Empty
+         * when the NPC is gone. The door callback reads `*livePosition` when
+         * it is asked; the caller keeps that alive and current for as long as
+         * the context is used.
+         */
+        std::optional<NpcOrderContext> GatherContext(std::uint64_t networkId, const NpcOrder &order, MafiaNet::Time now, const glm::vec3 *livePosition) {
+            NpcOrderContext context;
+            bool canOpenDoors                      = false;
+            MafiaNet::VirtualWorldId virtualWorld  = MafiaNet::VIRTUAL_WORLD_GLOBAL;
+            bool attackable                        = false;
+            const Shared::Game::NpcIntentKind kind = order.Goal().kind;
+            const std::uint64_t targetId           = order.Goal().targetNetworkId;
+            const TargetView target                = kind == Shared::Game::NpcIntentKind::Follow || kind == Shared::Game::NpcIntentKind::Attack ? ReadTarget(targetId) : TargetView {};
+            {
+                Framework::Networking::Replication::ConstRef<Shared::Entities::NpcEntity> npc = KCDC::Core::EntityWorld().Read<Shared::Entities::NpcEntity>(networkId);
+                if (!npc) {
+                    return std::nullopt;
+                }
+                context      = ContextFor(*npc, now);
+                canOpenDoors = npc->CanOpenDoors();
+                virtualWorld = npc->GetVirtualWorld();
+                attackable   = kind == Shared::Game::NpcIntentKind::Attack && CanAttack(*npc, networkId, targetId, target);
             }
-            auto *viewer = replication->GetViewerAs<Shared::Entities::HumanEntity>(guid);
-            return viewer != nullptr ? viewer->GetNetworkID() : 0;
+            if (canOpenDoors) {
+                context.doorPassage = [virtualWorld, livePosition, now](std::uint64_t guid) { return Server::Get()->GetDoors().PreparePassage(guid, virtualWorld, *livePosition, now); };
+            }
+            if (kind == Shared::Game::NpcIntentKind::Follow || attackable) {
+                if (target.exists && MafiaNet::VirtualWorldsCanSee(virtualWorld, target.virtualWorld)) {
+                    context.followTarget = target.position;
+                }
+            }
+            return context;
         }
 
         /** Applies the shared half of Spawn and Adopt. */
@@ -205,12 +274,27 @@ namespace KCDC::Features::Npc {
             npc->streaming.range = Shared::Entities::NpcEntity::kStreamRange;
             npc->SetVirtualWorld(params.virtualWorld == 0xFFFFFFFFU ? MafiaNet::VIRTUAL_WORLD_GLOBAL : static_cast<MafiaNet::VirtualWorldId>(params.virtualWorld));
         }
+
+        /**
+         * Despawns an NPC by id: raises `npcDestroy` while it still resolves,
+         * then forgets its order and inventory and destroys it. Raises a
+         * script event, so call with no handle held.
+         */
+        void DestroyNow(std::uint64_t networkId) {
+            if (Replication() == nullptr || !KCDC::Core::EntityWorld().Is<Shared::Entities::NpcEntity>(networkId)) {
+                return;
+            }
+            // While it can still be read, as every other feature here does.
+            Scripting::Events::NpcDestroyed(networkId);
+            NpcOrders::Get().Erase(networkId);
+            NpcInventoryModule::Get().Destroy(networkId);
+            KCDC::Core::EntityWorld().Destroy(networkId);
+        }
     } // namespace
 
     void Npcs::Install() {
-        auto *net         = Framework::CoreModules::GetNetworkPeer();
         auto *replication = Replication();
-        if (net == nullptr || replication == nullptr) {
+        if (KCDC::Core::GetNetworkServer() == nullptr || replication == nullptr) {
             Framework::Logging::GetLogger(kLogger)->error("NPC installation has no network peer");
             return;
         }
@@ -219,10 +303,15 @@ namespace KCDC::Features::Npc {
 
         // The framework elects the simulator; what belongs here is only what the
         // game makes of the result: telling every observer who is running the
-        // body, and telling resources.
-        replication->Delegation().AddSimulatorChangedHandler([](Framework::Networking::Replication::NetworkEntity *entity, MafiaNet::PeerGuid, MafiaNet::PeerGuid current, Framework::Networking::Replication::DelegationChange) {
-            auto *npc = dynamic_cast<Shared::Entities::NpcEntity *>(entity);
-            if (npc == nullptr) {
+        // body, and telling resources. Called once the delegation pass is over,
+        // with nothing held; the NPC may have changed again or gone since.
+        replication->Delegation().AddSimulatorChangedHandler([](std::uint64_t networkId, MafiaNet::PeerGuid, MafiaNet::PeerGuid current, Framework::Networking::Replication::DelegationChange) {
+            // The viewer table takes no entity lock; the player is checked by
+            // type, which takes none either, before the NPC is taken.
+            const std::uint64_t viewerId = current != MafiaNet::UNASSIGNED_PEER_GUID ? Framework::CoreModules::GetReplication()->GetViewerId(current) : 0;
+            const std::uint64_t playerId = viewerId != 0 && KCDC::Core::EntityWorld().Is<Shared::Entities::HumanEntity>(viewerId) ? viewerId : 0;
+            Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> npc = KCDC::Core::EntityWorld().Write<Shared::Entities::NpcEntity>(networkId);
+            if (!npc) {
                 return;
             }
             // The entity's own OnSimulatorChanged has already bumped the
@@ -231,7 +320,7 @@ namespace KCDC::Features::Npc {
             // order that has ended is neither walked again nor reported
             // again -- unless a route is still being planned, in which case
             // the plan publishes it.
-            NpcOrder &order = NpcOrders::Get().For(npc->GetNetworkID());
+            NpcOrder &order = NpcOrders::Get().For(networkId);
             order.OnSimulatorChanged(MafiaNet::GetTime());
             if (!order.NeedsPlan()) {
                 npc->intent = order.SimulatorIntent(npc->position);
@@ -240,25 +329,28 @@ namespace KCDC::Features::Npc {
             // Written after the handover rather than inside it: the field is
             // a player NetworkID, and only the server can map a connection
             // to one.
-            npc->simulatorNetworkId = PlayerIdOf(current);
-            Publish(npc);
-            KCDC::Features::Animation::Animations::SimulatorChanged(npc);
-            Scripting::Events::NpcSimulatorChanged(npc->GetNetworkID(), npc->simulatorNetworkId);
+            npc->simulatorNetworkId = playerId;
+            Publish(&*npc);
+            KCDC::Features::Animation::Animations::SimulatorChanged(&*npc);
+            // Raised once the handle is let go.
+            Scripting::Events::NpcSimulatorChanged(networkId, playerId);
         });
 
-        net->RegisterRPC<Shared::RPC::NpcInteract>([](const Shared::RPC::NpcInteract &message, MafiaNet::Packet *packet) {
-            if (packet == nullptr || !message.IsSane()) {
-                return;
-            }
-            auto *npc = Find(message.npcNetworkId);
-            if (npc == nullptr || !Shared::Game::HasFlag(npc->flags, Shared::Game::NpcFlags::Interactable)) {
+        KCDC::Core::RegisterTickRPC<Shared::RPC::NpcInteract>([](const Shared::RPC::NpcInteract &message, Framework::Networking::Sender sender) {
+            if (!message.IsSane()) {
                 return;
             }
             // Who, from the connection rather than from the message: a client
             // can only ever interact as itself.
-            const std::uint64_t playerId = PlayerIdOf(MafiaNet::ToPeerGuid(packet->guid));
-            auto *player                 = Player(playerId);
-            if (player == nullptr || !MafiaNet::VirtualWorldsCanSee(npc->GetVirtualWorld(), player->GetVirtualWorld())) {
+            const std::uint64_t playerId = sender.Avatar();
+            if (playerId == 0) {
+                return;
+            }
+            auto [npc, player] = KCDC::Core::EntityWorld().Write<Shared::Entities::NpcEntity, Shared::Entities::HumanEntity>(message.npcNetworkId, playerId);
+            if (!npc || !Shared::Game::HasFlag(npc->flags, Shared::Game::NpcFlags::Interactable)) {
+                return;
+            }
+            if (!player || !MafiaNet::VirtualWorldsCanSee(npc->GetVirtualWorld(), player->GetVirtualWorld())) {
                 return;
             }
 
@@ -272,22 +364,25 @@ namespace KCDC::Features::Npc {
             Scripting::Events::NpcInteracted(npc->GetNetworkID(), playerId);
         });
 
-        net->RegisterRPC<Shared::RPC::NpcDamage>([](const Shared::RPC::NpcDamage &message, MafiaNet::Packet *packet) {
-            if (packet == nullptr || !message.IsSane()) {
+        KCDC::Core::RegisterTickRPC<Shared::RPC::NpcDamage>([](const Shared::RPC::NpcDamage &message, Framework::Networking::Sender sender) {
+            if (!message.IsSane()) {
                 return;
             }
-            auto *npc = Find(message.npcNetworkId);
-            if (npc == nullptr) {
+            // The attacker is the connection's own player, checked by type
+            // without a lock before the NPC is taken.
+            const std::uint64_t avatarId   = sender.Avatar();
+            const std::uint64_t attackerId = avatarId != 0 && KCDC::Core::EntityWorld().Is<Shared::Entities::HumanEntity>(avatarId) ? avatarId : 0;
+            Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> npc = KCDC::Core::EntityWorld().Write<Shared::Entities::NpcEntity>(message.npcNetworkId);
+            if (!npc) {
                 return;
             }
             if (!npc->alive || npc->spawnEpoch != message.victimEpoch) {
                 return;
             }
-            const std::uint64_t attackerId = PlayerIdOf(MafiaNet::ToPeerGuid(packet->guid));
             if (attackerId == 0) {
                 return;
             }
-            Damage(npc, attackerId, message.amount);
+            Damage(&*npc, attackerId, message.amount);
         });
     }
 
@@ -297,13 +392,13 @@ namespace KCDC::Features::Npc {
         }
     }
 
-    Shared::Entities::NpcEntity *Npcs::Spawn(const SpawnParams &params) {
+    std::uint64_t Npcs::Spawn(const SpawnParams &params) {
         auto *replication = Replication();
         if (replication == nullptr) {
-            return nullptr;
+            return 0;
         }
         if (!Shared::Game::IsFinite(params.position) || !Shared::Game::IsUsableRotation(params.rotation)) {
-            return nullptr;
+            return 0;
         }
 
         std::string soulGuid   = params.soul;
@@ -311,7 +406,7 @@ namespace KCDC::Features::Npc {
         std::string outfit     = params.outfit;
         if (const auto *animal = Shared::Game::FindAnimal(params.soul)) {
             if (!actorClass.empty() && actorClass != animal->actorClass) {
-                return nullptr;
+                return 0;
             }
             soulGuid   = animal->soulGuid;
             actorClass = animal->actorClass;
@@ -326,65 +421,74 @@ namespace KCDC::Features::Npc {
             }
         }
         if (Shared::Game::IsAnimalClass(actorClass) && (!outfit.empty() || !params.wearing.empty() || !params.appearance.IsEmpty())) {
-            return nullptr;
+            return 0;
         }
         if (soulGuid.empty() && !Shared::Game::IsAnimalClass(actorClass)) {
             soulGuid = Shared::Entities::NpcEntity::kDefaultSoulGuid;
         }
 
-        auto *npc = replication->CreateEntity<Shared::Entities::NpcEntity>();
-        if (npc == nullptr) {
-            return nullptr;
+        std::uint64_t networkId = 0;
+        {
+            Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> npc = KCDC::Core::EntityWorld().Create<Shared::Entities::NpcEntity>();
+            if (!npc) {
+                return 0;
+            }
+
+            // Before the handle is let go, so identity rides the construction
+            // snapshot and a late joiner spawns the same body everyone else
+            // sees rather than a default one corrected a tick later.
+            npc->soulGuid   = soulGuid;
+            npc->actorClass = actorClass;
+            npc->levelGuid  = 0;
+
+            SpawnParams applied = params;
+            applied.outfit      = outfit;
+            ApplyParams(&*npc, applied);
+            NpcInventoryModule::Get().Create(*npc);
+
+            Framework::Logging::GetLogger(kLogger)->info("Spawned NPC {} (soul '{}', class '{}', name '{}') at {:.2f}, {:.2f}, {:.2f}", npc->GetNetworkID(), npc->soulGuid, npc->SpawnClass(), npc->name, npc->position.x, npc->position.y, npc->position.z);
+            networkId = npc->GetNetworkID();
         }
 
-        // Before the entity replicates, so identity rides the construction
-        // snapshot and a late joiner spawns the same body everyone else sees
-        // rather than a default one corrected a tick later.
-        npc->soulGuid   = soulGuid;
-        npc->actorClass = actorClass;
-        npc->levelGuid  = 0;
-
-        SpawnParams applied = params;
-        applied.outfit      = outfit;
-        ApplyParams(npc, applied);
-        NpcInventoryModule::Get().Create(*npc);
-
-        Framework::Logging::GetLogger(kLogger)->info("Spawned NPC {} (soul '{}', class '{}', name '{}') at {:.2f}, {:.2f}, {:.2f}", npc->GetNetworkID(), npc->soulGuid, npc->SpawnClass(), npc->name, npc->position.x, npc->position.y, npc->position.z);
-
-        const auto networkId = npc->GetNetworkID();
         Scripting::Events::NpcSpawned(networkId);
         // Spawn listeners may remove the new body synchronously.
-        return replication->GetEntity<Shared::Entities::NpcEntity>(networkId);
+        return Find(networkId);
     }
 
-    Shared::Entities::NpcEntity *Npcs::Adopt(std::uint64_t levelGuid, const SpawnParams &params) {
+    std::uint64_t Npcs::Adopt(std::uint64_t levelGuid, const SpawnParams &params) {
         auto *replication = Replication();
         if (replication == nullptr || levelGuid == 0) {
-            return nullptr;
+            return 0;
         }
 
         // One NPC per level body: adopting the same guid twice would leave two
         // entities driving one body, each undoing the other.
-        Shared::Entities::NpcEntity *existing = nullptr;
-        replication->ForEach<Shared::Entities::NpcEntity>([&](Shared::Entities::NpcEntity *candidate) {
-            if (existing == nullptr && candidate->levelGuid == levelGuid) {
-                existing = candidate;
+        std::uint64_t existing = 0;
+        KCDC::Core::EntityWorld().ForEachRead<Shared::Entities::NpcEntity>([&](Framework::Networking::Replication::ConstRef<Shared::Entities::NpcEntity> &candidate) {
+            if (candidate->levelGuid == levelGuid) {
+                existing = candidate.Id();
+                return Framework::Networking::Replication::Walk::Stop;
             }
+            return Framework::Networking::Replication::Walk::Continue;
         });
-        if (existing != nullptr) {
+        if (existing != 0) {
             return existing;
         }
 
-        auto *npc = replication->CreateEntity<Shared::Entities::NpcEntity>();
-        if (npc == nullptr) {
-            return nullptr;
-        }
+        std::uint64_t networkId = 0;
+        {
+            Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> npc = KCDC::Core::EntityWorld().Create<Shared::Entities::NpcEntity>();
+            if (!npc) {
+                return 0;
+            }
 
-        npc->levelGuid  = levelGuid;
-        npc->soulGuid.clear();
-        npc->actorClass = params.actorClass;
-        ApplyParams(npc, params);
-        NpcInventoryModule::Get().Create(*npc);
+            npc->levelGuid = levelGuid;
+            npc->soulGuid.clear();
+            npc->actorClass = params.actorClass;
+            ApplyParams(&*npc, params);
+            NpcInventoryModule::Get().Create(*npc);
+            networkId = npc->GetNetworkID();
+        }
 
         // An adopted body is already standing somewhere; until a simulator says
         // where, the server's own guess is only as good as what the caller
@@ -394,24 +498,23 @@ namespace KCDC::Features::Npc {
             Framework::Logging::GetLogger(kLogger)->warn("Adopted level body {} without a position; it will stream from the origin until a client reports one", levelGuid);
         }
 
-        Framework::Logging::GetLogger(kLogger)->info("Adopted level body {} as NPC {}", levelGuid, npc->GetNetworkID());
-        const auto networkId = npc->GetNetworkID();
+        Framework::Logging::GetLogger(kLogger)->info("Adopted level body {} as NPC {}", levelGuid, networkId);
         Scripting::Events::NpcSpawned(networkId);
         // Spawn listeners may remove the new body synchronously.
-        return replication->GetEntity<Shared::Entities::NpcEntity>(networkId);
+        return Find(networkId);
     }
 
     void Npcs::Destroy(Shared::Entities::NpcEntity *npc) {
-        auto *replication = Replication();
-        if (npc == nullptr || replication == nullptr) {
+        if (npc == nullptr || Replication() == nullptr) {
             return;
         }
+        // The whole despawn waits for this thread to let go of its handles,
+        // so `npcDestroy` still runs while the NPC resolves and its handlers
+        // may read it.
         const std::uint64_t networkId = npc->GetNetworkID();
-        // While it can still be read, as every other feature here does.
-        Scripting::Events::NpcDestroyed(networkId);
-        NpcOrders::Get().Erase(networkId);
-        NpcInventoryModule::Get().Destroy(networkId);
-        replication->DestroyEntity(npc);
+        Framework::Networking::Replication::World::WhenNoneHeld([networkId] {
+            DestroyNow(networkId);
+        });
     }
 
     void Npcs::SetName(Shared::Entities::NpcEntity *npc, const std::string &name) {
@@ -622,7 +725,7 @@ namespace KCDC::Features::Npc {
         // reported as reached, the route would step on that report, and the
         // NPC would walk off again a moment after being told to stand still.
         NpcOrder &order = NpcOrders::Get().For(npc->GetNetworkID());
-        order.Command(intent, pathfinding, ContextFor(npc, order, MafiaNet::GetTime()));
+        order.Command(intent, pathfinding, ContextFor(*npc, MafiaNet::GetTime()));
         Settle(npc, order);
     }
 
@@ -639,7 +742,7 @@ namespace KCDC::Features::Npc {
 
     Shared::Game::NpcIntentStatus Npcs::GetStatus(Shared::Entities::NpcEntity *npc) {
         const NpcOrder *order = NpcOrders::Get().Find(npc->GetNetworkID());
-        return order != nullptr ? order->Status(ContextFor(npc, *order, MafiaNet::GetTime())) : Shared::Game::NpcIntentStatus::Idle;
+        return order != nullptr ? order->Status(ContextFor(*npc, MafiaNet::GetTime())) : Shared::Game::NpcIntentStatus::Idle;
     }
 
     bool Npcs::MoveTo(Shared::Entities::NpcEntity *npc, const glm::vec3 &point, Shared::Game::NpcSpeed speed, float arriveRadius, Pathfinding pathfinding) {
@@ -664,8 +767,14 @@ namespace KCDC::Features::Npc {
         SetIntent(npc, intent);
     }
 
-    bool Npcs::Attack(Shared::Entities::NpcEntity *npc, std::uint64_t targetNetworkId, bool bow) {
-        if (!CanAttack(npc, targetNetworkId) || (npc->IsAnimal() && (bow || !Shared::Game::IsPredatorClass(npc->actorClass)))) {
+    bool Npcs::Attack(std::uint64_t npcNetworkId, std::uint64_t targetNetworkId, bool bow) {
+        if (Replication() == nullptr || npcNetworkId == 0) {
+            return false;
+        }
+        // The target is read first, under its own handle, then the NPC.
+        const TargetView target                                                  = ReadTarget(targetNetworkId);
+        Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> npc = KCDC::Core::EntityWorld().Write<Shared::Entities::NpcEntity>(npcNetworkId);
+        if (!npc || !CanAttack(*npc, npcNetworkId, targetNetworkId, target) || (npc->IsAnimal() && (bow || !Shared::Game::IsPredatorClass(npc->actorClass)))) {
             return false;
         }
         Shared::Game::NpcIntent intent;
@@ -674,29 +783,35 @@ namespace KCDC::Features::Npc {
         intent.speed           = Shared::Game::NpcSpeed::Run;
         intent.radius          = bow ? Shared::Game::NpcIntent::kBowAttackRadius : Shared::Game::NpcIntent::kMeleeAttackRadius;
         intent.bow             = bow;
-        SetIntent(npc, intent);
+        SetIntent(&*npc, intent);
         return true;
     }
 
-    bool Npcs::Flee(Shared::Entities::NpcEntity *npc, const glm::vec3 &from, std::uint64_t threatNetworkId, Shared::Game::NpcSpeed speed, float distance) {
+    bool Npcs::Flee(std::uint64_t npcNetworkId, const glm::vec3 &from, std::uint64_t threatNetworkId, Shared::Game::NpcSpeed speed, float distance) {
         Shared::Game::NpcIntent intent;
         intent.kind            = Shared::Game::NpcIntentKind::Flee;
         intent.point           = from;
         intent.targetNetworkId = threatNetworkId;
         intent.speed           = speed;
         intent.radius          = distance > 0.0F ? distance : 25.0F;
+        if (Replication() == nullptr || npcNetworkId == 0) {
+            return false;
+        }
         if (threatNetworkId != 0) {
             // Where the threat stands now, which is what a body that steers
             // away runs from, and what an animal's escape runs from while its
-            // simulator cannot see the threat.
-            auto *replication = Replication();
-            auto *threat      = replication != nullptr && threatNetworkId != npc->GetNetworkID() ? replication->GetEntityByNetworkID(threatNetworkId) : nullptr;
-            if (threat == nullptr) {
+            // simulator cannot see the threat. Read before the NPC is taken.
+            const TargetView threat = threatNetworkId != npcNetworkId ? ReadTarget(threatNetworkId) : TargetView {};
+            if (!threat.exists) {
                 return false;
             }
-            intent.point = threat->position;
+            intent.point = threat.position;
         }
-        SetIntent(npc, intent);
+        Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> npc = KCDC::Core::EntityWorld().Write<Shared::Entities::NpcEntity>(npcNetworkId);
+        if (!npc) {
+            return false;
+        }
+        SetIntent(&*npc, intent);
         return true;
     }
 
@@ -714,7 +829,7 @@ namespace KCDC::Features::Npc {
         }
         RequireMesh(pathfinding);
         NpcOrder &order = NpcOrders::Get().For(npc->GetNetworkID());
-        order.Patrol(route, loop, speed, waitSeconds, pathfinding, ContextFor(npc, order, MafiaNet::GetTime()));
+        order.Patrol(route, loop, speed, waitSeconds, pathfinding, ContextFor(*npc, MafiaNet::GetTime()));
         Settle(npc, order);
         return true;
     }
@@ -732,7 +847,7 @@ namespace KCDC::Features::Npc {
         }
         RequireMesh(pathfinding);
         NpcOrder &order = NpcOrders::Get().For(npc->GetNetworkID());
-        order.Patrol(route, pathfinding, ContextFor(npc, order, MafiaNet::GetTime()));
+        order.Patrol(route, pathfinding, ContextFor(*npc, MafiaNet::GetTime()));
         Settle(npc, order);
         return true;
     }
@@ -765,33 +880,37 @@ namespace KCDC::Features::Npc {
         return true;
     }
 
-    void Npcs::PinSimulator(Shared::Entities::NpcEntity *npc, std::uint64_t playerNetworkId) {
+    void Npcs::PinSimulator(std::uint64_t npcNetworkId, std::uint64_t playerNetworkId) {
         auto *replication = Replication();
-        if (npc == nullptr || replication == nullptr) {
+        if (replication == nullptr || Find(npcNetworkId) == 0) {
             return;
         }
         if (playerNetworkId == 0) {
-            replication->Delegation().Unpin(npc);
+            replication->Delegation().Unpin(npcNetworkId);
             return;
         }
-        auto *player = Player(playerNetworkId);
-        if (player == nullptr) {
-            return;
+        MafiaNet::PeerGuid owner = MafiaNet::UNASSIGNED_PEER_GUID;
+        {
+            Framework::Networking::Replication::ConstRef<Shared::Entities::HumanEntity> player = KCDC::Core::EntityWorld().Read<Shared::Entities::HumanEntity>(playerNetworkId);
+            if (!player) {
+                return;
+            }
+            owner = player->ownerGUID;
         }
-        replication->Delegation().Pin(npc, player->ownerGUID);
+        // Pin runs a delegation pass, so it is asked with nothing held.
+        replication->Delegation().Pin(npcNetworkId, owner);
     }
 
-    Shared::Entities::NpcEntity *Npcs::Find(std::uint64_t networkId) {
-        auto *replication = Replication();
-        return replication != nullptr && networkId != 0 ? replication->GetEntity<Shared::Entities::NpcEntity>(networkId) : nullptr;
+    std::uint64_t Npcs::Find(std::uint64_t networkId) {
+        return Replication() != nullptr && networkId != 0 && KCDC::Core::EntityWorld().Is<Shared::Entities::NpcEntity>(networkId) ? networkId : 0;
     }
 
-    std::vector<Shared::Entities::NpcEntity *> Npcs::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
-        std::vector<Shared::Entities::NpcEntity *> npcs;
-        if (auto *replication = Replication()) {
-            replication->ForEach<Shared::Entities::NpcEntity>([&](Shared::Entities::NpcEntity *npc) {
-                if (Shared::Entities::InWorld(npc, virtualWorld)) {
-                    npcs.push_back(npc);
+    std::vector<std::uint64_t> Npcs::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
+        std::vector<std::uint64_t> npcs;
+        if (Replication() != nullptr) {
+            KCDC::Core::EntityWorld().ForEachRead<Shared::Entities::NpcEntity>([&](Framework::Networking::Replication::ConstRef<Shared::Entities::NpcEntity> &npc) {
+                if (Shared::Entities::InWorld(&*npc, virtualWorld)) {
+                    npcs.push_back(npc.Id());
                 }
             });
         }
@@ -799,9 +918,9 @@ namespace KCDC::Features::Npc {
     }
 
     std::size_t Npcs::DestroyAll(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
-        const std::vector<Shared::Entities::NpcEntity *> doomed = Collect(virtualWorld);
-        for (Shared::Entities::NpcEntity *npc : doomed) {
-            Destroy(npc);
+        const std::vector<std::uint64_t> doomed = Collect(virtualWorld);
+        for (const std::uint64_t networkId : doomed) {
+            DestroyNow(networkId);
         }
         return doomed.size();
     }
@@ -812,68 +931,115 @@ namespace KCDC::Features::Npc {
             return;
         }
 
-        const MafiaNet::Time now = MafiaNet::GetTime();
-        NpcOrders &orders        = NpcOrders::Get();
+        const MafiaNet::Time now                         = MafiaNet::GetTime();
+        NpcOrders &orders                                = NpcOrders::Get();
+        Framework::Networking::Replication::World &world = KCDC::Core::EntityWorld();
 
         // Callbacks may remove this or another NPC, or create a new one.
         // Iterate identities captured before dispatch, resolving each in turn.
+        // No NPC is held across an order's step: the step asks the door
+        // service, and events go out between the steps. The NPC is read for
+        // the context, and written once the order has moved it.
         std::vector<std::uint64_t> ids;
         orders.CollectIds(ids);
         for (const auto networkId : ids) {
-            auto *npc = Find(networkId);
-            if (!npc) {
+            if (Find(networkId) == 0) {
                 continue;
             }
-            NpcOrder &order               = orders.For(networkId);
-            const NpcOrderContext context = ContextFor(npc, order, now);
+            NpcOrder &order = orders.For(networkId);
+            glm::vec3 position {0.0F};
+            const std::optional<NpcOrderContext> gathered = GatherContext(networkId, order, now, &position);
+            if (!gathered) {
+                continue;
+            }
+            const NpcOrderContext &context = *gathered;
+            position                       = context.position;
 
-            const NpcOrderStep observed = order.Observe(context);
+            const NpcOrderStep observed    = order.Observe(context);
             const std::uint64_t generation = order.Generation();
             Scripting::EmitPatrolEvents(networkId, order.TakePatrolEvents());
-            if (Find(networkId) != npc || order.Generation() != generation) {
+            if (Find(networkId) == 0 || order.Generation() != generation) {
                 continue;
             }
             if (observed.announce) {
-                const std::uint32_t revision = npc->intentRevision;
+                const std::uint32_t revision = context.intentRevision;
                 Scripting::Events::NpcIntentFinished(networkId, Shared::Game::NpcIntentStatusName(*observed.announce));
                 // A handler that removed the NPC or gave it a new order has
                 // already settled what happens next.
-                if (Find(networkId) != npc || order.Generation() != generation || npc->intentRevision != revision || order.NeedsPlan()) {
+                std::uint32_t current = 0;
+                {
+                    Framework::Networking::Replication::ConstRef<Shared::Entities::NpcEntity> npc = world.Read<Shared::Entities::NpcEntity>(networkId);
+                    if (!npc) {
+                        continue;
+                    }
+                    current  = npc->intentRevision;
+                    position = npc->position;
+                }
+                if (order.Generation() != generation || current != revision || order.NeedsPlan()) {
                     continue;
                 }
             }
 
-            const glm::vec3 before      = npc->position;
-            const NpcOrderStep advanced = order.Advance(context, npc->position);
-            if (!context.hasSimulator && npc->position != before) {
-                npc->transformReady = true;
-            }
-            if (order.NeedsPlan()) {
-                orders.Track(networkId);
-            }
-            else if (observed.republish || advanced.republish) {
-                Republish(npc, order);
+            const glm::vec3 before      = position;
+            const NpcOrderStep advanced = order.Advance(context, position);
+            {
+                Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> npc = world.Write<Shared::Entities::NpcEntity>(networkId);
+                if (!npc) {
+                    continue;
+                }
+                if (position != before) {
+                    npc->position = position;
+                    if (!context.hasSimulator) {
+                        npc->transformReady = true;
+                    }
+                }
+                if (order.NeedsPlan()) {
+                    orders.Track(networkId);
+                }
+                else if (observed.republish || advanced.republish) {
+                    Republish(&*npc, order);
+                }
             }
             Scripting::EmitPatrolEvents(networkId, order.TakePatrolEvents());
         }
 
         // After every order has been read, so a route planned here resolves
-        // on the next tick rather than this one.
+        // on the next tick rather than this one. The NPC is not held while
+        // the mesh is searched: the link gate asks the door service.
         const auto &navigation = Server::Get()->GetNavigation();
         orders.RunPlans(NpcOrders::kPlansPerTick, navigation.IsReady(), [&](std::uint64_t networkId, NpcOrder &order) {
-            auto *npc = Find(networkId);
-            if (npc == nullptr) {
+            glm::vec3 position {0.0F};
+            const std::optional<NpcOrderContext> gathered = GatherContext(networkId, order, now, &position);
+            if (!gathered) {
                 return false;
             }
-            const bool humanoid                                                   = npc->CanOpenDoors();
-            const fu2::function<bool(const Navigation::EntityLink &) const> doors = [npc, humanoid](const Navigation::EntityLink &link) {
-                return link.kind != Navigation::TileCodec::kDoorLinkKind || (humanoid && Server::Get()->GetDoors().CanNavigate(link.entityGuid, npc->GetVirtualWorld()));
+            position                              = gathered->position;
+            bool humanoid                         = false;
+            MafiaNet::VirtualWorldId virtualWorld = MafiaNet::VIRTUAL_WORLD_GLOBAL;
+            {
+                Framework::Networking::Replication::ConstRef<Shared::Entities::NpcEntity> npc = world.Read<Shared::Entities::NpcEntity>(networkId);
+                if (!npc) {
+                    return false;
+                }
+                humanoid     = npc->CanOpenDoors();
+                virtualWorld = npc->GetVirtualWorld();
+            }
+            const fu2::function<bool(const Navigation::EntityLink &) const> doors = [virtualWorld, humanoid](const Navigation::EntityLink &link) {
+                return link.kind != Navigation::TileCodec::kDoorLinkKind || (humanoid && Server::Get()->GetDoors().CanNavigate(link.entityGuid, virtualWorld));
             };
             auto options     = RouteOptions(order.Navigation().SearchHeight());
             options.linkGate = &doors;
-            order.Plan(navigation.GetMesh(), options, npc->position);
-            order.Advance(ContextFor(npc, order, now), npc->position);
-            Republish(npc, order);
+            order.Plan(navigation.GetMesh(), options, position);
+            const glm::vec3 before = position;
+            order.Advance(*gathered, position);
+            Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> npc = world.Write<Shared::Entities::NpcEntity>(networkId);
+            if (!npc) {
+                return false;
+            }
+            if (position != before) {
+                npc->position = position;
+            }
+            Republish(&*npc, order);
             return true;
         });
     }

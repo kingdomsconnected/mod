@@ -10,10 +10,13 @@
 #include "shared/features/horse/horse_ride_order.h"
 #include "shared/game/horse_catalog.h"
 
+#include "core/tick_rpc.h"
+
 #include <core_modules.h>
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 
 #include <algorithm>
 #include <cmath>
@@ -37,11 +40,25 @@ namespace KCDC::Features::Horse {
             net->BroadcastRPC(action);
         }
 
+        // The connection whose avatar is this player, or UNASSIGNED_PEER_GUID. Read off the viewer table, which takes no entity lock, so the callers may hold the horse while they ask.
+        MafiaNet::PeerGuid ConnectionOf(std::uint64_t playerNetworkId) {
+            auto *replication = Framework::CoreModules::GetReplication();
+            if (replication == nullptr || playerNetworkId == 0 || KCDC::Features::Player::Players::Find(playerNetworkId) == 0) {
+                return MafiaNet::UNASSIGNED_PEER_GUID;
+            }
+            for (const std::pair<MafiaNet::PeerGuid, std::uint64_t> &viewer : replication->GetViewerIds()) {
+                if (viewer.second == playerNetworkId) {
+                    return viewer.first;
+                }
+            }
+            return MafiaNet::UNASSIGNED_PEER_GUID;
+        }
+
         // Sends one saddle order to the client of the player it is about.
         bool SendRideOrder(std::uint64_t horseNetworkId, std::uint64_t playerNetworkId, bool mount, bool instant) {
-            auto *net    = Framework::CoreModules::GetNetworkPeer();
-            auto *player = KCDC::Features::Player::Players::Find(playerNetworkId);
-            if (net == nullptr || player == nullptr || player->ownerGUID == MafiaNet::UNASSIGNED_PEER_GUID) {
+            auto *net                           = Framework::CoreModules::GetNetworkPeer();
+            const MafiaNet::PeerGuid playerGuid = ConnectionOf(playerNetworkId);
+            if (net == nullptr || playerGuid == MafiaNet::UNASSIGNED_PEER_GUID) {
                 return false;
             }
 
@@ -49,20 +66,21 @@ namespace KCDC::Features::Horse {
             order.horseNetworkId = horseNetworkId;
             order.mount          = mount;
             order.instant        = instant;
-            net->SendRPC(order, MafiaNet::ToGuid(player->ownerGUID));
+            net->SendRPC(order, MafiaNet::ToGuid(playerGuid));
             return true;
         }
     } // namespace
 
-    Shared::Entities::HorseEntity *Horses::Spawn(const std::string &soul, const glm::vec3 &position, const glm::quat &rotation, const std::string &name, const Shared::Game::HorseGear *gear) {
+    std::uint64_t Horses::Spawn(const std::string &soul, const glm::vec3 &position, const glm::quat &rotation, const std::string &name, const Shared::Game::HorseGear *gear) {
         auto *replication = Framework::CoreModules::GetReplication();
         if (replication == nullptr) {
-            return nullptr;
+            return 0;
         }
 
-        auto *horse = replication->CreateEntity<Shared::Entities::HorseEntity>();
-        if (horse == nullptr) {
-            return nullptr;
+        // Created held: nothing is sent before this scope lets go, so everything below rides the construction snapshot.
+        Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> horse = KCDC::Core::EntityWorld().Create<Shared::Entities::HorseEntity>();
+        if (!horse) {
+            return 0;
         }
 
         // A breed name is resolved here, once, so the wire only ever carries a soul GUID; anything else is taken as one.
@@ -94,8 +112,9 @@ namespace KCDC::Features::Horse {
 
         Framework::Logging::GetLogger(kLogger)->info("Spawned horse {} (soul '{}', name '{}') at {:.2f}, {:.2f}, {:.2f}", horse->GetNetworkID(), horse->soulGuid, horse->name, position.x, position.y, position.z);
 
+        // Queued until this scope lets go of the horse.
         Scripting::Events::HorseSpawned(horse->GetNetworkID());
-        return horse;
+        return horse->GetNetworkID();
     }
 
     // --- Gear -------------------------------------------------------------------
@@ -141,35 +160,45 @@ namespace KCDC::Features::Horse {
         return true;
     }
 
-    void Horses::ReportGear(Shared::Entities::HorseEntity *horse, std::uint64_t riderNetworkId, const std::string &packed, std::uint32_t basedOnRevision) {
-        // Made before the copy saw the server's latest write: that write is already on its way to it and will dress it over whatever it has, so there is nothing to answer.
-        if (horse == nullptr || basedOnRevision != horse->gearRevision || packed == horse->gear) {
-            return;
-        }
-
+    void Horses::ReportGear(std::uint64_t horseNetworkId, std::uint64_t riderNetworkId, const std::string &packed, std::uint32_t basedOnRevision) {
         Shared::Game::HorseGear gear;
-        const Shared::Game::HorseGearError error = Shared::Game::UnpackHorseGear(packed, gear);
-
         std::string refusal;
-        if (error != Shared::Game::HorseGearError::None) {
-            refusal = Shared::Game::HorseGearErrorText(error);
+        {
+            Framework::Networking::Replication::ConstRef<Shared::Entities::HorseEntity> horse = KCDC::Core::EntityWorld().Read<Shared::Entities::HorseEntity>(horseNetworkId);
+            // Made before the copy saw the server's latest write: that write is already on its way to it and will dress it over whatever it has, so there is nothing to answer.
+            if (!horse || basedOnRevision != horse->gearRevision || packed == horse->gear) {
+                return;
+            }
+
+            const Shared::Game::HorseGearError error = Shared::Game::UnpackHorseGear(packed, gear);
+            if (error != Shared::Game::HorseGearError::None) {
+                refusal = Shared::Game::HorseGearErrorText(error);
+            }
+            else if (horse->gearLocked) {
+                refusal = "its gear is locked";
+            }
         }
-        else if (horse->gearLocked) {
-            refusal = "its gear is locked";
-        }
-        else if (!Scripting::Events::HorseGearChanging(horse->GetNetworkID(), riderNetworkId, gear)) {
+
+        // Asked with nothing held: the handlers run synchronously and may read the horse.
+        if (refusal.empty() && !Scripting::Events::HorseGearChanging(horseNetworkId, riderNetworkId, gear)) {
             refusal = "a horseGearChanging handler refused it";
+        }
+
+        Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> horse = KCDC::Core::EntityWorld().Write<Shared::Entities::HorseEntity>(horseNetworkId);
+        // Gone, or written again while the handlers ran: that write is already on its way to the copy and supersedes this report.
+        if (!horse || basedOnRevision != horse->gearRevision) {
+            return;
         }
 
         if (!refusal.empty()) {
             Framework::Logging::GetLogger(kLogger)->info("Refused a gear change on horse {} from player {}: {}", horse->GetNetworkID(), riderNetworkId, refusal);
 
             // The record stands, and is published again so the copy that changed is dressed back in it.
-            PublishGear(horse);
+            PublishGear(&*horse);
             return;
         }
 
-        SetGear(horse, gear, riderNetworkId);
+        SetGear(&*horse, gear, riderNetworkId);
     }
 
     void Horses::PublishGear(Shared::Entities::HorseEntity *horse) {
@@ -248,19 +277,21 @@ namespace KCDC::Features::Horse {
         // Nobody is ordered off: the rider's client abandons the ride itself when the body despawns, and an order would name a horse that no longer exists by the time it lands.
         TakeRiderOff(horse, false);
 
-        // While the entity is still here, so a handler can still read it.
-        Scripting::Events::HorseDestroyed(horse->GetNetworkID());
+        // While the entity is still here, so a handler can still read it: the event waits for the caller to let go of the horse, and the destruction is queued behind it, so it runs once the handlers that dispatch synchronously (a binding's) have seen it.
+        const std::uint64_t horseNetworkId = horse->GetNetworkID();
+        Scripting::Events::HorseDestroyed(horseNetworkId);
         // A final script callback can issue another order while the handle
         // still resolves. Retire navigation after all such callbacks.
-        HorseNavigation::Get().Forget(horse->GetNetworkID());
-
-        if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->DestroyEntity(horse);
-        }
+        Framework::Networking::Replication::World::WhenNoneHeld([horseNetworkId] {
+            HorseNavigation::Get().Forget(horseNetworkId);
+            if (Framework::CoreModules::GetReplication() != nullptr) {
+                KCDC::Core::EntityWorld().Destroy(horseNetworkId);
+            }
+        });
     }
 
     bool Horses::SetOwner(Shared::Entities::HorseEntity *horse, std::uint64_t playerNetworkId) {
-        if (horse == nullptr || (playerNetworkId != 0 && KCDC::Features::Player::Players::Find(playerNetworkId) == nullptr)) {
+        if (horse == nullptr || (playerNetworkId != 0 && KCDC::Features::Player::Players::Find(playerNetworkId) == 0)) {
             return false;
         }
         if (horse->ownerNetworkId == playerNetworkId) {
@@ -284,20 +315,25 @@ namespace KCDC::Features::Horse {
             return;
         }
 
-        // Collected first: destroying an entity from inside the walk would pull it out from under the iteration.
-        std::vector<Shared::Entities::HorseEntity *> owned;
-        replication->ForEach<Shared::Entities::HorseEntity>([&owned, playerNetworkId](Shared::Entities::HorseEntity *horse) {
+        // Collected first: the walk holds each horse, and destroying or rewriting one is done with nothing else held.
+        std::vector<std::uint64_t> owned;
+        KCDC::Core::EntityWorld().ForEachRead<Shared::Entities::HorseEntity>([&owned, playerNetworkId](Framework::Networking::Replication::ConstRef<Shared::Entities::HorseEntity> &horse) {
             if (horse->ownerNetworkId == playerNetworkId) {
-                owned.push_back(horse);
+                owned.push_back(horse.Id());
             }
         });
 
-        for (Shared::Entities::HorseEntity *horse : owned) {
+        for (const std::uint64_t horseNetworkId : owned) {
+            Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> horse = KCDC::Core::EntityWorld().Write<Shared::Entities::HorseEntity>(horseNetworkId);
+            // Handed on between the walk and now: no longer this player's to take with them.
+            if (!horse || horse->ownerNetworkId != playerNetworkId) {
+                continue;
+            }
             if (horse->destroyWithOwner) {
-                Destroy(horse);
+                Destroy(&*horse);
             }
             else {
-                SetOwner(horse, 0);
+                SetOwner(&*horse, 0);
             }
         }
     }
@@ -330,37 +366,59 @@ namespace KCDC::Features::Horse {
 
         if (playerNetworkId == 0) {
             // The rider keeps simulating it until the next election, which usually leaves it with them: they are standing beside it. The push is what tells them the saddle is empty: the seat is a server field and they own the horse, so the field channel never would.
-            replication->Delegation().Unpin(horse);
+            replication->Delegation().Unpin(horse->GetNetworkID());
             horse->ForceState();
             return;
         }
 
         // Pinned rather than handed over by hand, or the next election would take the horse off its own rider. The push is unconditional: a pin that changed the owner has already sent one, but a rider who was already simulating the horse is owed the new record too, and a second
         // push only costs a message.
-        replication->Delegation().Pin(horse, riderGuid);
+        // Pin takes the horse itself, so it waits for the caller to let go of it; the push goes now.
         horse->ForceState();
+        Framework::Networking::Replication::World::WhenNoneHeld([horseNetworkId = horse->GetNetworkID(), playerNetworkId, riderGuid] {
+            auto *pinning = Framework::CoreModules::GetReplication();
+            if (pinning == nullptr) {
+                return;
+            }
+            // The saddle may have changed hands again before the pin ran; only the rider still in it is pinned.
+            bool seated = false;
+            if (Framework::Networking::Replication::ConstRef<Shared::Entities::HorseEntity> current = KCDC::Core::EntityWorld().Read<Shared::Entities::HorseEntity>(horseNetworkId)) {
+                seated = current->riderNetworkId == playerNetworkId;
+            }
+            if (seated) {
+                pinning->Delegation().Pin(horseNetworkId, riderGuid);
+            }
+        });
     }
 
-    Shared::Entities::HorseEntity *Horses::RiddenBy(std::uint64_t playerNetworkId) {
+    std::uint64_t Horses::RiddenBy(std::uint64_t playerNetworkId) {
         auto *replication = Framework::CoreModules::GetReplication();
         if (replication == nullptr || playerNetworkId == 0) {
-            return nullptr;
+            return 0;
         }
 
-        Shared::Entities::HorseEntity *ridden = nullptr;
-        replication->ForEach<Shared::Entities::HorseEntity>([&ridden, playerNetworkId](Shared::Entities::HorseEntity *horse) {
+        std::uint64_t ridden = 0;
+        KCDC::Core::EntityWorld().ForEachRead<Shared::Entities::HorseEntity>([&ridden, playerNetworkId](Framework::Networking::Replication::ConstRef<Shared::Entities::HorseEntity> &horse) {
             if (horse->riderNetworkId == playerNetworkId) {
-                ridden = horse;
+                ridden = horse.Id();
+                return Framework::Networking::Replication::Walk::Stop;
             }
+            return Framework::Networking::Replication::Walk::Continue;
         });
         return ridden;
     }
 
-    Shared::Entities::HorseEntity *Horses::UnseatPlayer(std::uint64_t playerNetworkId) {
-        auto *previous = RiddenBy(playerNetworkId);
-        if (previous != nullptr) {
-            SetRider(previous, 0, MafiaNet::UNASSIGNED_PEER_GUID, false, 0);
+    std::uint64_t Horses::UnseatPlayer(std::uint64_t playerNetworkId) {
+        const std::uint64_t previous = RiddenBy(playerNetworkId);
+        if (previous == 0) {
+            return 0;
         }
+        Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> horse = KCDC::Core::EntityWorld().Write<Shared::Entities::HorseEntity>(previous);
+        // Found by the walk, taken again here: the player may have left that saddle in between.
+        if (!horse || horse->riderNetworkId != playerNetworkId) {
+            return 0;
+        }
+        SetRider(&*horse, 0, MafiaNet::UNASSIGNED_PEER_GUID, false, 0);
         return previous;
     }
 

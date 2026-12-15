@@ -5,6 +5,7 @@
 #include "shared/game/item_classes.h"
 
 #include <mafianet/types.h>
+#include <networking/sender.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -73,7 +74,7 @@ namespace KCDC::Features::Player {
             OutcomeHandler handler;
         };
 
-        void QueueResult(const Shared::RPC::TakeItemResult &result, MafiaNet::Packet *packet);
+        void QueueResult(const Shared::RPC::TakeItemResult &result, const Framework::Networking::Sender &sender);
         void ResolveResult(const Shared::RPC::TakeItemResult &result, MafiaNet::PeerGuid sender);
 
         /** Drops the request as it settles, so its handler cannot run twice. */

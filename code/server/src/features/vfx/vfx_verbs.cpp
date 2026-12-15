@@ -13,6 +13,7 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 
 namespace KCDC::Features::Vfx {
     namespace {
@@ -28,7 +29,7 @@ namespace KCDC::Features::Vfx {
 
             const float radiusSquared = radius * radius;
             std::size_t recipients    = 0;
-            replication->ForEach<Shared::Entities::HumanEntity>([&](Shared::Entities::HumanEntity *viewer) {
+            replication->GetWorld().ForEachRead<Shared::Entities::HumanEntity>([&](Framework::Networking::Replication::ConstRef<Shared::Entities::HumanEntity> &viewer) {
                 if (viewer->GetVirtualWorld() != virtualWorld || !viewer->transformReady) {
                     return;
                 }
@@ -51,50 +52,54 @@ namespace KCDC::Features::Vfx {
         return std::clamp(effect.viewDistance, kMinBurstRadius, kMaxBurstRadius);
     }
 
-    std::vector<Shared::Entities::VfxEntity *> Effects::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
-        std::vector<Shared::Entities::VfxEntity *> effects;
+    std::vector<std::uint64_t> Effects::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
+        std::vector<std::uint64_t> effects;
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Shared::Entities::VfxEntity>([&](Shared::Entities::VfxEntity *effect) {
-                if (Shared::Entities::InWorld(effect, virtualWorld)) {
-                    effects.push_back(effect);
+            replication->GetWorld().ForEachRead<Shared::Entities::VfxEntity>([&](Framework::Networking::Replication::ConstRef<Shared::Entities::VfxEntity> &effect) {
+                if (Shared::Entities::InWorld(&*effect, virtualWorld)) {
+                    effects.push_back(effect.Id());
                 }
             });
         }
         return effects;
     }
 
-    Shared::Entities::VfxEntity *Effects::Spawn(const Shared::Game::VfxEffectRef &effectRef, const glm::vec3 &position, const glm::quat &rotation, const Shared::Game::VfxTuning &tuning, std::uint32_t virtualWorld) {
+    std::uint64_t Effects::Spawn(const Shared::Game::VfxEffectRef &effectRef, const glm::vec3 &position, const glm::quat &rotation, const Shared::Game::VfxTuning &tuning, std::uint32_t virtualWorld) {
         const std::optional<Shared::Game::VfxEffectEntry> entry = effectRef.Entry();
         if (!entry || !Shared::Game::IsFinite(position) || !Shared::Game::IsUsableRotation(rotation) || !tuning.IsSane()) {
-            return nullptr;
+            return 0;
         }
 
         auto *replication = Framework::CoreModules::GetReplication();
         if (replication == nullptr) {
-            return nullptr;
+            return 0;
         }
 
-        auto *effect = replication->CreateEntity<Shared::Entities::VfxEntity>();
-        if (effect == nullptr) {
-            return nullptr;
+        std::uint64_t networkId = 0;
+        {
+            Framework::Networking::Replication::Ref<Shared::Entities::VfxEntity> effect = replication->GetWorld().Create<Shared::Entities::VfxEntity>();
+            if (!effect) {
+                return 0;
+            }
+
+            // All of it before the entity replicates, so it rides the construction
+            // snapshot rather than arriving a tick after the emitter was built from
+            // the defaults -- which for an effect is a visible pop.
+            effect->effect          = effectRef;
+            effect->tuning          = tuning;
+            effect->position        = position;
+            effect->rotation        = glm::normalize(rotation);
+            effect->streaming.range = Shared::Entities::VfxEntity::StreamRangeFor(*entry);
+            effect->SetVirtualWorld(virtualWorld);
+            networkId = effect.Id();
         }
 
-        // All of it before the entity replicates, so it rides the construction
-        // snapshot rather than arriving a tick after the emitter was built from
-        // the defaults -- which for an effect is a visible pop.
-        effect->effect          = effectRef;
-        effect->tuning          = tuning;
-        effect->position        = position;
-        effect->rotation        = glm::normalize(rotation);
-        effect->streaming.range = Shared::Entities::VfxEntity::StreamRangeFor(*entry);
-        effect->SetVirtualWorld(virtualWorld);
+        Framework::Logging::GetLogger(kLogger)->info("Spawned effect {} (\"{}\") in world {} at {:.2f}, {:.2f}, {:.2f}", networkId, entry->name, virtualWorld, position.x, position.y, position.z);
 
-        Framework::Logging::GetLogger(kLogger)->info("Spawned effect {} (\"{}\") in world {} at {:.2f}, {:.2f}, {:.2f}", effect->GetNetworkID(), entry->name, virtualWorld, position.x, position.y, position.z);
-
-        const auto networkId = effect->GetNetworkID();
+        // Raised with the effect let go: a handler runs before this returns on the script thread.
         Scripting::Events::VfxSpawned(networkId);
         // A spawn handler may immediately destroy the entity.
-        return replication->GetEntity<Shared::Entities::VfxEntity>(networkId);
+        return replication->GetWorld().Is<Shared::Entities::VfxEntity>(networkId) ? networkId : 0;
     }
 
     void Effects::SetTuning(Shared::Entities::VfxEntity *effect, const Shared::Game::VfxTuning &tuning) {
@@ -104,25 +109,21 @@ namespace KCDC::Features::Vfx {
         effect->tuning = tuning;
     }
 
-    void Effects::Destroy(Shared::Entities::VfxEntity *effect) {
-        if (effect == nullptr) {
-            return;
-        }
-
+    void Effects::Destroy(std::uint64_t effectNetworkId) {
         auto *replication = Framework::CoreModules::GetReplication();
-        if (replication == nullptr) {
+        if (replication == nullptr || !replication->GetWorld().Is<Shared::Entities::VfxEntity>(effectNetworkId)) {
             return;
         }
 
         // While the entity is still here, so a handler can read it.
-        Scripting::Events::VfxDestroyed(effect->GetNetworkID());
-        replication->DestroyEntity(effect);
+        Scripting::Events::VfxDestroyed(effectNetworkId);
+        replication->GetWorld().Destroy(effectNetworkId);
     }
 
     std::size_t Effects::DestroyAll(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
-        const std::vector<Shared::Entities::VfxEntity *> doomed = Collect(virtualWorld);
-        for (Shared::Entities::VfxEntity *effect : doomed) {
-            Destroy(effect);
+        const std::vector<std::uint64_t> doomed = Collect(virtualWorld);
+        for (const std::uint64_t effectNetworkId : doomed) {
+            Destroy(effectNetworkId);
         }
         return doomed.size();
     }
@@ -146,15 +147,28 @@ namespace KCDC::Features::Vfx {
         return Relay(burst, position, virtualWorld, BurstRadiusFor(*entry));
     }
 
-    std::size_t Effects::BurstOnEntity(const Shared::Game::VfxEffectRef &effectRef, Framework::Networking::Replication::NetworkEntity *subject, const glm::vec3 &offset, const glm::quat &rotation, const Shared::Game::VfxTuning &tuning, std::uint32_t durationMs) {
+    std::size_t Effects::BurstOnEntity(const Shared::Game::VfxEffectRef &effectRef, std::uint64_t subjectNetworkId, const glm::vec3 &offset, const glm::quat &rotation, const Shared::Game::VfxTuning &tuning, std::uint32_t durationMs) {
         const std::optional<Shared::Game::VfxEffectEntry> entry = effectRef.Entry();
-        if (!entry || subject == nullptr) {
+        auto *replication                                       = Framework::CoreModules::GetReplication();
+        if (!entry || replication == nullptr) {
             return 0;
+        }
+
+        // Where it is and which world it is in, read and let go before the players are walked.
+        glm::vec3 anchor {0.0F};
+        MafiaNet::VirtualWorldId virtualWorld = MafiaNet::VIRTUAL_WORLD_GLOBAL;
+        {
+            Framework::Networking::Replication::ConstRef<Framework::Networking::Replication::NetworkEntity> subject = replication->GetWorld().Read<Framework::Networking::Replication::NetworkEntity>(subjectNetworkId);
+            if (!subject) {
+                return 0;
+            }
+            anchor       = subject->position;
+            virtualWorld = subject->GetVirtualWorld();
         }
 
         Shared::RPC::VfxBurst burst;
         burst.effect          = effectRef;
-        burst.attachNetworkId = subject->GetNetworkID();
+        burst.attachNetworkId = subjectNetworkId;
         burst.position        = offset;
         burst.rotation        = Shared::Game::IsUsableRotation(rotation) ? glm::normalize(rotation) : glm::quat(1.0F, 0.0F, 0.0F, 0.0F);
         burst.tuning          = tuning;
@@ -163,6 +177,6 @@ namespace KCDC::Features::Vfx {
             return 0;
         }
 
-        return Relay(burst, subject->position, subject->GetVirtualWorld(), BurstRadiusFor(*entry));
+        return Relay(burst, anchor, virtualWorld, BurstRadiusFor(*entry));
     }
 } // namespace KCDC::Features::Vfx

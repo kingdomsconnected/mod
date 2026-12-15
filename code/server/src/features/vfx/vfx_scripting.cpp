@@ -77,29 +77,31 @@ namespace KCDC::Scripting {
             return requested > Shared::RPC::VfxBurst::kMaxDurationMs ? Shared::RPC::VfxBurst::kMaxDurationMs : requested;
         }
 
-        /** The replicated entity an argument names: a handle of any kind, or a bare network id. */
-        Framework::Networking::Replication::NetworkEntity *SubjectArg(const v8::FunctionCallbackInfo<v8::Value> &info, int index) {
+        /** The network id of the live replicated entity an argument names -- a handle of any kind, or a bare network id -- or 0. Asks the world's table of ids only. */
+        std::uint64_t SubjectArg(const v8::FunctionCallbackInfo<v8::Value> &info, int index) {
             v8::Isolate *isolate = info.GetIsolate();
-            if (info.Length() <= index) {
-                return nullptr;
+            auto *replication    = Framework::CoreModules::GetReplication();
+            if (info.Length() <= index || replication == nullptr) {
+                return 0;
             }
 
+            std::uint64_t networkId = 0;
             if (info[index]->IsNumber()) {
-                auto *replication             = Framework::CoreModules::GetReplication();
-                const std::uint64_t networkId = static_cast<std::uint64_t>(info[index]->IntegerValue(isolate->GetCurrentContext()).FromMaybe(0));
-                return replication != nullptr && networkId != 0 ? replication->GetEntityByNetworkID(networkId) : nullptr;
+                networkId = static_cast<std::uint64_t>(info[index]->IntegerValue(isolate->GetCurrentContext()).FromMaybe(0));
             }
-
-            // Player, Prop, Horse, Dog and the rest all inherit the framework's
-            // Entity, so one unwrap covers every handle the API hands out.
-            auto *entity = v8pp::class_<Framework::Scripting::Builtins::Entity>::unwrap_object(isolate, info[index]);
-            return entity != nullptr ? entity->GetHandle() : nullptr;
+            else {
+                // Player, Prop, Horse, Dog and the rest all inherit the framework's
+                // Entity, so one unwrap covers every handle the API hands out.
+                auto *entity = v8pp::class_<Framework::Scripting::Builtins::Entity>::unwrap_object(isolate, info[index]);
+                networkId    = entity != nullptr ? entity->GetId() : 0;
+            }
+            return networkId != 0 && replication->GetWorld().Exists(networkId) ? networkId : 0;
         }
 
         // JS: vfx.destroy()
         void JS_Destroy(const v8::FunctionCallbackInfo<v8::Value> &info) {
             if (auto *self = Self(info)) {
-                KCDC::Features::Vfx::Effects::Destroy(self->ResolveVfx());
+                KCDC::Features::Vfx::Effects::Destroy(self->GetId());
             }
         }
 
@@ -121,13 +123,13 @@ namespace KCDC::Scripting {
             const VfxOptions options         = ParseVfxOptions(info, 2);
             const std::uint32_t virtualWorld = info.Length() >= 4 && info[3]->IsNumber() ? static_cast<std::uint32_t>(v8pp::from_v8<double>(isolate, info[3])) : MafiaNet::VIRTUAL_WORLD_GLOBAL;
 
-            auto *effect = KCDC::Features::Vfx::Effects::Spawn(*effectRef, position, options.rotation, options.tuning, virtualWorld);
-            if (effect == nullptr) {
+            const std::uint64_t effect = KCDC::Features::Vfx::Effects::Spawn(*effectRef, position, options.rotation, options.tuning, virtualWorld);
+            if (effect == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Vfx.spawn: failed to create entity"));
                 return;
             }
 
-            info.GetReturnValue().Set(WrapVfx(isolate, effect->GetNetworkID()));
+            info.GetReturnValue().Set(WrapVfx(isolate, effect));
         }
 
         // JS: Vfx.burst(effect, position, options?, virtualWorld?) -> number
@@ -162,8 +164,8 @@ namespace KCDC::Scripting {
                 return;
             }
 
-            auto *subject = SubjectArg(info, 1);
-            if (subject == nullptr) {
+            const std::uint64_t subject = SubjectArg(info, 1);
+            if (subject == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Vfx.burstOn: expected (effect, entity, options?) with a live entity"));
                 return;
             }
@@ -180,8 +182,8 @@ namespace KCDC::Scripting {
             v8::Local<v8::Array> effects   = v8::Array::New(isolate);
 
             std::uint32_t index = 0;
-            for (auto *effect : KCDC::Features::Vfx::Effects::Collect(WorldArg(info, 0))) {
-                effects->Set(context, index++, WrapVfx(isolate, effect->GetNetworkID())).Check();
+            for (const std::uint64_t effectNetworkId : KCDC::Features::Vfx::Effects::Collect(WorldArg(info, 0))) {
+                effects->Set(context, index++, WrapVfx(isolate, effectNetworkId)).Check();
             }
             info.GetReturnValue().Set(effects);
         }
@@ -225,30 +227,30 @@ namespace KCDC::Scripting {
 
         /** What a handle plays, or nullopt once it has gone. Its views are into the live entity, so read them at once. */
         std::optional<Shared::Game::VfxEffectEntry> RowOf(const Vfx &handle) {
-            auto *effect = handle.ResolveVfx();
-            return effect != nullptr ? effect->effect.Entry() : std::nullopt;
+            Framework::Networking::Replication::Ref<Shared::Entities::VfxEntity> effect = handle.ResolveVfx();
+            return effect ? effect->effect.Entry() : std::nullopt;
         }
 
         /** One field of a live effect's tuning, or 0 once it has gone. */
         float ReadTuning(const Vfx &handle, float Shared::Game::VfxTuning::*field) {
-            auto *effect = handle.ResolveVfx();
-            return effect != nullptr ? effect->tuning.*field : 0.0F;
+            Framework::Networking::Replication::Ref<Shared::Entities::VfxEntity> effect = handle.ResolveVfx();
+            return effect ? effect->tuning.*field : 0.0F;
         }
 
         /** Lets `apply` change one field of a live effect's tuning and pushes the result back, which rebuilds its emitter. */
         template <typename Apply>
-        void Retune(Shared::Entities::VfxEntity *effect, Apply apply) {
-            if (effect == nullptr) {
+        void Retune(Framework::Networking::Replication::Ref<Shared::Entities::VfxEntity> effect, Apply apply) {
+            if (!effect) {
                 return;
             }
             Shared::Game::VfxTuning tuning = effect->tuning;
             apply(tuning);
-            KCDC::Features::Vfx::Effects::SetTuning(effect, tuning);
+            KCDC::Features::Vfx::Effects::SetTuning(&*effect, tuning);
         }
     } // namespace
 
-    Shared::Entities::VfxEntity *Vfx::ResolveVfx() const {
-        return dynamic_cast<Shared::Entities::VfxEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::VfxEntity> Vfx::ResolveVfx() const {
+        return ResolveAs<Shared::Entities::VfxEntity>();
     }
 
     std::string Vfx::GetEffect() const {

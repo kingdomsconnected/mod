@@ -25,6 +25,7 @@
 
 #include <core_modules.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 #include <scripting/v8pp_types.h>
 
 #include <v8pp/convert.hpp>
@@ -57,9 +58,25 @@ namespace KCDC::Scripting {
             return v8pp::class_<Npc>::unwrap_object(info.GetIsolate(), info.This());
         }
 
-        Shared::Entities::NpcEntity *SelfNpc(const v8::FunctionCallbackInfo<v8::Value> &info) {
+        /**
+         * The NPC `this` names, held for as long as the returned handle
+         * lives; empty once it has been despawned. Take it after every
+         * script argument has been converted: conversion can run script.
+         */
+        Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> SelfNpc(const v8::FunctionCallbackInfo<v8::Value> &info) {
             Npc *self = Self(info);
-            return self != nullptr ? self->ResolveNpc() : nullptr;
+            return self != nullptr ? self->ResolveNpc() : Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity>();
+        }
+
+        /** The network id of the NPC `this` names, or 0 once it has been despawned. Takes no lock. */
+        std::uint64_t SelfNpcId(const v8::FunctionCallbackInfo<v8::Value> &info) {
+            const Npc *self = Self(info);
+            return self != nullptr ? KCDC::Features::Npc::Npcs::Find(self->GetId()) : 0;
+        }
+
+        /** The entity behind a handle for a verb that takes a pointer, or nullptr for an empty handle. */
+        Shared::Entities::NpcEntity *Raw(const Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> &npc) {
+            return npc ? &*npc : nullptr;
         }
 
         void GetAnimalLoot(const v8::FunctionCallbackInfo<v8::Value> &info) {
@@ -221,11 +238,24 @@ namespace KCDC::Scripting {
             return params;
         }
 
+        /**
+         * Raises an NPC event once this thread holds no handle. The verbs
+         * raise events from inside a handle's scope; on the script thread an
+         * event is dispatched at once, and its handlers may ask the world for
+         * the same NPC.
+         */
+        template <typename Raise>
+        void WhenReleased(Raise raise) {
+            Framework::Networking::Replication::World::WhenNoneHeld(std::move(raise));
+        }
+
         void EmitNpcEvent(const char *eventName, std::uint64_t npcNetworkId) {
-            EmitReservedEvent(eventName, [npcNetworkId](v8::Isolate *isolate) {
-                std::vector<v8::Local<v8::Value>> args;
-                args.push_back(WrapNpc(isolate, npcNetworkId));
-                return args;
+            WhenReleased([eventName, npcNetworkId] {
+                EmitReservedEvent(eventName, [npcNetworkId](v8::Isolate *isolate) {
+                    std::vector<v8::Local<v8::Value>> args;
+                    args.push_back(WrapNpc(isolate, npcNetworkId));
+                    return args;
+                });
             });
         }
 
@@ -238,12 +268,12 @@ namespace KCDC::Scripting {
             if (!params) {
                 return;
             }
-            auto *npc = KCDC::Features::Npc::Npcs::Spawn(*params);
-            if (npc == nullptr) {
+            const std::uint64_t npc = KCDC::Features::Npc::Npcs::Spawn(*params);
+            if (npc == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Npc.create: invalid transform, mismatched animal class, unsupported animal appearance, or entity creation failed"));
                 return;
             }
-            info.GetReturnValue().Set(WrapNpc(isolate, npc->GetNetworkID()));
+            info.GetReturnValue().Set(WrapNpc(isolate, npc));
         }
 
         // JS: Npc.adopt(levelGuid, options?) -> Npc
@@ -260,12 +290,12 @@ namespace KCDC::Scripting {
             if (!params) {
                 return;
             }
-            auto *npc = KCDC::Features::Npc::Npcs::Adopt(levelGuid, *params);
-            if (npc == nullptr) {
+            const std::uint64_t npc = KCDC::Features::Npc::Npcs::Adopt(levelGuid, *params);
+            if (npc == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Npc.adopt: failed to create entity"));
                 return;
             }
-            info.GetReturnValue().Set(WrapNpc(isolate, npc->GetNetworkID()));
+            info.GetReturnValue().Set(WrapNpc(isolate, npc));
         }
 
         // JS: Npc.all(virtualWorld?) -> Npc[]
@@ -276,8 +306,8 @@ namespace KCDC::Scripting {
             v8::Local<v8::Array> npcs      = v8::Array::New(isolate);
 
             std::uint32_t index = 0;
-            for (auto *npc : KCDC::Features::Npc::Npcs::Collect(WorldArg(info, 0))) {
-                npcs->Set(context, index++, WrapNpc(isolate, npc->GetNetworkID())).Check();
+            for (const std::uint64_t npc : KCDC::Features::Npc::Npcs::Collect(WorldArg(info, 0))) {
+                npcs->Set(context, index++, WrapNpc(isolate, npc)).Check();
             }
             info.GetReturnValue().Set(npcs);
         }
@@ -296,7 +326,8 @@ namespace KCDC::Scripting {
 
         // JS: Npc.removeAll(virtualWorld?) -> number
         void JS_RemoveAll(const v8::FunctionCallbackInfo<v8::Value> &info) {
-            info.GetReturnValue().Set(static_cast<std::uint32_t>(KCDC::Features::Npc::Npcs::DestroyAll(WorldArg(info, 0))));
+            const std::optional<MafiaNet::VirtualWorldId> world = WorldArg(info, 0);
+            info.GetReturnValue().Set(static_cast<std::uint32_t>(KCDC::Features::Npc::Npcs::DestroyAll(world)));
         }
 
         // JS: Npc.roles() -> string[]
@@ -360,12 +391,12 @@ namespace KCDC::Scripting {
 
         // JS: npc.remove()
         void JS_Remove(const v8::FunctionCallbackInfo<v8::Value> &info) {
-            KCDC::Features::Npc::Npcs::Destroy(SelfNpc(info));
+            KCDC::Features::Npc::Npcs::Destroy(Raw(SelfNpc(info)));
         }
 
         // JS: npc.hold()
         void JS_Hold(const v8::FunctionCallbackInfo<v8::Value> &info) {
-            KCDC::Features::Npc::Npcs::Hold(SelfNpc(info));
+            KCDC::Features::Npc::Npcs::Hold(Raw(SelfNpc(info)));
         }
 
         bool ReadPathfinding(const v8::FunctionCallbackInfo<v8::Value> &info, const char *verb, KCDC::Features::Npc::Pathfinding &out) {
@@ -405,8 +436,7 @@ namespace KCDC::Scripting {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
 
-            auto *npc = SelfNpc(info);
-            if (npc == nullptr || info.Length() < 1 || !info[0]->IsObject()) {
+            if (SelfNpcId(info) == 0 || info.Length() < 1 || !info[0]->IsObject()) {
                 info.GetReturnValue().Set(false);
                 return;
             }
@@ -419,7 +449,8 @@ namespace KCDC::Scripting {
                 return;
             }
             try {
-                info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::MoveTo(npc, point, speed, radius, pathfinding));
+                // Taken once the arguments are read; a getter may have removed it.
+                info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::MoveTo(Raw(SelfNpc(info)), point, speed, radius, pathfinding));
             }
             catch (const std::runtime_error &error) {
                 isolate->ThrowError(v8pp::to_v8(isolate, std::string("npc.moveTo: ") + error.what()));
@@ -431,8 +462,7 @@ namespace KCDC::Scripting {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
 
-            auto *npc = SelfNpc(info);
-            if (npc == nullptr || info.Length() < 1) {
+            if (SelfNpcId(info) == 0 || info.Length() < 1) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "npc.patrol: expected (points, options?)"));
                 return;
             }
@@ -448,9 +478,9 @@ namespace KCDC::Scripting {
                 if (!ReadPathfinding(info, "npc.patrol", pathfinding)) {
                     return;
                 }
-                npc = SelfNpc(info); // Options may invoke user getters that remove the actor.
                 try {
-                    info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::Patrol(npc, route, pathfinding));
+                    // Taken now: options may invoke user getters that remove the actor.
+                    info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::Patrol(Raw(SelfNpc(info)), route, pathfinding));
                 }
                 catch (const std::runtime_error &exception) {
                     isolate->ThrowError(v8pp::to_v8(isolate, exception.what()));
@@ -490,11 +520,11 @@ namespace KCDC::Scripting {
                         isolate->ThrowError(v8pp::to_v8(isolate, error));
                         return;
                     }
-                    info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::Patrol(SelfNpc(info), definition, pathfinding));
+                    info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::Patrol(Raw(SelfNpc(info)), definition, pathfinding));
                     return;
                 }
                 const auto speed = SpeedField(isolate, options, Shared::Game::NpcSpeed::Walk);
-                info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::Patrol(SelfNpc(info), route, loop, speed, waitSeconds, pathfinding));
+                info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::Patrol(Raw(SelfNpc(info)), route, loop, speed, waitSeconds, pathfinding));
             }
             catch (const std::runtime_error &error) {
                 isolate->ThrowError(v8pp::to_v8(isolate, std::string("npc.patrol: ") + error.what()));
@@ -504,7 +534,8 @@ namespace KCDC::Scripting {
         void JS_Attack(const v8::FunctionCallbackInfo<v8::Value> &info) {
             const std::uint64_t targetId = info.Length() >= 1 ? EntityIdArg(info.GetIsolate(), info[0]) : 0;
             const auto weapon            = StringField(info.GetIsolate(), OptionsArg(info, 1), "weapon", "melee");
-            info.GetReturnValue().Set((weapon == "melee" || weapon == "bow") && KCDC::Features::Npc::Npcs::Attack(SelfNpc(info), targetId, weapon == "bow"));
+            // Attack takes the target and the NPC itself: nothing is held here.
+            info.GetReturnValue().Set((weapon == "melee" || weapon == "bow") && KCDC::Features::Npc::Npcs::Attack(SelfNpcId(info), targetId, weapon == "bow"));
         }
 
         // JS: npc.follow(target, options?) -> boolean
@@ -512,14 +543,20 @@ namespace KCDC::Scripting {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
 
-            auto *npc                    = SelfNpc(info);
             const std::uint64_t targetId = info.Length() >= 1 ? EntityIdArg(isolate, info[0]) : 0;
-            if (npc == nullptr || targetId == 0) {
+            if (SelfNpcId(info) == 0 || targetId == 0) {
                 info.GetReturnValue().Set(false);
                 return;
             }
-            v8::Local<v8::Object> options = OptionsArg(info, 1);
-            KCDC::Features::Npc::Npcs::Follow(npc, targetId, SpeedField(isolate, options, Shared::Game::NpcSpeed::Jog), static_cast<float>(NumberField(isolate, options, "radius", 3.0)));
+            v8::Local<v8::Object> options      = OptionsArg(info, 1);
+            const Shared::Game::NpcSpeed speed = SpeedField(isolate, options, Shared::Game::NpcSpeed::Jog);
+            const auto radius                  = static_cast<float>(NumberField(isolate, options, "radius", 3.0));
+            Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> npc = SelfNpc(info);
+            if (!npc) {
+                info.GetReturnValue().Set(false);
+                return;
+            }
+            KCDC::Features::Npc::Npcs::Follow(&*npc, targetId, speed, radius);
             info.GetReturnValue().Set(true);
         }
 
@@ -528,15 +565,17 @@ namespace KCDC::Scripting {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
 
-            auto *npc                    = SelfNpc(info);
             const std::uint64_t threatId = info.Length() >= 1 ? EntityIdArg(isolate, info[0]) : 0;
-            if (npc == nullptr || (threatId == 0 && (info.Length() < 1 || !info[0]->IsObject()))) {
+            if (SelfNpcId(info) == 0 || (threatId == 0 && (info.Length() < 1 || !info[0]->IsObject()))) {
                 info.GetReturnValue().Set(false);
                 return;
             }
-            v8::Local<v8::Object> options = OptionsArg(info, 1);
-            const glm::vec3 from          = threatId == 0 ? VectorArg(isolate, info[0], glm::vec3(0.0F)) : glm::vec3(0.0F);
-            info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::Flee(npc, from, threatId, SpeedField(isolate, options, Shared::Game::NpcSpeed::Run), static_cast<float>(NumberField(isolate, options, "radius", 25.0))));
+            v8::Local<v8::Object> options      = OptionsArg(info, 1);
+            const glm::vec3 from               = threatId == 0 ? VectorArg(isolate, info[0], glm::vec3(0.0F)) : glm::vec3(0.0F);
+            const Shared::Game::NpcSpeed speed = SpeedField(isolate, options, Shared::Game::NpcSpeed::Run);
+            const auto radius                  = static_cast<float>(NumberField(isolate, options, "radius", 25.0));
+            // Flee reads the threat and takes the NPC itself: nothing is held here.
+            info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::Flee(SelfNpcId(info), from, threatId, speed, radius));
         }
 
         // JS: npc.lookAt(target) -> boolean
@@ -544,14 +583,18 @@ namespace KCDC::Scripting {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
 
-            auto *npc = SelfNpc(info);
-            if (npc == nullptr || info.Length() < 1) {
+            if (SelfNpcId(info) == 0 || info.Length() < 1) {
                 info.GetReturnValue().Set(false);
                 return;
             }
             const std::uint64_t targetId = EntityIdArg(isolate, info[0]);
             const glm::vec3 point        = targetId == 0 ? VectorArg(isolate, info[0], glm::vec3(0.0F)) : glm::vec3(0.0F);
-            KCDC::Features::Npc::Npcs::LookAt(npc, targetId, point);
+            Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> npc = SelfNpc(info);
+            if (!npc) {
+                info.GetReturnValue().Set(false);
+                return;
+            }
+            KCDC::Features::Npc::Npcs::LookAt(&*npc, targetId, point);
             info.GetReturnValue().Set(true);
         }
 
@@ -560,14 +603,31 @@ namespace KCDC::Scripting {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
 
-            auto *npc = SelfNpc(info);
-            if (npc == nullptr || info.Length() < 1 || !info[0]->IsObject()) {
+            if (info.Length() < 1 || !info[0]->IsObject()) {
                 info.GetReturnValue().Set(false);
                 return;
             }
-            const glm::vec3 position = VectorArg(isolate, info[0], npc->position);
-            const glm::quat rotation = ParseRotationArg(isolate, info.Length() >= 2 ? info[1] : v8::Local<v8::Value>(), npc->rotation);
-            KCDC::Features::Npc::Npcs::Teleport(npc, position, rotation);
+            // The current transform is the fallback; it is copied out and the
+            // handle let go before the arguments are converted.
+            glm::vec3 currentPosition {0.0F};
+            glm::quat currentRotation {1.0F, 0.0F, 0.0F, 0.0F};
+            {
+                Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> npc = SelfNpc(info);
+                if (!npc) {
+                    info.GetReturnValue().Set(false);
+                    return;
+                }
+                currentPosition = npc->position;
+                currentRotation = npc->rotation;
+            }
+            const glm::vec3 position = VectorArg(isolate, info[0], currentPosition);
+            const glm::quat rotation = ParseRotationArg(isolate, info.Length() >= 2 ? info[1] : v8::Local<v8::Value>(), currentRotation);
+            Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> npc = SelfNpc(info);
+            if (!npc) {
+                info.GetReturnValue().Set(false);
+                return;
+            }
+            KCDC::Features::Npc::Npcs::Teleport(&*npc, position, rotation);
             info.GetReturnValue().Set(true);
         }
 
@@ -582,20 +642,21 @@ namespace KCDC::Scripting {
             // written against that still works.
             if (info.Length() >= 1 && info[0]->IsNumber()) {
                 const auto id = static_cast<std::uint16_t>(v8pp::from_v8<double>(isolate, info[0]));
-                info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::PlayAnimation(SelfNpc(info), id));
+                info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::PlayAnimation(Raw(SelfNpc(info)), id));
                 return;
             }
             Shared::Game::AnimationPlayback request;
             if (!Animations::ParseRequest(info, 0, "Npc.playAnimation", request)) {
                 return;
             }
-            auto *npc = SelfNpc(info);
-            info.GetReturnValue().Set(npc != nullptr && npc->alive && KCDC::Features::Animation::Animations::Play(npc, std::move(request)));
+            Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> npc = SelfNpc(info);
+            info.GetReturnValue().Set(npc && npc->alive && KCDC::Features::Animation::Animations::Play(&*npc, std::move(request)));
         }
 
         // JS: npc.stopAnimation(options?) -> boolean
         void JS_StopAnimation(const v8::FunctionCallbackInfo<v8::Value> &info) {
-            info.GetReturnValue().Set(KCDC::Features::Animation::Animations::Stop(SelfNpc(info), Animations::ParseStandUp(info, 0)));
+            const bool standUp = Animations::ParseStandUp(info, 0);
+            info.GetReturnValue().Set(KCDC::Features::Animation::Animations::Stop(Raw(SelfNpc(info)), standUp));
         }
 
         // JS: npc.setFacialExpression(fragment, options?) -> boolean
@@ -606,8 +667,8 @@ namespace KCDC::Scripting {
             if (!Animations::ParseExpression(info, 0, "Npc.setFacialExpression", fragment, tags)) {
                 return;
             }
-            auto *npc = SelfNpc(info);
-            info.GetReturnValue().Set(npc != nullptr && npc->alive && KCDC::Features::Animation::Animations::SetExpression(npc, std::move(fragment), std::move(tags)));
+            Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> npc = SelfNpc(info);
+            info.GetReturnValue().Set(npc && npc->alive && KCDC::Features::Animation::Animations::SetExpression(&*npc, std::move(fragment), std::move(tags)));
         }
 
         // JS: npc.setTalking(talking, style?) -> boolean
@@ -616,15 +677,15 @@ namespace KCDC::Scripting {
             if (!Animations::ParseTalking(info, 0, "Npc.setTalking", style)) {
                 return;
             }
-            auto *npc = SelfNpc(info);
-            info.GetReturnValue().Set(npc != nullptr && npc->alive && KCDC::Features::Animation::Animations::SetTalking(npc, style));
+            Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> npc = SelfNpc(info);
+            info.GetReturnValue().Set(npc && npc->alive && KCDC::Features::Animation::Animations::SetTalking(&*npc, style));
         }
 
         // JS: npc.say(text) -> boolean
         void JS_Say(const v8::FunctionCallbackInfo<v8::Value> &info) {
             v8::Isolate *isolate   = info.GetIsolate();
             const std::string text = info.Length() >= 1 && info[0]->IsString() ? v8pp::from_v8<std::string>(isolate, info[0]) : std::string {};
-            info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::Speak(SelfNpc(info), text));
+            info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::Speak(Raw(SelfNpc(info)), text));
         }
 
         // JS: npc.wear(itemClassGuids) -> boolean
@@ -632,8 +693,7 @@ namespace KCDC::Scripting {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
 
-            auto *npc = SelfNpc(info);
-            if (npc == nullptr || info.Length() < 1 || !info[0]->IsArray()) {
+            if (SelfNpcId(info) == 0 || info.Length() < 1 || !info[0]->IsArray()) {
                 info.GetReturnValue().Set(false);
                 return;
             }
@@ -647,14 +707,14 @@ namespace KCDC::Scripting {
                     guids.push_back(v8pp::from_v8<std::string>(isolate, item));
                 }
             }
-            info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::SetWearing(npc, guids));
+            info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::SetWearing(Raw(SelfNpc(info)), guids));
         }
 
         // JS: npc.setOutfit(clothingPresetGuid) -> boolean
         void JS_SetOutfit(const v8::FunctionCallbackInfo<v8::Value> &info) {
             v8::Isolate *isolate     = info.GetIsolate();
             const std::string preset = info.Length() >= 1 && info[0]->IsString() ? v8pp::from_v8<std::string>(isolate, info[0]) : std::string {};
-            info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::SetOutfit(SelfNpc(info), preset));
+            info.GetReturnValue().Set(KCDC::Features::Npc::Npcs::SetOutfit(Raw(SelfNpc(info)), preset));
         }
 
         // JS: npc.setAppearance(appearance) -> boolean
@@ -662,101 +722,112 @@ namespace KCDC::Scripting {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
 
-            auto *npc = SelfNpc(info);
-            if (npc == nullptr || info.Length() < 1 || !info[0]->IsObject()) {
+            if (info.Length() < 1 || !info[0]->IsObject()) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "npc.setAppearance: expected (appearance)"));
                 return;
             }
             // Absent keys keep what it is already wearing, exactly as a
-            // player's does.
-            Shared::Game::CharacterAppearance appearance = npc->appearance;
+            // player's does. Copied out, and the handle let go, before the
+            // script value is converted.
+            Shared::Game::CharacterAppearance appearance;
+            {
+                Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> npc = SelfNpc(info);
+                if (!npc) {
+                    isolate->ThrowError(v8pp::to_v8(isolate, "npc.setAppearance: expected (appearance)"));
+                    return;
+                }
+                appearance = npc->appearance;
+            }
             if (!AppearanceFromV8(isolate, info[0], appearance)) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "npc.setAppearance: every part must be a string, and gender must be \"male\" or \"female\""));
                 return;
             }
-            KCDC::Features::Npc::Npcs::SetAppearance(npc, appearance);
+            KCDC::Features::Npc::Npcs::SetAppearance(Raw(SelfNpc(info)), appearance);
             info.GetReturnValue().Set(true);
         }
 
         // JS: npc.damage(amount, attacker?)
         void JS_Damage(const v8::FunctionCallbackInfo<v8::Value> &info) {
             v8::Isolate *isolate = info.GetIsolate();
-            const auto amount    = info.Length() >= 1 && info[0]->IsNumber() ? static_cast<float>(v8pp::from_v8<double>(isolate, info[0])) : 0.0F;
-            KCDC::Features::Npc::Npcs::Damage(SelfNpc(info), info.Length() >= 2 ? EntityIdArg(isolate, info[1]) : 0, amount);
+            const auto amount              = info.Length() >= 1 && info[0]->IsNumber() ? static_cast<float>(v8pp::from_v8<double>(isolate, info[0])) : 0.0F;
+            const std::uint64_t attackerId = info.Length() >= 2 ? EntityIdArg(isolate, info[1]) : 0;
+            KCDC::Features::Npc::Npcs::Damage(Raw(SelfNpc(info)), attackerId, amount);
         }
 
         // JS: npc.kill(attacker?)
         void JS_Kill(const v8::FunctionCallbackInfo<v8::Value> &info) {
-            KCDC::Features::Npc::Npcs::Kill(SelfNpc(info), info.Length() >= 1 ? EntityIdArg(info.GetIsolate(), info[0]) : 0);
+            const std::uint64_t attackerId = info.Length() >= 1 ? EntityIdArg(info.GetIsolate(), info[0]) : 0;
+            KCDC::Features::Npc::Npcs::Kill(Raw(SelfNpc(info)), attackerId);
         }
 
         // JS: npc.revive()
         void JS_Revive(const v8::FunctionCallbackInfo<v8::Value> &info) {
-            KCDC::Features::Npc::Npcs::Revive(SelfNpc(info));
+            KCDC::Features::Npc::Npcs::Revive(Raw(SelfNpc(info)));
         }
 
         // JS: npc.pin(player | null)
         void JS_Pin(const v8::FunctionCallbackInfo<v8::Value> &info) {
             const std::uint64_t playerId = info.Length() >= 1 ? EntityIdArg(info.GetIsolate(), info[0]) : 0;
-            KCDC::Features::Npc::Npcs::PinSimulator(SelfNpc(info), playerId);
+            // Pinning runs a delegation pass: nothing may be held here.
+            KCDC::Features::Npc::Npcs::PinSimulator(SelfNpcId(info), playerId);
         }
 
     } // namespace
 
-    Shared::Entities::NpcEntity *Npc::ResolveNpc() const {
-        return dynamic_cast<Shared::Entities::NpcEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> Npc::ResolveNpc() const {
+        return ResolveAs<Shared::Entities::NpcEntity>();
     }
 
     std::string Npc::GetSoul() const {
-        auto *npc = ResolveNpc();
-        return npc != nullptr ? npc->soulGuid : std::string();
+        auto npc = ResolveNpc();
+        return static_cast<bool>(npc) ? npc->soulGuid : std::string();
     }
 
     std::string Npc::GetActorClass() const {
-        auto *npc = ResolveNpc();
-        return npc != nullptr ? std::string(npc->SpawnClass()) : std::string();
+        auto npc = ResolveNpc();
+        return static_cast<bool>(npc) ? std::string(npc->SpawnClass()) : std::string();
     }
 
     double Npc::GetLevelGuid() const {
-        auto *npc = ResolveNpc();
-        return npc != nullptr ? static_cast<double>(npc->levelGuid) : 0.0;
+        auto npc = ResolveNpc();
+        return static_cast<bool>(npc) ? static_cast<double>(npc->levelGuid) : 0.0;
     }
 
     std::string Npc::GetName() const {
-        auto *npc = ResolveNpc();
-        return npc != nullptr ? npc->name : std::string();
+        auto npc = ResolveNpc();
+        return static_cast<bool>(npc) ? npc->name : std::string();
     }
 
     void Npc::SetName(const std::string &name) {
-        KCDC::Features::Npc::Npcs::SetName(ResolveNpc(), name);
+        KCDC::Features::Npc::Npcs::SetName(Raw(ResolveNpc()), name);
     }
 
     double Npc::GetFaction() const {
-        auto *npc = ResolveNpc();
-        return npc != nullptr ? static_cast<double>(npc->factionId) : 0.0;
+        auto npc = ResolveNpc();
+        return static_cast<bool>(npc) ? static_cast<double>(npc->factionId) : 0.0;
     }
 
     void Npc::SetFaction(double faction) {
-        KCDC::Features::Npc::Npcs::SetFaction(ResolveNpc(), static_cast<std::uint8_t>(std::clamp(faction, 0.0, 255.0)));
+        KCDC::Features::Npc::Npcs::SetFaction(Raw(ResolveNpc()), static_cast<std::uint8_t>(std::clamp(faction, 0.0, 255.0)));
     }
 
     float Npc::GetHealth() const {
-        auto *npc = ResolveNpc();
-        return npc != nullptr ? npc->health : 0.0F;
+        auto npc = ResolveNpc();
+        return static_cast<bool>(npc) ? npc->health : 0.0F;
     }
 
     void Npc::SetHealth(float health) {
-        KCDC::Features::Npc::Npcs::SetHealth(ResolveNpc(), health);
+        KCDC::Features::Npc::Npcs::SetHealth(Raw(ResolveNpc()), health);
     }
 
     float Npc::GetMaxHealth() const {
-        auto *npc = ResolveNpc();
-        return npc != nullptr ? npc->maxHealth : 0.0F;
+        auto npc = ResolveNpc();
+        return static_cast<bool>(npc) ? npc->maxHealth : 0.0F;
     }
 
     bool Npc::GetAlive() const {
-        auto *npc = ResolveNpc();
-        return npc != nullptr && npc->alive;
+        auto npc = ResolveNpc();
+        return static_cast<bool>(npc) && npc->alive;
     }
 
     namespace {
@@ -783,99 +854,99 @@ namespace KCDC::Scripting {
     } // namespace
 
     bool Npc::GetInvulnerable() const {
-        auto *npc = ResolveNpc();
-        return npc != nullptr && Shared::Game::HasFlag(npc->flags, Shared::Game::NpcFlags::Invulnerable);
+        auto npc = ResolveNpc();
+        return static_cast<bool>(npc) && Shared::Game::HasFlag(npc->flags, Shared::Game::NpcFlags::Invulnerable);
     }
 
     void Npc::SetInvulnerable(bool value) {
-        ToggleFlag(ResolveNpc(), Shared::Game::NpcFlags::Invulnerable, value);
+        ToggleFlag(Raw(ResolveNpc()), Shared::Game::NpcFlags::Invulnerable, value);
     }
 
     bool Npc::GetFrozen() const {
-        auto *npc = ResolveNpc();
-        return npc != nullptr && Shared::Game::HasFlag(npc->flags, Shared::Game::NpcFlags::Frozen);
+        auto npc = ResolveNpc();
+        return static_cast<bool>(npc) && Shared::Game::HasFlag(npc->flags, Shared::Game::NpcFlags::Frozen);
     }
 
     void Npc::SetFrozen(bool value) {
-        ToggleFlag(ResolveNpc(), Shared::Game::NpcFlags::Frozen, value);
+        ToggleFlag(Raw(ResolveNpc()), Shared::Game::NpcFlags::Frozen, value);
     }
 
     bool Npc::GetInteractable() const {
-        auto *npc = ResolveNpc();
-        return npc != nullptr && Shared::Game::HasFlag(npc->flags, Shared::Game::NpcFlags::Interactable);
+        auto npc = ResolveNpc();
+        return static_cast<bool>(npc) && Shared::Game::HasFlag(npc->flags, Shared::Game::NpcFlags::Interactable);
     }
 
     void Npc::SetInteractable(bool value) {
-        ToggleFlag(ResolveNpc(), Shared::Game::NpcFlags::Interactable, value);
+        ToggleFlag(Raw(ResolveNpc()), Shared::Game::NpcFlags::Interactable, value);
     }
 
     bool Npc::GetShowNametag() const {
-        auto *npc = ResolveNpc();
-        return npc != nullptr && Shared::Game::HasFlag(npc->flags, Shared::Game::NpcFlags::ShowNametag);
+        auto npc = ResolveNpc();
+        return static_cast<bool>(npc) && Shared::Game::HasFlag(npc->flags, Shared::Game::NpcFlags::ShowNametag);
     }
 
     void Npc::SetShowNametag(bool value) {
-        ToggleFlag(ResolveNpc(), Shared::Game::NpcFlags::ShowNametag, value);
+        ToggleFlag(Raw(ResolveNpc()), Shared::Game::NpcFlags::ShowNametag, value);
     }
 
     bool Npc::IsNametagHealthVisible() const {
-        auto *npc = ResolveNpc();
-        return npc != nullptr && npc->nametag.Has(Framework::Networking::Replication::NametagComponent::Health);
+        auto npc = ResolveNpc();
+        return static_cast<bool>(npc) && npc->nametag.Has(Framework::Networking::Replication::NametagComponent::Health);
     }
 
     void Npc::SetNametagHealthVisible(bool visible) {
-        EditNametag(ResolveNpc(), [visible](Framework::Networking::Replication::NametagState &next) {
+        EditNametag(Raw(ResolveNpc()), [visible](Framework::Networking::Replication::NametagState &next) {
             next.Set(Framework::Networking::Replication::NametagComponent::Health, visible);
         });
     }
 
     std::string Npc::GetNametagText() const {
-        auto *npc = ResolveNpc();
-        return npc != nullptr ? npc->nametag.text : std::string();
+        auto npc = ResolveNpc();
+        return static_cast<bool>(npc) ? npc->nametag.text : std::string();
     }
 
     void Npc::SetNametagText(const std::string &text) {
-        EditNametag(ResolveNpc(), [&text](Framework::Networking::Replication::NametagState &next) {
+        EditNametag(Raw(ResolveNpc()), [&text](Framework::Networking::Replication::NametagState &next) {
             next.text = text;
         });
     }
 
     std::uint32_t Npc::GetNametagColor() const {
-        auto *npc = ResolveNpc();
-        return npc != nullptr ? npc->nametag.color : 0xFFFFFFFF;
+        auto npc = ResolveNpc();
+        return static_cast<bool>(npc) ? npc->nametag.color : 0xFFFFFFFF;
     }
 
     void Npc::SetNametagColor(std::uint32_t color) {
-        EditNametag(ResolveNpc(), [color](Framework::Networking::Replication::NametagState &next) {
+        EditNametag(Raw(ResolveNpc()), [color](Framework::Networking::Replication::NametagState &next) {
             next.color = color;
         });
     }
 
     bool Npc::GetLootable() const {
-        auto *npc = ResolveNpc();
-        return npc != nullptr && Shared::Game::HasFlag(npc->flags, Shared::Game::NpcFlags::Lootable);
+        auto npc = ResolveNpc();
+        return static_cast<bool>(npc) && Shared::Game::HasFlag(npc->flags, Shared::Game::NpcFlags::Lootable);
     }
 
     void Npc::SetLootable(bool value) {
-        ToggleFlag(ResolveNpc(), Shared::Game::NpcFlags::Lootable, value);
+        ToggleFlag(Raw(ResolveNpc()), Shared::Game::NpcFlags::Lootable, value);
     }
 
     std::string Npc::GetLocomotion() const {
-        auto *npc = ResolveNpc();
-        return npc != nullptr && npc->locomotion == Shared::Game::NpcLocomotion::Native ? "native" : "kinematic";
+        auto npc = ResolveNpc();
+        return static_cast<bool>(npc) && npc->locomotion == Shared::Game::NpcLocomotion::Native ? "native" : "kinematic";
     }
 
     void Npc::SetLocomotion(const std::string &mode) {
         const auto locomotion = ParseLocomotion(mode);
-        KCDC::Features::Npc::Npcs::SetLocomotion(ResolveNpc(), locomotion);
+        KCDC::Features::Npc::Npcs::SetLocomotion(Raw(ResolveNpc()), locomotion);
     }
 
     std::string Npc::GetIntent() const {
-        auto *npc = ResolveNpc();
-        if (npc == nullptr) {
+        auto npc = ResolveNpc();
+        if (!npc) {
             return "hold";
         }
-        switch (KCDC::Features::Npc::Npcs::GetIntentKind(npc)) {
+        switch (KCDC::Features::Npc::Npcs::GetIntentKind(&*npc)) {
         case Shared::Game::NpcIntentKind::MoveTo: return "moveTo";
         case Shared::Game::NpcIntentKind::Follow: return "follow";
         case Shared::Game::NpcIntentKind::Attack: return "attack";
@@ -889,29 +960,29 @@ namespace KCDC::Scripting {
     }
 
     std::string Npc::GetStatus() const {
-        auto *npc = ResolveNpc();
-        if (npc == nullptr) {
+        auto npc = ResolveNpc();
+        if (!npc) {
             return "idle";
         }
-        return Shared::Game::NpcIntentStatusName(KCDC::Features::Npc::Npcs::GetStatus(npc));
+        return Shared::Game::NpcIntentStatusName(KCDC::Features::Npc::Npcs::GetStatus(&*npc));
     }
 
     v8::Local<v8::Value> Npc::GetPatrolState(v8::Isolate *isolate) const {
-        auto *npc         = ResolveNpc();
+        auto npc          = ResolveNpc();
         const auto *order = npc ? Features::Npc::NpcOrders::Get().Find(npc->GetNetworkID()) : nullptr;
         return ParseJsonValue(isolate, (order ? order->PatrolState() : nlohmann::json(nullptr)).dump(), v8::Null(isolate));
     }
 
     v8::Local<v8::Value> Npc::GetAppearanceHandle(v8::Isolate *isolate) const {
         v8::EscapableHandleScope handleScope(isolate);
-        auto *npc = ResolveNpc();
-        return handleScope.Escape(npc != nullptr ? v8::Local<v8::Value>(AppearanceToV8(isolate, npc->appearance)) : v8::Local<v8::Value>(v8::Null(isolate)));
+        auto npc = ResolveNpc();
+        return handleScope.Escape(static_cast<bool>(npc) ? v8::Local<v8::Value>(AppearanceToV8(isolate, npc->appearance)) : v8::Local<v8::Value>(v8::Null(isolate)));
     }
 
     v8::Local<v8::Value> Npc::GetWearingHandle(v8::Isolate *isolate) const {
         v8::EscapableHandleScope handleScope(isolate);
         v8::Local<v8::Context> context       = isolate->GetCurrentContext();
-        const std::vector<std::string> guids = KCDC::Features::Npc::Npcs::GetWearing(ResolveNpc());
+        const std::vector<std::string> guids = KCDC::Features::Npc::Npcs::GetWearing(Raw(ResolveNpc()));
         v8::Local<v8::Array> list            = v8::Array::New(isolate, static_cast<int>(guids.size()));
         for (std::size_t i = 0; i < guids.size(); ++i) {
             list->Set(context, static_cast<std::uint32_t>(i), v8pp::to_v8(isolate, guids[i])).Check();
@@ -921,8 +992,8 @@ namespace KCDC::Scripting {
 
     v8::Local<v8::Value> Npc::GetSimulatorHandle(v8::Isolate *isolate) const {
         v8::EscapableHandleScope handleScope(isolate);
-        auto *npc = ResolveNpc();
-        return handleScope.Escape(npc != nullptr ? WrapPlayer(isolate, npc->simulatorNetworkId) : v8::Local<v8::Value>(v8::Null(isolate)));
+        auto npc = ResolveNpc();
+        return handleScope.Escape(static_cast<bool>(npc) ? WrapPlayer(isolate, npc->simulatorNetworkId) : v8::Local<v8::Value>(v8::Null(isolate)));
     }
 
     std::string Npc::ToString() const {
@@ -1202,58 +1273,70 @@ namespace KCDC::Scripting {
 
     void Events::NpcIntentFinished(std::uint64_t npcNetworkId, const char *status) {
         const std::string text = status != nullptr ? status : "";
-        EmitReservedEvent("npcIntentDone", [npcNetworkId, text](v8::Isolate *isolate) {
-            std::vector<v8::Local<v8::Value>> args;
-            args.push_back(WrapNpc(isolate, npcNetworkId));
-            args.push_back(v8pp::to_v8(isolate, text));
-            return args;
+        WhenReleased([npcNetworkId, text] {
+            EmitReservedEvent("npcIntentDone", [npcNetworkId, text](v8::Isolate *isolate) {
+                std::vector<v8::Local<v8::Value>> args;
+                args.push_back(WrapNpc(isolate, npcNetworkId));
+                args.push_back(v8pp::to_v8(isolate, text));
+                return args;
+            });
         });
     }
 
     void Events::NpcDamaged(std::uint64_t npcNetworkId, std::uint64_t attackerNetworkId, float amount) {
-        EmitReservedEvent("npcDamage", [npcNetworkId, attackerNetworkId, amount](v8::Isolate *isolate) {
-            std::vector<v8::Local<v8::Value>> args;
-            args.push_back(WrapNpc(isolate, npcNetworkId));
-            args.push_back(WrapCombatant(isolate, attackerNetworkId));
-            args.push_back(v8pp::to_v8(isolate, static_cast<double>(amount)));
-            return args;
+        WhenReleased([npcNetworkId, attackerNetworkId, amount] {
+            EmitReservedEvent("npcDamage", [npcNetworkId, attackerNetworkId, amount](v8::Isolate *isolate) {
+                std::vector<v8::Local<v8::Value>> args;
+                args.push_back(WrapNpc(isolate, npcNetworkId));
+                args.push_back(WrapCombatant(isolate, attackerNetworkId));
+                args.push_back(v8pp::to_v8(isolate, static_cast<double>(amount)));
+                return args;
+            });
         });
     }
 
     void Events::NpcDied(std::uint64_t npcNetworkId, std::uint64_t attackerNetworkId) {
-        EmitReservedEvent("npcDeath", [npcNetworkId, attackerNetworkId](v8::Isolate *isolate) {
-            std::vector<v8::Local<v8::Value>> args;
-            args.push_back(WrapNpc(isolate, npcNetworkId));
-            args.push_back(WrapCombatant(isolate, attackerNetworkId));
-            return args;
+        WhenReleased([npcNetworkId, attackerNetworkId] {
+            EmitReservedEvent("npcDeath", [npcNetworkId, attackerNetworkId](v8::Isolate *isolate) {
+                std::vector<v8::Local<v8::Value>> args;
+                args.push_back(WrapNpc(isolate, npcNetworkId));
+                args.push_back(WrapCombatant(isolate, attackerNetworkId));
+                return args;
+            });
         });
     }
 
     void Events::NpcAnimationEnded(std::uint64_t npcNetworkId, const std::string &fragment, Shared::Game::AnimationEndReason reason) {
-        EmitReservedEvent("npcAnimationEnd", [npcNetworkId, &fragment, reason](v8::Isolate *isolate) {
-            std::vector<v8::Local<v8::Value>> args;
-            args.push_back(WrapNpc(isolate, npcNetworkId));
-            args.push_back(v8pp::to_v8(isolate, fragment));
-            args.push_back(v8pp::to_v8(isolate, std::string(Shared::Game::AnimationEndReasonName(reason))));
-            return args;
+        WhenReleased([npcNetworkId, fragment, reason] {
+            EmitReservedEvent("npcAnimationEnd", [npcNetworkId, fragment, reason](v8::Isolate *isolate) {
+                std::vector<v8::Local<v8::Value>> args;
+                args.push_back(WrapNpc(isolate, npcNetworkId));
+                args.push_back(v8pp::to_v8(isolate, fragment));
+                args.push_back(v8pp::to_v8(isolate, std::string(Shared::Game::AnimationEndReasonName(reason))));
+                return args;
+            });
         });
     }
 
     void Events::NpcInteracted(std::uint64_t npcNetworkId, std::uint64_t playerNetworkId) {
-        EmitReservedEvent("npcInteract", [npcNetworkId, playerNetworkId](v8::Isolate *isolate) {
-            std::vector<v8::Local<v8::Value>> args;
-            args.push_back(WrapNpc(isolate, npcNetworkId));
-            args.push_back(WrapPlayer(isolate, playerNetworkId));
-            return args;
+        WhenReleased([npcNetworkId, playerNetworkId] {
+            EmitReservedEvent("npcInteract", [npcNetworkId, playerNetworkId](v8::Isolate *isolate) {
+                std::vector<v8::Local<v8::Value>> args;
+                args.push_back(WrapNpc(isolate, npcNetworkId));
+                args.push_back(WrapPlayer(isolate, playerNetworkId));
+                return args;
+            });
         });
     }
 
     void Events::NpcSimulatorChanged(std::uint64_t npcNetworkId, std::uint64_t playerNetworkId) {
-        EmitReservedEvent("npcSimulatorChange", [npcNetworkId, playerNetworkId](v8::Isolate *isolate) {
-            std::vector<v8::Local<v8::Value>> args;
-            args.push_back(WrapNpc(isolate, npcNetworkId));
-            args.push_back(WrapPlayer(isolate, playerNetworkId));
-            return args;
+        WhenReleased([npcNetworkId, playerNetworkId] {
+            EmitReservedEvent("npcSimulatorChange", [npcNetworkId, playerNetworkId](v8::Isolate *isolate) {
+                std::vector<v8::Local<v8::Value>> args;
+                args.push_back(WrapNpc(isolate, npcNetworkId));
+                args.push_back(WrapPlayer(isolate, playerNetworkId));
+                return args;
+            });
         });
     }
 } // namespace KCDC::Scripting

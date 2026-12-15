@@ -4,6 +4,7 @@
 #include "inventory_scripting.h"
 
 #include "core/server.h"
+#include "core/tick_rpc.h"
 #include "features/player/player_roster.h"
 #include "shared/features/inventory/inventory_sync.h"
 #include "shared/features/inventory/item_name_message.h"
@@ -27,6 +28,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <optional>
 #include <string_view>
 
 namespace KCDC::Features::Inventory {
@@ -175,6 +177,23 @@ namespace KCDC::Features::Inventory {
             static const nlohmann::json empty = nlohmann::json::object();
             const auto found                  = request.find("metadata");
             return found == request.end() || found->is_null() ? empty : *found;
+        }
+
+        /** What the inventory reads off a player's body, copied so that no handle outlives the read. */
+        struct BodyView {
+            glm::vec3 position {};
+            std::uint32_t virtualWorld = 0;
+            std::uint32_t incarnation  = 0;
+            bool canAct                = false;
+        };
+
+        /** The body of the player with this network id, read and let go; nullopt for no player. Takes a handle: call with none held. */
+        std::optional<BodyView> ReadBody(std::uint64_t playerId) {
+            const auto human = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity>(KCDC::Features::Player::Players::Find(playerId));
+            if (!human) {
+                return std::nullopt;
+            }
+            return BodyView {human->position, human->GetVirtualWorld(), human->soul.incarnation, human->soul.CanAct()};
         }
     } // namespace
 
@@ -482,8 +501,8 @@ namespace KCDC::Features::Inventory {
                 AnswerConsume(session, message.value("request", std::string()), false, "invalidRequest");
                 return;
             }
-            const auto *human = KCDC::Features::Player::Players::Find(session.playerId);
-            const auto result = human == nullptr || !human->soul.CanAct() || !AtGrindstone(human->position, human->GetVirtualWorld()) ? InventoryResult {false, "notAtGrindstone"} : session.inventory.Sharpen(weapon);
+            const auto human  = ReadBody(session.playerId);
+            const auto result = !human || !human->canAct || !AtGrindstone(human->position, human->virtualWorld) ? InventoryResult {false, "notAtGrindstone"} : session.inventory.Sharpen(weapon);
             AnswerConsume(session, request, result.ok, result.code);
             return;
         }
@@ -512,8 +531,8 @@ namespace KCDC::Features::Inventory {
             return;
         }
         if (kind == InventoryConsumption::Shot) {
-            const auto *shooter       = KCDC::Features::Player::Players::Find(session.playerId);
-            const std::uint32_t world = shooter != nullptr ? shooter->GetVirtualWorld() : 0;
+            const auto shooter        = ReadBody(session.playerId);
+            const std::uint32_t world = shooter ? shooter->virtualWorld : 0;
             for (const auto &round : spent) {
                 session.spent.Fire(round, round.amount, world, NowMs());
             }
@@ -531,8 +550,8 @@ namespace KCDC::Features::Inventory {
             AnswerConsume(session, message.value("request", std::string()), false, "invalidRequest");
             return;
         }
-        const auto *player        = KCDC::Features::Player::Players::Find(session.playerId);
-        const std::string station = player != nullptr && player->soul.CanAct() ? PreparationStationAt(kind, player->position, Server::Get()->GetModConfig().Get<std::string>("level"), player->GetVirtualWorld()) : std::string();
+        const auto player         = ReadBody(session.playerId);
+        const std::string station = player && player->canAct ? PreparationStationAt(kind, player->position, Server::Get()->GetModConfig().Get<std::string>("level"), player->virtualWorld) : std::string();
         if (station.empty()) {
             AnswerConsume(session, request, false, "notAtStation");
             return;
@@ -562,13 +581,16 @@ namespace KCDC::Features::Inventory {
         AnswerConsume(session, request, result.ok, result.code);
         // The game gave its survival XP with the conversion; the owner's game
         // held it back, and it lands only with a conversion that did.
-        auto *human = KCDC::Features::Player::Players::Find(playerId);
-        if (result.ok && human != nullptr) {
+        if (!result.ok) {
+            return;
+        }
+        // AddXp only sends an order to the owner, so it may run with the body held.
+        if (auto human = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity>(KCDC::Features::Player::Players::Find(playerId))) {
             std::uint64_t converted = 0;
             for (const auto &unit : units) {
                 converted += unit.amount;
             }
-            Server::Get()->GetProgression().AddXp(human, static_cast<std::uint8_t>(KCDC::Shared::Game::FindProgressionTrack("survival")), PreparationXpPerItem(kind) * static_cast<double>(converted), true);
+            Server::Get()->GetProgression().AddXp(&*human, static_cast<std::uint8_t>(KCDC::Shared::Game::FindProgressionTrack("survival")), PreparationXpPerItem(kind) * static_cast<double>(converted), true);
         }
     }
 
@@ -582,7 +604,8 @@ namespace KCDC::Features::Inventory {
         if (parsed.ec != std::errc() || parsed.ptr != request.data() + request.size() || sequence == 0) {
             return;
         }
-        auto *player   = KCDC::Features::Player::Players::Find(session.playerId);
+        // Read and let go: the script events below are synchronous.
+        auto player    = ReadBody(session.playerId);
         auto &use      = session.foodUse;
         const auto now = NowMs();
         if (message.at("kind") == "foodReceipt") {
@@ -598,7 +621,7 @@ namespace KCDC::Features::Inventory {
                 RefundFood(session);
                 return;
             }
-            if (player == nullptr || player->soul.incarnation != use.incarnation || player->GetVirtualWorld() != use.world) {
+            if (!player || player->incarnation != use.incarnation || player->virtualWorld != use.world) {
                 return;
             }
             const auto playerId    = session.playerId;
@@ -616,8 +639,8 @@ namespace KCDC::Features::Inventory {
         }
         use          = {};
         use.sequence = sequence;
-        if (player == nullptr || !player->soul.CanAct() || !IsReady(session.playerId) || !message.contains("revision") || !message.at("revision").is_number_unsigned() || message.at("revision") != session.inventory.Revision() || !message.contains("incarnation")
-            || !message.at("incarnation").is_number_unsigned() || message.at("incarnation") != player->soul.incarnation || !message.contains("world") || !message.at("world").is_number_unsigned() || message.at("world") != player->GetVirtualWorld() || !message.contains("rowId")
+        if (!player || !player->canAct || !IsReady(session.playerId) || !message.contains("revision") || !message.at("revision").is_number_unsigned() || message.at("revision") != session.inventory.Revision() || !message.contains("incarnation")
+            || !message.at("incarnation").is_number_unsigned() || message.at("incarnation") != player->incarnation || !message.contains("world") || !message.at("world").is_number_unsigned() || message.at("world") != player->virtualWorld || !message.contains("rowId")
             || !message.at("rowId").is_string()) {
             AnswerConsume(session, request, false, "invalidContext");
             return;
@@ -631,19 +654,19 @@ namespace KCDC::Features::Inventory {
         const auto row         = found->second;
         const auto playerId    = session.playerId;
         const auto revision    = session.inventory.Revision();
-        const auto incarnation = player->soul.incarnation;
-        const auto world       = player->GetVirtualWorld();
+        const auto incarnation = player->incarnation;
+        const auto world       = player->virtualWorld;
         const auto restore     = session.equipmentRestore;
         nlohmann::json description {{"source", "inventory"}, {"item", row.itemClass}, {"rowId", row.id}, {"potGuid", nullptr}, {"metadata", row.metadata}, {"poison", nullptr}, {"nativeEffects", true}};
         KCDC::Scripting::DescribeConsumable(description);
         const bool accepted = KCDC::Scripting::PlayerConsuming(playerId, description);
         const bool effects  = accepted && KCDC::Scripting::PlayerConsumptionEffects(playerId, description);
         // A synchronous handler can restore inventory, teleport or disconnect.
-        player = KCDC::Features::Player::Players::Find(playerId);
-        if (SessionOf(playerId) != &session || player == nullptr) {
+        player = ReadBody(playerId);
+        if (SessionOf(playerId) != &session || !player) {
             return;
         }
-        if (!accepted || player->soul.incarnation != incarnation || player->GetVirtualWorld() != world || !player->soul.CanAct() || session.equipmentRestore != restore || session.inventory.Revision() != revision) {
+        if (!accepted || player->incarnation != incarnation || player->virtualWorld != world || !player->canAct || session.equipmentRestore != restore || session.inventory.Revision() != revision) {
             AnswerConsume(session, request, false, accepted ? "changedContext" : "cancelled");
             return;
         }
@@ -715,11 +738,12 @@ namespace KCDC::Features::Inventory {
         if (!SpentRounds::ReadRecovery(message, recovery)) {
             return;
         }
-        const auto *shooter = KCDC::Features::Player::Players::Find(session.playerId);
-        if (shooter == nullptr || !SpentRounds::WithinReach(shooter->position, recovery.position)) {
+        // Read and let go: PlaceFor below takes handles of its own.
+        const auto shooter = ReadBody(session.playerId);
+        if (!shooter || !SpentRounds::WithinReach(shooter->position, recovery.position)) {
             return;
         }
-        const std::uint32_t world = shooter->GetVirtualWorld();
+        const std::uint32_t world = shooter->virtualWorld;
         const auto *round         = session.spent.Find(recovery.fired, world, NowMs());
         if (round == nullptr) {
             return;
@@ -749,12 +773,12 @@ namespace KCDC::Features::Inventory {
     }
 
     bool InventoryService::Lodge(std::uint64_t shooterId, const std::string &fired, Inventory *target) {
-        auto *session       = SessionOf(shooterId);
-        const auto *shooter = KCDC::Features::Player::Players::Find(shooterId);
-        if (session == nullptr || shooter == nullptr || target == nullptr) {
+        auto *session      = SessionOf(shooterId);
+        const auto shooter = ReadBody(shooterId);
+        if (session == nullptr || !shooter || target == nullptr) {
             return false;
         }
-        const std::uint32_t world = shooter->GetVirtualWorld();
+        const std::uint32_t world = shooter->virtualWorld;
         const auto *round         = session->spent.Find(fired, world, NowMs());
         // Added before the round is taken, so a target that refuses it leaves
         // the round to be found again.
@@ -820,8 +844,8 @@ namespace KCDC::Features::Inventory {
         if (session.quickslots) {
             body["quickslots"] = session.quickslots->Encode();
         }
-        if (const auto *player = KCDC::Features::Player::Players::Find(session.playerId)) {
-            session.publishedWorld = player->GetVirtualWorld();
+        if (const auto player = ReadBody(session.playerId)) {
+            session.publishedWorld = player->virtualWorld;
             body["world"]          = *session.publishedWorld;
         }
         // What changed before the owner's game first showed the inventory is
@@ -937,8 +961,8 @@ namespace KCDC::Features::Inventory {
                 });
                 session.clampedRevision = session.inventory.Revision();
             }
-            const auto *player      = KCDC::Features::Player::Players::Find(session.playerId);
-            const bool worldChanged = player != nullptr && session.publishedWorld != player->GetVirtualWorld();
+            const auto player       = ReadBody(session.playerId);
+            const bool worldChanged = player && session.publishedWorld != player->virtualWorld;
             if (session.ready && (session.resync || session.publishedRevision != session.inventory.Revision() || worldChanged)) {
                 Publish(session);
             }

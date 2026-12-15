@@ -26,6 +26,10 @@ namespace KCDC::Features::Animation {
      * was cut short or never started, and the server announces the requests
      * it ends itself -- a stop, a replacement, an NPC that nobody is
      * simulating. A loop ends only the second way.
+     *
+     * The verbs take a body the caller holds and ask the world for nothing;
+     * the end they announce is raised once the caller's thread holds no
+     * handle (World::WhenNoneHeld), since handlers may take the body again.
      */
     class Animations final {
       public:

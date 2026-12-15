@@ -5,9 +5,13 @@
 
 #include "shared/game/animation_catalog.h"
 
+#include "core/tick_rpc.h"
+
 #include <core_modules.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
+#include <networking/sender.h>
 
 #include <string>
 #include <utility>
@@ -43,13 +47,12 @@ namespace KCDC::Features::Animation {
     } // namespace
 
     void Animations::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
-        if (net == nullptr) {
+        if (KCDC::Core::GetNetworkServer() == nullptr) {
             return;
         }
-        net->RegisterRPC<Shared::RPC::AnimationEnded>([](const Shared::RPC::AnimationEnded &report, MafiaNet::Packet *packet) {
-            if (packet != nullptr && report.IsSane()) {
-                ReportEnded(report, MafiaNet::ToPeerGuid(packet->guid));
+        KCDC::Core::RegisterTickRPC<Shared::RPC::AnimationEnded>([](const Shared::RPC::AnimationEnded &report, Framework::Networking::Sender sender) {
+            if (report.IsSane()) {
+                ReportEnded(report, sender.Guid());
             }
         });
     }
@@ -204,34 +207,42 @@ namespace KCDC::Features::Animation {
     }
 
     void Animations::ReportEnded(const Shared::RPC::AnimationEnded &report, MafiaNet::PeerGuid sender) {
-        auto *replication = Framework::CoreModules::GetReplication();
-        if (replication == nullptr) {
+        if (Framework::CoreModules::GetReplication() == nullptr) {
             return;
         }
+        Framework::Networking::Replication::World &world = KCDC::Core::EntityWorld();
         // Only the body that counts may say how its request ended, and only
         // about the request still current: anything older has already been
         // announced as replaced or stopped.
-        if (auto *player = replication->GetEntity<Shared::Entities::HumanEntity>(report.entityNetworkId)) {
-            if (player->ownerGUID == sender && player->animation.revision == report.revision && !player->animation.loop && AwaitsEnd(*player)) {
-                Announce(player, player->animation, report.reason);
+        if (world.Is<Shared::Entities::HumanEntity>(report.entityNetworkId)) {
+            if (auto player = world.Write<Shared::Entities::HumanEntity>(report.entityNetworkId)) {
+                if (player->ownerGUID == sender && player->animation.revision == report.revision && !player->animation.loop && AwaitsEnd(*player)) {
+                    Announce(&*player, player->animation, report.reason);
+                }
             }
             return;
         }
-        if (auto *npc = replication->GetEntity<Shared::Entities::NpcEntity>(report.entityNetworkId)) {
+        if (auto npc = world.Write<Shared::Entities::NpcEntity>(report.entityNetworkId)) {
             if (npc->ownerGUID == sender && npc->animation.revision == report.revision && !npc->animation.loop && AwaitsEnd(*npc)) {
-                Announce(npc, npc->animation, report.reason);
+                Announce(&*npc, npc->animation, report.reason);
             }
         }
     }
 
     void Animations::Announce(Shared::Entities::HumanEntity *player, const Shared::Game::AnimationPlayback &request, Shared::Game::AnimationEndReason reason) {
         player->animationEndAnnounced = request.revision;
-        Scripting::Events::PlayerAnimationEnded(player->GetNetworkID(), request.fragment, reason);
+        // Raised once the caller has let go of every handle: every verb here works on a body its caller holds, and on the script thread an event dispatches at once to handlers that may take that body again.
+        Framework::Networking::Replication::World::WhenNoneHeld([playerNetworkId = player->GetNetworkID(), fragment = request.fragment, reason] {
+            Scripting::Events::PlayerAnimationEnded(playerNetworkId, fragment, reason);
+        });
     }
 
     void Animations::Announce(Shared::Entities::NpcEntity *npc, const Shared::Game::AnimationPlayback &request, Shared::Game::AnimationEndReason reason) {
         npc->animationEndAnnounced = request.revision;
-        Scripting::Events::NpcAnimationEnded(npc->GetNetworkID(), request.fragment, reason);
+        // Once nothing is held, for the reason the player's overload gives.
+        Framework::Networking::Replication::World::WhenNoneHeld([npcNetworkId = npc->GetNetworkID(), fragment = request.fragment, reason] {
+            Scripting::Events::NpcAnimationEnded(npcNetworkId, fragment, reason);
+        });
     }
 
     void Animations::Publish(Shared::Entities::HumanEntity *player) {

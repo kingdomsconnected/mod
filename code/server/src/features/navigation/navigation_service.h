@@ -37,13 +37,13 @@ namespace KCDC::Features::Navigation {
         /** Loads a configured or discovered mesh. Never fails the server. Needs the doors installed first. */
         void Install(const std::string &level, const std::string &source, const KCDC::Features::Door::DoorService &doors) {
             // A door the level places lives in the global world from boot; its state is read off that one.
-            Install(level, source, [&doors](std::uint64_t doorGuid) -> const KCDC::Shared::Entities::DoorEntity * {
+            Install(level, source, [&doors](std::uint64_t doorGuid) {
                 return doors.Find(doorGuid, MafiaNet::VIRTUAL_WORLD_GLOBAL);
             });
         }
 
-        /** As above, with the door each link names looked up through `findDoor`, which answers null for a door the server does not know. */
-        void Install(const std::string &level, const std::string &source, fu2::function<const KCDC::Shared::Entities::DoorEntity *(std::uint64_t) const> findDoor);
+        /** As above, with the door each link names looked up through `findDoor`, which answers its network id, or 0 for a door the server does not know. A door link is checked through a world handle on that door, so a search crossing door links runs with no handle held. */
+        void Install(const std::string &level, const std::string &source, fu2::function<std::uint64_t(std::uint64_t) const> findDoor);
 
         bool IsReady() const {
             return _mesh.IsReady();
@@ -111,7 +111,7 @@ namespace KCDC::Features::Navigation {
       private:
         Navmesh _mesh;
         std::string _sourcePath;
-        fu2::function<const KCDC::Shared::Entities::DoorEntity *(std::uint64_t) const> _findDoor;
+        fu2::function<std::uint64_t(std::uint64_t) const> _findDoor;
 
         fu2::function<bool(const EntityLink &) const> _unlockedDoors;
         fu2::function<bool(const EntityLink &) const> _openDoors;

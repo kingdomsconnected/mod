@@ -58,8 +58,8 @@ namespace KCDC::Scripting {
 
         /** The catalog row a live handle stands for, or null once it has gone. */
         const Shared::Game::MarkerMaterialEntry *RowOf(const Marker &handle) {
-            auto *marker = handle.ResolveMarker();
-            return marker != nullptr ? Shared::Game::MarkerMaterialAt(marker->materialIndex) : nullptr;
+            Framework::Networking::Replication::Ref<Shared::Entities::MarkerEntity> marker = handle.ResolveMarker();
+            return marker ? Shared::Game::MarkerMaterialAt(marker->materialIndex) : nullptr;
         }
 
         /** The catalog row a name argument means, throwing the binding's own error when it names nothing. */
@@ -76,7 +76,7 @@ namespace KCDC::Scripting {
         // JS: marker.remove()
         void JS_Remove(const v8::FunctionCallbackInfo<v8::Value> &info) {
             if (auto *self = Self(info)) {
-                KCDC::Features::Marker::Markers::Destroy(self->ResolveMarker());
+                KCDC::Features::Marker::Markers::Destroy(self->GetId());
             }
         }
 
@@ -98,13 +98,13 @@ namespace KCDC::Scripting {
             const MarkerOptions options      = ParseMarkerOptions(info, 2);
             const std::uint32_t virtualWorld = info.Length() >= 4 && info[3]->IsNumber() ? static_cast<std::uint32_t>(v8pp::from_v8<double>(isolate, info[3])) : MafiaNet::VIRTUAL_WORLD_GLOBAL;
 
-            auto *marker = KCDC::Features::Marker::Markers::Place(materialIndex, options.shape, position, options.rotation, options.size, options.height, options.spin, options.bob, options.color, options.trigger, virtualWorld);
-            if (marker == nullptr) {
+            const std::uint64_t marker = KCDC::Features::Marker::Markers::Place(materialIndex, options.shape, position, options.rotation, options.size, options.height, options.spin, options.bob, options.color, options.trigger, virtualWorld);
+            if (marker == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Marker.place: failed to create entity"));
                 return;
             }
 
-            info.GetReturnValue().Set(WrapMarker(isolate, marker->GetNetworkID()));
+            info.GetReturnValue().Set(WrapMarker(isolate, marker));
         }
 
         // JS: Marker.all(virtualWorld?) -> Marker[]
@@ -115,8 +115,8 @@ namespace KCDC::Scripting {
             v8::Local<v8::Array> markers   = v8::Array::New(isolate);
 
             std::uint32_t index = 0;
-            for (auto *marker : KCDC::Features::Marker::Markers::Collect(WorldArg(info, 0))) {
-                markers->Set(context, index++, WrapMarker(isolate, marker->GetNetworkID())).Check();
+            for (const std::uint64_t markerNetworkId : KCDC::Features::Marker::Markers::Collect(WorldArg(info, 0))) {
+                markers->Set(context, index++, WrapMarker(isolate, markerNetworkId)).Check();
             }
             info.GetReturnValue().Set(markers);
         }
@@ -160,8 +160,8 @@ namespace KCDC::Scripting {
         }
     } // namespace
 
-    Shared::Entities::MarkerEntity *Marker::ResolveMarker() const {
-        return dynamic_cast<Shared::Entities::MarkerEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::MarkerEntity> Marker::ResolveMarker() const {
+        return ResolveAs<Shared::Entities::MarkerEntity>();
     }
 
     std::string Marker::GetMaterial() const {
@@ -175,73 +175,73 @@ namespace KCDC::Scripting {
     }
 
     std::string Marker::GetShape() const {
-        auto *marker = ResolveMarker();
-        return marker != nullptr ? std::string(Shared::Entities::MarkerShapeName(marker->GetShape())) : std::string();
+        Framework::Networking::Replication::Ref<Shared::Entities::MarkerEntity> marker = ResolveMarker();
+        return marker ? std::string(Shared::Entities::MarkerShapeName(marker->GetShape())) : std::string();
     }
 
     float Marker::GetSize() const {
-        auto *marker = ResolveMarker();
-        return marker != nullptr ? marker->size : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::MarkerEntity> marker = ResolveMarker();
+        return marker ? marker->size : 0.0F;
     }
 
     void Marker::SetSize(float size) {
-        if (auto *marker = ResolveMarker()) {
-            KCDC::Features::Marker::Markers::SetExtent(marker, std::clamp(size, Shared::Entities::MarkerEntity::kMinSize, Shared::Entities::MarkerEntity::kMaxSize), marker->height);
+        if (Framework::Networking::Replication::Ref<Shared::Entities::MarkerEntity> marker = ResolveMarker()) {
+            KCDC::Features::Marker::Markers::SetExtent(&*marker, std::clamp(size, Shared::Entities::MarkerEntity::kMinSize, Shared::Entities::MarkerEntity::kMaxSize), marker->height);
         }
     }
 
     float Marker::GetHeight() const {
-        auto *marker = ResolveMarker();
-        return marker != nullptr ? marker->height : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::MarkerEntity> marker = ResolveMarker();
+        return marker ? marker->height : 0.0F;
     }
 
     void Marker::SetHeight(float height) {
-        if (auto *marker = ResolveMarker()) {
-            KCDC::Features::Marker::Markers::SetExtent(marker, marker->size, std::clamp(height, Shared::Entities::MarkerEntity::kMinHeight, Shared::Entities::MarkerEntity::kMaxHeight));
+        if (Framework::Networking::Replication::Ref<Shared::Entities::MarkerEntity> marker = ResolveMarker()) {
+            KCDC::Features::Marker::Markers::SetExtent(&*marker, marker->size, std::clamp(height, Shared::Entities::MarkerEntity::kMinHeight, Shared::Entities::MarkerEntity::kMaxHeight));
         }
     }
 
     float Marker::GetSpin() const {
-        auto *marker = ResolveMarker();
-        return marker != nullptr ? marker->spin : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::MarkerEntity> marker = ResolveMarker();
+        return marker ? marker->spin : 0.0F;
     }
 
     void Marker::SetSpin(float spin) {
-        if (auto *marker = ResolveMarker()) {
-            KCDC::Features::Marker::Markers::SetMotion(marker, std::clamp(spin, -Shared::Entities::MarkerEntity::kMaxSpin, Shared::Entities::MarkerEntity::kMaxSpin), marker->bob);
+        if (Framework::Networking::Replication::Ref<Shared::Entities::MarkerEntity> marker = ResolveMarker()) {
+            KCDC::Features::Marker::Markers::SetMotion(&*marker, std::clamp(spin, -Shared::Entities::MarkerEntity::kMaxSpin, Shared::Entities::MarkerEntity::kMaxSpin), marker->bob);
         }
     }
 
     float Marker::GetBob() const {
-        auto *marker = ResolveMarker();
-        return marker != nullptr ? marker->bob : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::MarkerEntity> marker = ResolveMarker();
+        return marker ? marker->bob : 0.0F;
     }
 
     void Marker::SetBob(float bob) {
-        if (auto *marker = ResolveMarker()) {
-            KCDC::Features::Marker::Markers::SetMotion(marker, marker->spin, std::clamp(bob, 0.0F, Shared::Entities::MarkerEntity::kMaxBob));
+        if (Framework::Networking::Replication::Ref<Shared::Entities::MarkerEntity> marker = ResolveMarker()) {
+            KCDC::Features::Marker::Markers::SetMotion(&*marker, marker->spin, std::clamp(bob, 0.0F, Shared::Entities::MarkerEntity::kMaxBob));
         }
     }
 
     double Marker::GetColor() const {
-        auto *marker = ResolveMarker();
-        return marker != nullptr ? static_cast<double>(marker->color) : 0.0;
+        Framework::Networking::Replication::Ref<Shared::Entities::MarkerEntity> marker = ResolveMarker();
+        return marker ? static_cast<double>(marker->color) : 0.0;
     }
 
     void Marker::SetColor(double color) {
-        if (auto *marker = ResolveMarker()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::MarkerEntity> marker = ResolveMarker()) {
             const double bounded = std::clamp(color, 0.0, 4294967295.0);
-            KCDC::Features::Marker::Markers::SetColor(marker, static_cast<std::uint32_t>(bounded));
+            KCDC::Features::Marker::Markers::SetColor(&*marker, static_cast<std::uint32_t>(bounded));
         }
     }
 
     bool Marker::GetTrigger() const {
-        auto *marker = ResolveMarker();
-        return marker != nullptr && marker->trigger;
+        Framework::Networking::Replication::Ref<Shared::Entities::MarkerEntity> marker = ResolveMarker();
+        return marker && marker->trigger;
     }
 
     void Marker::SetTrigger(bool trigger) {
-        if (auto *marker = ResolveMarker()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::MarkerEntity> marker = ResolveMarker()) {
             marker->trigger = trigger;
         }
     }

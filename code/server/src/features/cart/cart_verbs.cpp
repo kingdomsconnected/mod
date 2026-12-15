@@ -8,6 +8,8 @@
 #include "shared/features/player/player_entity.h"
 #include "shared/pose_math.h"
 
+#include "core/tick_rpc.h"
+
 #include <core_modules.h>
 #include <logging/logger.h>
 #include <networking/network_peer.h>
@@ -16,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <string>
 
 namespace KCDC::Features::Cart {
     namespace {
@@ -40,63 +43,74 @@ namespace KCDC::Features::Cart {
 
     } // namespace
 
-    Shared::Entities::CartEntity *Carts::Find(std::uint64_t cartNetworkId) {
-        auto *replication = Framework::CoreModules::GetReplication();
-        return replication != nullptr ? replication->GetEntity<Shared::Entities::CartEntity>(cartNetworkId) : nullptr;
+    std::uint64_t Carts::Find(std::uint64_t cartNetworkId) {
+        if (Framework::CoreModules::GetReplication() == nullptr || cartNetworkId == 0) {
+            return 0;
+        }
+        // Reads the id table only: no handle is taken, so this is fine with one held.
+        return KCDC::Core::EntityWorld().Is<Shared::Entities::CartEntity>(cartNetworkId) ? cartNetworkId : 0;
     }
 
-    std::vector<Shared::Entities::CartEntity *> Carts::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
-        std::vector<Shared::Entities::CartEntity *> carts;
-        if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Shared::Entities::CartEntity>([&](Shared::Entities::CartEntity *cart) {
-                if (Shared::Entities::InWorld(cart, virtualWorld)) {
-                    carts.push_back(cart);
+    std::vector<std::uint64_t> Carts::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
+        std::vector<std::uint64_t> carts;
+        if (Framework::CoreModules::GetReplication() != nullptr) {
+            KCDC::Core::EntityWorld().ForEachRead<Shared::Entities::CartEntity>([&carts, &virtualWorld](Framework::Networking::Replication::ConstRef<Shared::Entities::CartEntity> &cart) {
+                if (Shared::Entities::InWorld(&*cart, virtualWorld)) {
+                    carts.push_back(cart.Id());
                 }
             });
         }
         return carts;
     }
 
-    Shared::Entities::CartEntity *Carts::Spawn(const Shared::Game::CartBlueprint &blueprint, const glm::vec3 &position, const glm::quat &rotation, std::uint32_t virtualWorld) {
+    std::uint64_t Carts::Spawn(const Shared::Game::CartBlueprint &blueprint, const glm::vec3 &position, const glm::quat &rotation, std::uint32_t virtualWorld) {
         if (!Shared::Game::IsFinite(position) || !Shared::Game::IsUsableRotation(rotation)) {
-            return nullptr;
+            return 0;
         }
 
-        auto *replication = Framework::CoreModules::GetReplication();
-        if (replication == nullptr) {
-            return nullptr;
+        if (Framework::CoreModules::GetReplication() == nullptr) {
+            return 0;
         }
 
-        auto *cart = replication->CreateEntity<Shared::Entities::CartEntity>();
-        if (cart == nullptr) {
-            return nullptr;
+        std::uint64_t cartNetworkId = 0;
+        {
+            auto cart = KCDC::Core::EntityWorld().Create<Shared::Entities::CartEntity>();
+            if (!cart) {
+                return 0;
+            }
+
+            // All of it before the entity replicates, so it rides the construction snapshot.
+            cart->blueprint       = std::string(blueprint.name);
+            cart->streaming.range = kStreamRange;
+            cart->SetVirtualWorld(virtualWorld);
+            cart->SetDrive(Standing(position, rotation));
+            cartNetworkId = cart->GetNetworkID();
         }
 
-        // All of it before the entity replicates, so it rides the construction snapshot.
-        cart->blueprint       = std::string(blueprint.name);
-        cart->streaming.range = kStreamRange;
-        cart->SetVirtualWorld(virtualWorld);
-        cart->SetDrive(Standing(position, rotation));
-
-        const std::uint64_t cartNetworkId = cart->GetNetworkID();
         Framework::Logging::GetLogger(kLogger)->info("Spawned cart {} ('{}') in world {} at {:.2f}, {:.2f}, {:.2f}", cartNetworkId, blueprint.name, virtualWorld, position.x, position.y, position.z);
         Scripting::Events::CartSpawned(cartNetworkId);
         // A handler may have destroyed it already.
         return Find(cartNetworkId);
     }
 
-    bool Carts::Destroy(Shared::Entities::CartEntity *cart) {
-        if (cart == nullptr) {
-            return false;
+    bool Carts::Destroy(std::uint64_t cartNetworkId) {
+        // A copy, taken and let go before anything is raised: every `cartExit` handler runs in the middle of the loop below.
+        std::array<std::uint64_t, Shared::Entities::CartEntity::kSeatCount> occupants {};
+        {
+            if (Framework::CoreModules::GetReplication() == nullptr || cartNetworkId == 0) {
+                return false;
+            }
+            auto cart = KCDC::Core::EntityWorld().Read<Shared::Entities::CartEntity>(cartNetworkId);
+            if (!cart) {
+                return false;
+            }
+            occupants = cart->seats;
         }
-        const std::uint64_t cartNetworkId = cart->GetNetworkID();
         if (!CartService::Get().BeginDestroy(cartNetworkId)) {
             // A handler below asked for it again; the outer call finishes it.
             return false;
         }
 
-        // A copy: every `cartExit` handler runs in the middle of this loop.
-        const std::array<std::uint64_t, Shared::Entities::CartEntity::kSeatCount> occupants = cart->seats;
         for (std::uint64_t occupant : occupants) {
             if (occupant != 0) {
                 Unseat(occupant);
@@ -106,11 +120,7 @@ namespace KCDC::Features::Cart {
         // While the entity is still here, so a handler can read it.
         Scripting::Events::CartDestroyed(cartNetworkId);
 
-        auto *replication    = Framework::CoreModules::GetReplication();
-        const bool destroyed = replication != nullptr && (cart = Find(cartNetworkId)) != nullptr;
-        if (destroyed) {
-            replication->DestroyEntity(cart);
-        }
+        const bool destroyed = Framework::CoreModules::GetReplication() != nullptr && KCDC::Core::EntityWorld().Destroy(cartNetworkId);
         CartService::Get().EndDestroy(cartNetworkId);
         return destroyed;
     }
@@ -119,53 +129,60 @@ namespace KCDC::Features::Cart {
         // By ID, collected first: destroying while iterating would mutate the
         // set the walk is standing in, and a handler raised by one destroy may
         // destroy another cart on the list.
-        std::vector<std::uint64_t> doomed;
-        for (auto *cart : Collect(virtualWorld)) {
-            doomed.push_back(cart->GetNetworkID());
-        }
-        std::size_t destroyed = 0;
+        const std::vector<std::uint64_t> doomed = Collect(virtualWorld);
+        std::size_t destroyed                   = 0;
         for (std::uint64_t cartNetworkId : doomed) {
-            if (Destroy(Find(cartNetworkId))) {
+            if (Destroy(cartNetworkId)) {
                 ++destroyed;
             }
         }
         return destroyed;
     }
 
-    Shared::Entities::CartEntity *Carts::Occupied(std::uint64_t playerNetworkId, std::size_t &seat) {
+    std::uint64_t Carts::Occupied(std::uint64_t playerNetworkId, std::size_t &seat) {
         seat = Shared::Entities::CartEntity::kSeatCount;
         if (playerNetworkId == 0) {
-            return nullptr;
+            return 0;
         }
 
-        Shared::Entities::CartEntity *found = nullptr;
-        if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Shared::Entities::CartEntity>([&](Shared::Entities::CartEntity *cart) {
-                const std::size_t at = found == nullptr ? cart->SeatOf(playerNetworkId) : Shared::Entities::CartEntity::kSeatCount;
+        std::uint64_t found = 0;
+        if (Framework::CoreModules::GetReplication() != nullptr) {
+            KCDC::Core::EntityWorld().ForEachRead<Shared::Entities::CartEntity>([&found, &seat, playerNetworkId](Framework::Networking::Replication::ConstRef<Shared::Entities::CartEntity> &cart) {
+                const std::size_t at = cart->SeatOf(playerNetworkId);
                 if (at < Shared::Entities::CartEntity::kSeatCount) {
-                    found = cart;
+                    found = cart.Id();
                     seat  = at;
+                    return Framework::Networking::Replication::Walk::Stop;
                 }
+                return Framework::Networking::Replication::Walk::Continue;
             });
         }
         return found;
     }
 
-    bool Carts::Seat(Shared::Entities::CartEntity *cart, std::uint8_t seat, std::uint64_t playerNetworkId) {
+    bool Carts::Seat(std::uint64_t cartNetworkId, std::uint8_t seat, std::uint64_t playerNetworkId) {
         auto *replication = Framework::CoreModules::GetReplication();
-        auto *player      = KCDC::Features::Player::Players::Find(playerNetworkId);
-        if (cart == nullptr || replication == nullptr || player == nullptr || player->ownerGUID == MafiaNet::UNASSIGNED_PEER_GUID || !cart->IsSeat(seat)) {
+        if (replication == nullptr || KCDC::Features::Player::Players::Find(playerNetworkId) == 0) {
             return false;
         }
-        if (cart->seats[seat] == playerNetworkId) {
-            return true;
+
+        std::string nickname;
+        {
+            auto [cart, player] = KCDC::Core::EntityWorld().Read<Shared::Entities::CartEntity, Shared::Entities::HumanEntity>(cartNetworkId, playerNetworkId);
+            if (!cart || !player || player->ownerGUID == MafiaNet::UNASSIGNED_PEER_GUID || !cart->IsSeat(seat)) {
+                return false;
+            }
+            if (cart->seats[seat] == playerNetworkId) {
+                return true;
+            }
+            if (cart->seats[seat] != 0 || CartService::Get().IsBeingDestroyed(cartNetworkId)) {
+                return false;
+            }
+            nickname = player->nickname;
         }
-        const std::uint64_t cartNetworkId = cart->GetNetworkID();
-        if (cart->seats[seat] != 0 || CartService::Get().IsBeingDestroyed(cartNetworkId)) {
-            return false;
-        }
+        // Raised with nothing held: a veto waits for scripts, which may need the cart or the player.
         if (!Scripting::Events::CartEntering(cartNetworkId, playerNetworkId, seat)) {
-            Framework::Logging::GetLogger(kLogger)->info("Player '{}' may not sit in cart {}: a cartEntering handler refused it", player->nickname, cartNetworkId);
+            Framework::Logging::GetLogger(kLogger)->info("Player '{}' may not sit in cart {}: a cartEntering handler refused it", nickname, cartNetworkId);
             return false;
         }
 
@@ -173,27 +190,45 @@ namespace KCDC::Features::Cart {
         // in there -- any of them may have destroyed this cart, disconnected
         // the player or taken the seat -- so all three are looked at again.
         Unseat(playerNetworkId);
-        cart   = Find(cartNetworkId);
-        player = KCDC::Features::Player::Players::Find(playerNetworkId);
-        if (cart == nullptr || player == nullptr || cart->seats[seat] != 0 || CartService::Get().IsBeingDestroyed(cartNetworkId)) {
+        if (KCDC::Features::Player::Players::Find(playerNetworkId) == 0) {
             return false;
         }
 
-        cart->seats[seat] = playerNetworkId;
+        MafiaNet::PeerGuid driverGuid = MafiaNet::UNASSIGNED_PEER_GUID;
+        {
+            auto [cart, player] = KCDC::Core::EntityWorld().Write<Shared::Entities::CartEntity, Shared::Entities::HumanEntity>(cartNetworkId, playerNetworkId);
+            if (!cart || !player || cart->seats[seat] != 0 || CartService::Get().IsBeingDestroyed(cartNetworkId)) {
+                return false;
+            }
+
+            nickname          = player->nickname;
+            cart->seats[seat] = playerNetworkId;
+            if (seat == Shared::Entities::CartEntity::kSeatDriver) {
+                cart->pace = static_cast<std::uint8_t>(Shared::Entities::CartPace::Stand);
+                driverGuid = player->ownerGUID;
+            }
+        }
+
         if (seat == Shared::Entities::CartEntity::kSeatDriver) {
             // Pinned rather than handed over, or the next election -- which
             // never picks anybody for a cart -- would take it off its driver.
-            cart->pace = static_cast<std::uint8_t>(Shared::Entities::CartPace::Stand);
-            replication->Delegation().Pin(cart, player->ownerGUID);
+            // Pin runs a pass of its own, so the cart is let go of around it.
+            replication->Delegation().Pin(cartNetworkId, driverGuid);
         }
 
-        // Unconditional: the seats are server fields, and the driver -- the
-        // owner, whether or not this seat was the reins -- hears them only
-        // from the forced state.
-        cart->ForceState();
+        {
+            auto cart = KCDC::Core::EntityWorld().Write<Shared::Entities::CartEntity>(cartNetworkId);
+            if (!cart) {
+                return false;
+            }
+            // Unconditional: the seats are server fields, and the driver -- the
+            // owner, whether or not this seat was the reins -- hears them only
+            // from the forced state.
+            cart->ForceState();
+        }
 
-        Framework::Logging::GetLogger(kLogger)->info("Player '{}' sits in seat {} of cart {}", player->nickname, seat, cart->GetNetworkID());
-        Scripting::Events::CartEntered(cart->GetNetworkID(), playerNetworkId, seat);
+        Framework::Logging::GetLogger(kLogger)->info("Player '{}' sits in seat {} of cart {}", nickname, seat, cartNetworkId);
+        Scripting::Events::CartEntered(cartNetworkId, playerNetworkId, seat);
         return true;
     }
 
@@ -220,38 +255,46 @@ namespace KCDC::Features::Cart {
     }
 
     bool Carts::Unseat(std::uint64_t playerNetworkId) {
-        std::size_t seat = Shared::Entities::CartEntity::kSeatCount;
-        auto *cart       = Occupied(playerNetworkId, seat);
-        if (cart == nullptr) {
+        std::size_t seat                  = Shared::Entities::CartEntity::kSeatCount;
+        const std::uint64_t cartNetworkId = Occupied(playerNetworkId, seat);
+        if (cartNetworkId == 0) {
             return false;
         }
 
-        cart->seats[seat]             = 0;
-        const std::uint8_t keepOthers = static_cast<std::uint8_t>(~(1U << seat));
-        cart->boarded                 = static_cast<std::uint8_t>(cart->boarded & keepOthers);
-        cart->seated                  = static_cast<std::uint8_t>(cart->seated & keepOthers);
-        cart->leaving                 = static_cast<std::uint8_t>(cart->leaving & keepOthers);
-        if (seat == Shared::Entities::CartEntity::kSeatDriver) {
-            cart->pace  = static_cast<std::uint8_t>(Shared::Entities::CartPace::Stand);
-            cart->speed = 0.0F;
+        {
+            // Found by a walk that has let go of it since: the seat is checked again under this handle.
+            auto cart = KCDC::Core::EntityWorld().Write<Shared::Entities::CartEntity>(cartNetworkId);
+            if (!cart || cart->seats[seat] != playerNetworkId) {
+                return false;
+            }
+
+            cart->seats[seat]             = 0;
+            const std::uint8_t keepOthers = static_cast<std::uint8_t>(~(1U << seat));
+            cart->boarded                 = static_cast<std::uint8_t>(cart->boarded & keepOthers);
+            cart->seated                  = static_cast<std::uint8_t>(cart->seated & keepOthers);
+            cart->leaving                 = static_cast<std::uint8_t>(cart->leaving & keepOthers);
+            if (seat == Shared::Entities::CartEntity::kSeatDriver) {
+                cart->pace  = static_cast<std::uint8_t>(Shared::Entities::CartPace::Stand);
+                cart->speed = 0.0F;
+            }
+            // Forced while the driver still owns the cart: the owner hears of its
+            // state only this way, and a cart nobody else is near sends them no
+            // update once it is the server's.
+            cart->ForceState();
         }
-        // Forced while the driver still owns the cart: the owner hears of its
-        // state only this way, and a cart nobody else is near sends them no
-        // update once it is the server's.
-        cart->ForceState();
         if (seat == Shared::Entities::CartEntity::kSeatDriver) {
             // Nobody at the reins, nobody runs it. Pinned to the server rather
             // than unpinned: an unpin waits for the next election pass, and
             // until then the old driver still owns the cart and their pose
             // uploads undo the stop written here. The cart stands where the
-            // driver's was last reported.
+            // driver's was last reported. Pin runs a pass, so after the cart is let go of.
             if (auto *replication = Framework::CoreModules::GetReplication()) {
-                replication->Delegation().Pin(cart, MafiaNet::UNASSIGNED_PEER_GUID);
+                replication->Delegation().Pin(cartNetworkId, MafiaNet::UNASSIGNED_PEER_GUID);
             }
         }
 
-        Framework::Logging::GetLogger(kLogger)->info("Player {} left seat {} of cart {}", playerNetworkId, seat, cart->GetNetworkID());
-        Scripting::Events::CartExited(cart->GetNetworkID(), playerNetworkId, static_cast<std::uint8_t>(seat));
+        Framework::Logging::GetLogger(kLogger)->info("Player {} left seat {} of cart {}", playerNetworkId, seat, cartNetworkId);
+        Scripting::Events::CartExited(cartNetworkId, playerNetworkId, static_cast<std::uint8_t>(seat));
         return true;
     }
 

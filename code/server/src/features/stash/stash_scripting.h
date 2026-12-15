@@ -1,5 +1,6 @@
 #pragma once
 
+#include <networking/replication/world.h>
 #include <unordered_map>
 
 #include "features/stash/stash_contents.h"
@@ -27,7 +28,7 @@ namespace KCDC::Scripting {
         Stash(std::uint64_t networkId): Framework::Scripting::Builtins::Entity(networkId) {}
 
         // The live stash, or nullptr once it has been despawned.
-        Shared::Entities::StashEntity *ResolveStash() const;
+        Framework::Networking::Replication::Ref<Shared::Entities::StashEntity> ResolveStash() const;
 
         // What every client turns into the same native EntityGuid. Minted by the server, from 1; 0 for a level container.
         std::uint32_t GetStashId() const;

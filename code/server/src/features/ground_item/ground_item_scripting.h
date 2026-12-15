@@ -1,5 +1,6 @@
 #pragma once
 
+#include <networking/replication/world.h>
 #include <unordered_map>
 
 #include "shared/features/ground_item/ground_item_entity.h"
@@ -26,7 +27,7 @@ namespace KCDC::Scripting {
         GroundItem(std::uint64_t networkId): Framework::Scripting::Builtins::Entity(networkId) {}
 
         // The live stack, or nullptr once it has been picked up or despawned.
-        Shared::Entities::GroundItemEntity *ResolveGroundItem() const;
+        Framework::Networking::Replication::Ref<Shared::Entities::GroundItemEntity> ResolveGroundItem() const;
 
         std::string GetItemClass() const;
 

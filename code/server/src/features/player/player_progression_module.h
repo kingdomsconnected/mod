@@ -138,14 +138,17 @@ namespace KCDC::Features::Player {
 
         bool AdmitXpRequest(PlayerProgression &state);
 
-        void AcceptXpRequest(Shared::Entities::HumanEntity *player, const Shared::RPC::XpRequest &request);
-        void AcceptLearnRequest(Shared::Entities::HumanEntity *player, std::uint16_t perk);
-        void AcceptDigest(Shared::Entities::HumanEntity *player, const Shared::RPC::ProgressionDigest &digest);
+        // The requests run with no handle held: the xp and perk vetoes are synchronous script events. They name the player by id and by the connection that owns it.
+        void AcceptXpRequest(std::uint64_t playerNetworkId, MafiaNet::PeerGuid owner, const Shared::RPC::XpRequest &request);
+        void AcceptLearnRequest(std::uint64_t playerNetworkId, MafiaNet::PeerGuid owner, std::uint16_t perk);
+        void AcceptDigest(std::uint64_t playerNetworkId, MafiaNet::PeerGuid owner, const Shared::RPC::ProgressionDigest &digest);
         bool SendOrder(Shared::Entities::HumanEntity *player, Shared::RPC::ProgressionOrder order, std::uint64_t boundQ7, std::uint64_t levelTotalQ7);
-        void Refuse(Shared::Entities::HumanEntity *player, std::uint16_t perk, Shared::RPC::PerkRefusal reason);
+        bool SendOrder(std::uint64_t playerNetworkId, MafiaNet::PeerGuid owner, Shared::RPC::ProgressionOrder order, std::uint64_t boundQ7, std::uint64_t levelTotalQ7);
+        void Refuse(MafiaNet::PeerGuid owner, std::uint16_t perk, Shared::RPC::PerkRefusal reason);
         std::uint64_t ProjectedTotalQ7(const PlayerProgression &state, std::uint8_t track) const;
         std::uint32_t TakeBudget(PlayerProgression &state, std::uint8_t track, std::uint32_t xpQ7);
         PlayerProgression &StateOf(Shared::Entities::HumanEntity *player);
+        PlayerProgression &StateOf(std::uint64_t playerNetworkId, MafiaNet::PeerGuid owner);
         const PlayerProgression *FindPlayer(std::uint64_t playerNetworkId) const;
 
         std::map<std::uint64_t, PlayerProgression> _players;

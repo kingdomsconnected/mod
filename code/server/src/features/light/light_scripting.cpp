@@ -19,37 +19,38 @@ namespace KCDC::Scripting {
                 if (!arguments) {
                     return;
                 }
-                auto *light = Server::Get()->GetLights().Spawn(arguments->position, arguments->tuning);
-                if (light == nullptr) {
+                const std::uint64_t light = Server::Get()->GetLights().Spawn(arguments->position, arguments->tuning);
+                if (light == 0) {
                     throw std::runtime_error("Light.spawn: failed to create entity");
                 }
-                info.GetReturnValue().Set(WrapLight(isolate, light->GetNetworkID()));
+                info.GetReturnValue().Set(WrapLight(isolate, light));
             }
             catch (const std::exception &error) {
                 isolate->ThrowError(v8pp::to_v8(isolate, error.what()));
             }
         }
 
+        // Takes the handle, so the light is let go when this returns or throws.
         template <typename Apply>
-        void Retune(Shared::Entities::LightEntity *light, Apply apply) {
-            if (light == nullptr) {
+        void Retune(Framework::Networking::Replication::Ref<Shared::Entities::LightEntity> light, Apply apply) {
+            if (!light) {
                 return;
             }
             auto tuning = light->tuning;
             apply(tuning);
-            if (!KCDC::Features::Light::LightService::SetTuning(light, tuning)) {
+            if (!KCDC::Features::Light::LightService::SetTuning(&*light, tuning)) {
                 throw std::invalid_argument("Light: invalid tuning (color 0..1, intensity 0..100, radius 0.1..100)");
             }
         }
     } // namespace
 
-    Shared::Entities::LightEntity *Light::ResolveLight() const {
-        return dynamic_cast<Shared::Entities::LightEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::LightEntity> Light::ResolveLight() const {
+        return ResolveAs<Shared::Entities::LightEntity>();
     }
 
     glm::vec3 Light::GetColor() const {
-        const auto *light = ResolveLight();
-        return light != nullptr ? light->tuning.color : glm::vec3(0.0F);
+        const Framework::Networking::Replication::Ref<Shared::Entities::LightEntity> light = ResolveLight();
+        return light ? light->tuning.color : glm::vec3(0.0F);
     }
 
     void Light::SetColor(v8::Isolate *isolate, v8::Local<v8::Value> value) {
@@ -63,8 +64,8 @@ namespace KCDC::Scripting {
     }
 
     float Light::GetIntensity() const {
-        const auto *light = ResolveLight();
-        return light != nullptr ? light->tuning.intensity : 0.0F;
+        const Framework::Networking::Replication::Ref<Shared::Entities::LightEntity> light = ResolveLight();
+        return light ? light->tuning.intensity : 0.0F;
     }
 
     void Light::SetIntensity(float intensity) {
@@ -74,8 +75,8 @@ namespace KCDC::Scripting {
     }
 
     float Light::GetRadius() const {
-        const auto *light = ResolveLight();
-        return light != nullptr ? light->tuning.radius : 0.0F;
+        const Framework::Networking::Replication::Ref<Shared::Entities::LightEntity> light = ResolveLight();
+        return light ? light->tuning.radius : 0.0F;
     }
 
     void Light::SetRadius(float radius) {
@@ -85,8 +86,8 @@ namespace KCDC::Scripting {
     }
 
     bool Light::GetCastShadows() const {
-        const auto *light = ResolveLight();
-        return light != nullptr && light->tuning.castShadows;
+        const Framework::Networking::Replication::Ref<Shared::Entities::LightEntity> light = ResolveLight();
+        return light && light->tuning.castShadows;
     }
 
     void Light::SetCastShadows(v8::Isolate *isolate, v8::Local<v8::Value> value) {
@@ -107,7 +108,9 @@ namespace KCDC::Scripting {
     }
 
     void Light::Destroy() {
-        Server::Get()->GetLights().Destroy(ResolveLight());
+        if (Framework::Networking::Replication::Ref<Shared::Entities::LightEntity> light = ResolveLight()) {
+            Server::Get()->GetLights().Destroy(&*light);
+        }
     }
 
     v8pp::class_<Light> &Light::GetClass(v8::Isolate *isolate) {

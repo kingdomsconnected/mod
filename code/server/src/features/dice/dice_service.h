@@ -4,6 +4,7 @@
 #include "shared/features/dice/dice_rules.h"
 
 #include <mafianet/types.h>
+#include <networking/sender.h>
 
 #include <array>
 #include <deque>
@@ -108,8 +109,8 @@ namespace KCDC::Features::Dice {
         void FlushEvents();
         std::deque<std::function<void()>> _events;
         bool _emitting = false;
-        void OnMove(const Shared::RPC::DiceMove &move, MafiaNet::Packet *packet);
-        void OnLeave(const Shared::RPC::DiceLeave &leave, MafiaNet::Packet *packet);
+        void OnMove(const Shared::RPC::DiceMove &move, const Framework::Networking::Sender &sender);
+        void OnLeave(const Shared::RPC::DiceLeave &leave, const Framework::Networking::Sender &sender);
 
         /**
          * Applies a move of `seat` when it is that seat's to make and legal,
@@ -125,10 +126,14 @@ namespace KCDC::Features::Dice {
         /** Tells the players, forgets the match, then tells scripts. */
         void End(std::uint32_t matchId, Shared::Game::Dice::EndReason reason, std::uint8_t winnerSeat);
 
-        Match *FindBySender(MafiaNet::Packet *packet, std::uint32_t matchId, std::uint8_t &seat);
+        Match *FindBySender(const Framework::Networking::Sender &sender, std::uint32_t matchId, std::uint8_t &seat);
 
         template <typename Payload>
         void SendToSeats(const Match &match, Payload &payload) const;
+
+        /** Sends to one player's connection; nothing when the id names no player. */
+        template <typename Payload>
+        static void SendToPlayer(std::uint64_t playerId, Payload &payload);
 
         std::unordered_map<std::uint32_t, Match> _matches;
         std::uint32_t _nextMatch = 1;

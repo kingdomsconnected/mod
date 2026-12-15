@@ -1,5 +1,6 @@
 #pragma once
 
+#include <networking/replication/world.h>
 #include <unordered_map>
 
 #include "shared/features/horse/horse_entity.h"
@@ -24,7 +25,7 @@ namespace KCDC::Scripting {
         Horse(std::uint64_t networkId): Framework::Scripting::Builtins::Entity(networkId) {}
 
         // The live horse, or nullptr once it has been despawned.
-        Shared::Entities::HorseEntity *ResolveHorse() const;
+        Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> ResolveHorse() const;
 
         // The soul GUID the body was spawned against.
         std::string GetSoul() const;

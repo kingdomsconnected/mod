@@ -1,5 +1,6 @@
 #include "marker_verbs.h"
 
+#include "core/tick_rpc.h"
 #include "features/marker/marker_scripting.h"
 
 #include "shared/entity_filter.h"
@@ -12,6 +13,7 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 
 namespace KCDC::Features::Marker {
     namespace {
@@ -19,55 +21,57 @@ namespace KCDC::Features::Marker {
     } // namespace
 
     void Markers::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
-        if (net == nullptr) {
+        if (KCDC::Core::GetNetworkServer() == nullptr) {
             Framework::Logging::GetLogger(kLogger)->error("Marker RPC installation has no network peer");
             return;
         }
 
-        net->RegisterRPC<Shared::RPC::MarkerCrossed>([](const Shared::RPC::MarkerCrossed &crossing, MafiaNet::Packet *packet) {
-            auto *replication = Framework::CoreModules::GetReplication();
-            if (packet == nullptr || !crossing.IsSane() || replication == nullptr) {
+        KCDC::Core::RegisterTickRPC<Shared::RPC::MarkerCrossed>([](const Shared::RPC::MarkerCrossed &crossing, Framework::Networking::Sender sender) {
+            if (!crossing.IsSane() || Framework::CoreModules::GetReplication() == nullptr) {
                 return;
             }
 
-            const MafiaNet::PeerGuid guid = MafiaNet::ToPeerGuid(packet->guid);
-            auto *player                  = replication->GetViewerAs<Shared::Entities::HumanEntity>(guid);
-            auto *marker                  = replication->GetEntity<Shared::Entities::MarkerEntity>(crossing.markerNetworkId);
-            if (player == nullptr || marker == nullptr || !marker->trigger) {
-                return;
-            }
+            std::uint64_t markerNetworkId = 0;
+            std::uint64_t playerNetworkId = 0;
+            {
+                auto [player, marker] = KCDC::Core::EntityWorld().Read<Shared::Entities::HumanEntity, Shared::Entities::MarkerEntity>(sender.Avatar(), crossing.markerNetworkId);
+                if (!player || !marker || !marker->trigger) {
+                    return;
+                }
 
-            if (marker->GetVirtualWorld() != player->GetVirtualWorld()) {
-                return;
+                if (marker->GetVirtualWorld() != player->GetVirtualWorld()) {
+                    return;
+                }
+                markerNetworkId = marker.Id();
+                playerNetworkId = player.Id();
             }
 
             if (crossing.entered) {
-                Scripting::Events::MarkerEntered(marker->GetNetworkID(), player->GetNetworkID());
+                Scripting::Events::MarkerEntered(markerNetworkId, playerNetworkId);
             }
             else {
-                Scripting::Events::MarkerExited(marker->GetNetworkID(), player->GetNetworkID());
+                Scripting::Events::MarkerExited(markerNetworkId, playerNetworkId);
             }
         });
     }
 
-    std::vector<Shared::Entities::MarkerEntity *> Markers::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
-        std::vector<Shared::Entities::MarkerEntity *> markers;
+    std::vector<std::uint64_t> Markers::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
+        std::vector<std::uint64_t> markers;
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Shared::Entities::MarkerEntity>([&](Shared::Entities::MarkerEntity *marker) {
-                if (Shared::Entities::InWorld(marker, virtualWorld)) {
-                    markers.push_back(marker);
+            replication->GetWorld().ForEachRead<Shared::Entities::MarkerEntity>([&](Framework::Networking::Replication::ConstRef<Shared::Entities::MarkerEntity> &marker) {
+                if (Shared::Entities::InWorld(&*marker, virtualWorld)) {
+                    markers.push_back(marker.Id());
                 }
             });
         }
         return markers;
     }
 
-    Shared::Entities::MarkerEntity *Markers::Place(std::size_t materialIndex, Shared::Entities::MarkerShape shape, const glm::vec3 &position, const glm::quat &rotation, float size, float height, float spin, float bob, std::uint32_t color, bool trigger, std::uint32_t virtualWorld) {
+    std::uint64_t Markers::Place(std::size_t materialIndex, Shared::Entities::MarkerShape shape, const glm::vec3 &position, const glm::quat &rotation, float size, float height, float spin, float bob, std::uint32_t color, bool trigger, std::uint32_t virtualWorld) {
         const Shared::Game::MarkerMaterialEntry *entry = Shared::Game::MarkerMaterialAt(materialIndex);
         const bool sane                                = Shared::Entities::MarkerEntity::IsSaneSize(size) && Shared::Entities::MarkerEntity::IsSaneHeight(height) && Shared::Entities::MarkerEntity::IsSaneMotion(spin, bob);
         if (entry == nullptr || !Shared::Game::IsFinite(position) || !Shared::Game::IsUsableRotation(rotation) || !sane) {
-            return nullptr;
+            return 0;
         }
 
         // Refused here rather than left to look wrong on the clients: a decal
@@ -75,38 +79,43 @@ namespace KCDC::Features::Marker {
         // geometry behind it.
         if (!Shared::Game::MarkerMaterialSuits(materialIndex, !Shared::Entities::IsMeshShape(shape))) {
             Framework::Logging::GetLogger(kLogger)->warn("Refusing \"{}\" as a {} marker: it is {} material", entry->name, Shared::Entities::MarkerShapeName(shape), entry->decal ? "a decal" : "a surface");
-            return nullptr;
+            return 0;
         }
 
         auto *replication = Framework::CoreModules::GetReplication();
         if (replication == nullptr) {
-            return nullptr;
+            return 0;
         }
 
-        auto *marker = replication->CreateEntity<Shared::Entities::MarkerEntity>();
-        if (marker == nullptr) {
-            return nullptr;
+        std::uint64_t markerNetworkId = 0;
+        {
+            Framework::Networking::Replication::Ref<Shared::Entities::MarkerEntity> marker = replication->GetWorld().Create<Shared::Entities::MarkerEntity>();
+            if (!marker) {
+                return 0;
+            }
+
+            // Before the entity replicates, so it rides the construction snapshot
+            // rather than arriving a tick after the marker was built from defaults.
+            marker->materialIndex   = static_cast<std::uint16_t>(materialIndex);
+            marker->shape           = static_cast<std::uint8_t>(shape);
+            marker->size            = size;
+            marker->height          = height;
+            marker->spin            = spin;
+            marker->bob             = bob;
+            marker->color           = color;
+            marker->trigger         = trigger;
+            marker->position        = position;
+            marker->rotation        = glm::normalize(rotation);
+            marker->streaming.range = Shared::Entities::MarkerEntity::StreamRangeFor(size, height);
+            marker->SetVirtualWorld(virtualWorld);
+            markerNetworkId = marker.Id();
         }
 
-        // Before the entity replicates, so it rides the construction snapshot
-        // rather than arriving a tick after the marker was built from defaults.
-        marker->materialIndex   = static_cast<std::uint16_t>(materialIndex);
-        marker->shape           = static_cast<std::uint8_t>(shape);
-        marker->size            = size;
-        marker->height          = height;
-        marker->spin            = spin;
-        marker->bob             = bob;
-        marker->color           = color;
-        marker->trigger         = trigger;
-        marker->position        = position;
-        marker->rotation        = glm::normalize(rotation);
-        marker->streaming.range = Shared::Entities::MarkerEntity::StreamRangeFor(size, height);
-        marker->SetVirtualWorld(virtualWorld);
+        Framework::Logging::GetLogger(kLogger)->info("Placed {} marker {} (\"{}\") in world {} at {:.2f}, {:.2f}, {:.2f}", Shared::Entities::MarkerShapeName(shape), markerNetworkId, entry->name, virtualWorld, position.x, position.y, position.z);
 
-        Framework::Logging::GetLogger(kLogger)->info("Placed {} marker {} (\"{}\") in world {} at {:.2f}, {:.2f}, {:.2f}", Shared::Entities::MarkerShapeName(shape), marker->GetNetworkID(), entry->name, virtualWorld, position.x, position.y, position.z);
-
-        Scripting::Events::MarkerPlaced(marker->GetNetworkID());
-        return marker;
+        // Raised with the marker let go: a handler runs before this returns on the script thread.
+        Scripting::Events::MarkerPlaced(markerNetworkId);
+        return markerNetworkId;
     }
 
     void Markers::SetExtent(Shared::Entities::MarkerEntity *marker, float size, float height) {
@@ -136,25 +145,21 @@ namespace KCDC::Features::Marker {
         marker->bob  = bob;
     }
 
-    void Markers::Destroy(Shared::Entities::MarkerEntity *marker) {
-        if (marker == nullptr) {
-            return;
-        }
-
+    void Markers::Destroy(std::uint64_t markerNetworkId) {
         auto *replication = Framework::CoreModules::GetReplication();
-        if (replication == nullptr) {
+        if (replication == nullptr || !replication->GetWorld().Is<Shared::Entities::MarkerEntity>(markerNetworkId)) {
             return;
         }
 
         // While the entity is still here, so a handler can read it.
-        Scripting::Events::MarkerRemoved(marker->GetNetworkID());
-        replication->DestroyEntity(marker);
+        Scripting::Events::MarkerRemoved(markerNetworkId);
+        replication->GetWorld().Destroy(markerNetworkId);
     }
 
     std::size_t Markers::DestroyAll(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
-        const std::vector<Shared::Entities::MarkerEntity *> doomed = Collect(virtualWorld);
-        for (Shared::Entities::MarkerEntity *marker : doomed) {
-            Destroy(marker);
+        const std::vector<std::uint64_t> doomed = Collect(virtualWorld);
+        for (const std::uint64_t markerNetworkId : doomed) {
+            Destroy(markerNetworkId);
         }
         return doomed.size();
     }

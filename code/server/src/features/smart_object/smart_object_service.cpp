@@ -6,6 +6,8 @@
 #include "shared/pose_math.h"
 #include "shared/scripting/level_guid.h"
 
+#include "core/tick_rpc.h"
+
 #include <core_modules.h>
 #include <logging/logger.h>
 #include <mafianet/virtual_world.h>
@@ -72,8 +74,8 @@ namespace KCDC::Features::SmartObject {
     }
 
     bool SmartObjectService::IsLive(const Placed &placed) {
-        auto *replication = Framework::CoreModules::GetReplication();
-        return replication != nullptr && replication->GetEntity<Shared::Entities::SmartObjectEntity>(placed.networkId) != nullptr;
+        // Reads the id table only: no handle, so this may be asked with one held.
+        return Framework::CoreModules::GetReplication() != nullptr && KCDC::Core::EntityWorld().Is<Shared::Entities::SmartObjectEntity>(placed.networkId);
     }
 
     bool SmartObjectService::Sees(MafiaNet::VirtualWorldId placedWorld, MafiaNet::VirtualWorldId virtualWorld) {
@@ -92,10 +94,12 @@ namespace KCDC::Features::SmartObject {
         // station row is posed from the placement. A script that moved one or
         // took it to another world through the inherited Entity setters would
         // leave the two disagreeing, so it is put back.
-        auto *replication = Framework::CoreModules::GetReplication();
+        if (Framework::CoreModules::GetReplication() == nullptr) {
+            return;
+        }
         for (const auto &[networkId, placed] : _placed) {
-            auto *object = replication != nullptr ? replication->GetEntity<Shared::Entities::SmartObjectEntity>(networkId) : nullptr;
-            if (object == nullptr) {
+            auto object = KCDC::Core::EntityWorld().Write<Shared::Entities::SmartObjectEntity>(networkId);
+            if (!object) {
                 continue;
             }
             const glm::quat rotation = glm::normalize(placed->definition.rotation);
@@ -108,29 +112,33 @@ namespace KCDC::Features::SmartObject {
         }
     }
 
-    Shared::Entities::SmartObjectEntity *SmartObjectService::Spawn(const Shared::Game::SmartObjectDefinition &definition, MafiaNet::VirtualWorldId virtualWorld, std::string &error) {
+    std::uint64_t SmartObjectService::Spawn(const Shared::Game::SmartObjectDefinition &definition, MafiaNet::VirtualWorldId virtualWorld, std::string &error) {
         const Shared::Game::SmartObjectBlueprint *blueprint = Shared::Game::FindSmartObjectBlueprint(definition.blueprint);
         if (blueprint == nullptr) {
             error = "'" + definition.blueprint + "' is not a smart object blueprint";
-            return nullptr;
+            return 0;
         }
         if (!Shared::Game::IsFinite(definition.position) || !Shared::Game::IsUsableRotation(definition.rotation)) {
             error = "the position or rotation is not finite";
-            return nullptr;
+            return 0;
         }
         if (definition.name.size() > Shared::Game::SmartObjectDefinition::kMaxNameLength) {
             error = "the name is longer than 64 bytes";
-            return nullptr;
+            return 0;
         }
         if (definition.bare && !Shared::Game::SmartObjectStandsBare(*blueprint)) {
             error = "'" + std::string(blueprint->name) + "' cannot stand bare: it has no furniture apart from its own entities";
-            return nullptr;
+            return 0;
         }
-        auto *replication = Framework::CoreModules::GetReplication();
-        auto *object      = replication != nullptr ? replication->CreateEntity<Shared::Entities::SmartObjectEntity>() : nullptr;
-        if (object == nullptr) {
+        if (Framework::CoreModules::GetReplication() == nullptr) {
             error = "the smart object entity could not be created";
-            return nullptr;
+            return 0;
+        }
+        // Held to the end: everything a client builds it from is set before the handle is let go of and it replicates.
+        auto object = KCDC::Core::EntityWorld().Create<Shared::Entities::SmartObjectEntity>();
+        if (!object) {
+            error = "the smart object entity could not be created";
+            return 0;
         }
 
         const glm::quat rotation = glm::normalize(definition.rotation);
@@ -191,13 +199,14 @@ namespace KCDC::Features::SmartObject {
         _placed.emplace(placed->networkId, std::move(placed));
         Framework::Logging::GetLogger(kLogger)->info("Placed smart object {} ('{}'{}, serial {}) in world {} at {:.2f}, {:.2f}, {:.2f}", object->GetNetworkID(), blueprint->name, definition.bare ? ", bare" : "", object->serial, virtualWorld, definition.position.x,
             definition.position.y, definition.position.z);
-        return object;
+        return object->GetNetworkID();
     }
 
     void SmartObjectService::Despawn(Shared::Entities::SmartObjectEntity &object) {
         _placed.erase(object.GetNetworkID());
-        if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->DestroyEntity(&object);
+        // World::Destroy is allowed with the object held; it goes once the caller lets go.
+        if (Framework::CoreModules::GetReplication() != nullptr) {
+            KCDC::Core::EntityWorld().Destroy(object.GetNetworkID());
         }
     }
 
@@ -206,20 +215,18 @@ namespace KCDC::Features::SmartObject {
         return found != _placed.end() ? &found->second->definition : nullptr;
     }
 
-    std::vector<Shared::Entities::SmartObjectEntity *> SmartObjectService::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) const {
-        std::vector<Shared::Entities::SmartObjectEntity *> objects;
-        auto *replication = Framework::CoreModules::GetReplication();
+    std::vector<std::uint64_t> SmartObjectService::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) const {
+        std::vector<std::uint64_t> objects;
         for (const auto &[networkId, placed] : _placed) {
-            auto *object = replication != nullptr ? replication->GetEntity<Shared::Entities::SmartObjectEntity>(networkId) : nullptr;
-            if (object != nullptr && (!virtualWorld.has_value() || placed->virtualWorld == *virtualWorld)) {
-                objects.push_back(object);
+            if (IsLive(*placed) && (!virtualWorld.has_value() || placed->virtualWorld == *virtualWorld)) {
+                objects.push_back(networkId);
             }
         }
         return objects;
     }
 
     bool SmartObjectService::IsRemoved(std::uint64_t guid, MafiaNet::VirtualWorldId virtualWorld) const {
-        return _levelStations.contains(guid) && KCDC::Features::LevelEdit::LevelEditModule::Get().RemovalOf(guid, virtualWorld) != nullptr;
+        return _levelStations.contains(guid) && KCDC::Features::LevelEdit::LevelEditModule::Get().RemovalOf(guid, virtualWorld) != 0;
     }
 
     const SmartObjectService::Station *SmartObjectService::LevelStation(std::uint64_t guid) const {
@@ -366,7 +373,7 @@ namespace KCDC::Features::SmartObject {
         definition.guid   = guid;
         definition.at     = station->position;
         definition.hidden = true;
-        if (KCDC::Features::LevelEdit::LevelEdits::Apply(definition, virtualWorld, error) == nullptr) {
+        if (KCDC::Features::LevelEdit::LevelEdits::Apply(definition, virtualWorld, error) == 0) {
             return false;
         }
         Framework::Logging::GetLogger(kLogger)->info("Station {:016x} taken out of world {}", guid, virtualWorld);
@@ -374,20 +381,24 @@ namespace KCDC::Features::SmartObject {
     }
 
     bool SmartObjectService::Unremove(std::uint64_t guid, MafiaNet::VirtualWorldId virtualWorld) {
-        auto *edit = KCDC::Features::LevelEdit::LevelEditModule::Get().RemovalOf(guid, virtualWorld);
-        if (edit == nullptr || edit->GetVirtualWorld() != virtualWorld || LevelStation(guid) == nullptr) {
+        const std::uint64_t editNetworkId = KCDC::Features::LevelEdit::LevelEditModule::Get().RemovalOf(guid, virtualWorld);
+        if (editNetworkId == 0 || LevelStation(guid) == nullptr) {
             return false;
         }
-        KCDC::Features::LevelEdit::LevelEdits::Restore(edit);
+        auto edit = KCDC::Core::EntityWorld().Write<Shared::Entities::LevelEditEntity>(editNetworkId);
+        if (!edit || edit->GetVirtualWorld() != virtualWorld) {
+            return false;
+        }
+        KCDC::Features::LevelEdit::LevelEdits::Restore(&*edit);
         return true;
     }
 
     std::vector<std::pair<SmartObjectService::Station, MafiaNet::VirtualWorldId>> SmartObjectService::Removed(std::optional<MafiaNet::VirtualWorldId> virtualWorld) const {
         std::vector<std::pair<Station, MafiaNet::VirtualWorldId>> removed;
-        for (const auto *edit : KCDC::Features::LevelEdit::LevelEditModule::Get().Removals()) {
-            const Station *station = LevelStation(edit->guid);
-            if (station != nullptr && (!virtualWorld.has_value() || edit->GetVirtualWorld() == *virtualWorld)) {
-                removed.emplace_back(*station, edit->GetVirtualWorld());
+        for (const KCDC::Features::LevelEdit::LevelEditModule::Removal &edit : KCDC::Features::LevelEdit::LevelEditModule::Get().Removals()) {
+            const Station *station = LevelStation(edit.guid);
+            if (station != nullptr && (!virtualWorld.has_value() || edit.virtualWorld == *virtualWorld)) {
+                removed.emplace_back(*station, edit.virtualWorld);
             }
         }
         return removed;

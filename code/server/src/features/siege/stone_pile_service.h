@@ -3,6 +3,8 @@
 #include "shared/features/siege/stone_pile_entity.h"
 #include "shared/features/siege/stone_pile_rpc.h"
 
+#include <networking/sender.h>
+
 #include <mafianet/virtual_world.h>
 #include <mafianet/types.h>
 
@@ -38,12 +40,13 @@ namespace KCDC::Features::Siege {
         /** Forgets the player's grab. */
         void OnPlayerDisconnect(std::uint64_t playerNetworkId);
 
-        Shared::Entities::StonePileEntity *Spawn(const glm::vec3 &position, const glm::quat &rotation, MafiaNet::VirtualWorldId virtualWorld);
-        void Destroy(Shared::Entities::StonePileEntity *pile);
+        std::uint64_t Spawn(const glm::vec3 &position, const glm::quat &rotation, MafiaNet::VirtualWorldId virtualWorld);
+        /** Raises `stonePileDestroy`, then removes the pile. Call with no handle held. */
+        void Destroy(std::uint64_t pileNetworkId);
         std::size_t DestroyAll(std::optional<MafiaNet::VirtualWorldId> virtualWorld);
 
-        static std::vector<Shared::Entities::StonePileEntity *> Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld);
-        static Shared::Entities::StonePileEntity *Find(std::uint64_t networkId);
+        static std::vector<std::uint64_t> Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld);
+        static std::uint64_t Find(std::uint64_t networkId);
 
       private:
         /** A grab the server accepted, kept until its window runs out: its stone's report and its leave are taken only against it. */
@@ -58,15 +61,15 @@ namespace KCDC::Features::Siege {
             bool thrown   = false;
         };
 
-        void OnUse(const Shared::RPC::StonePileUse &use, MafiaNet::Packet *packet);
-        void OnImpactReport(const Shared::RPC::StoneImpactReport &report, MafiaNet::Packet *packet);
+        void OnUse(const Shared::RPC::StonePileUse &use, const Framework::Networking::Sender &sender);
+        void OnImpactReport(const Shared::RPC::StoneImpactReport &report, const Framework::Networking::Sender &sender);
 
         /** Drops the grabs whose window has run out. */
         void PruneExpired(std::uint64_t now);
 
-        /** Sends `message` to every player in the pile's world near `point` but `exceptNetworkId`. */
+        /** Sends `message` to every player in the pile's world near `point` but `exceptNetworkId`. Walks every player: call with no handle held. */
         template <typename Message>
-        void Relay(Message message, const Shared::Entities::StonePileEntity &pile, const glm::vec3 &point, float radius, std::uint64_t exceptNetworkId);
+        void Relay(Message message, MafiaNet::VirtualWorldId virtualWorld, const glm::vec3 &point, float radius, std::uint64_t exceptNetworkId);
 
         /** By thrower: their last grab, until its window runs out. */
         std::unordered_map<std::uint64_t, PendingThrow> _pending;

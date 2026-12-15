@@ -3,6 +3,7 @@
 #include "shared/features/social/social_scoreboard_rpc.h"
 
 #include <mafianet/types.h>
+#include <networking/sender.h>
 
 #include <cstdint>
 #include <unordered_map>
@@ -30,7 +31,7 @@ namespace KCDC::Features::Social {
         void OnPlayerDisconnect(MafiaNet::PeerGuid guid);
 
       private:
-        void Answer(const KCDC::Shared::RPC::ScoreboardRequest &request, MafiaNet::PeerGuid guid);
+        void Answer(const KCDC::Shared::RPC::ScoreboardRequest &request, const Framework::Networking::Sender &sender);
 
         bool _enabled = true;
 

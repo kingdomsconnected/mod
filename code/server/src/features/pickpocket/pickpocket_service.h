@@ -5,6 +5,7 @@
 #include "shared/game/item_classes.h"
 
 #include <mafianet/types.h>
+#include <networking/sender.h>
 
 #include <cstdint>
 #include <unordered_map>
@@ -66,8 +67,8 @@ namespace KCDC::Features::Pickpocket {
             std::uint64_t deadline = 0;
         };
 
-        void OnRequest(const Shared::RPC::PickpocketRequest &request, MafiaNet::Packet *packet);
-        void OnResult(const Shared::RPC::PickpocketResult &result, MafiaNet::Packet *packet);
+        void OnRequest(const Shared::RPC::PickpocketRequest &request, const Framework::Networking::Sender &sender);
+        void OnResult(const Shared::RPC::PickpocketResult &result, const Framework::Networking::Sender &sender);
 
         /** Moves a claim from victim to thief and tells scripts what moved. */
         static void Settle(const Attempt &attempt, const std::vector<Shared::RPC::PickpocketItem> &claim, std::uint64_t now);

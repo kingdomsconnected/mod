@@ -1,5 +1,6 @@
 #pragma once
 
+#include <networking/replication/world.h>
 #include <unordered_map>
 
 #include "shared/features/blip/blip_entity.h"
@@ -21,8 +22,8 @@ namespace KCDC::Scripting {
       public:
         Blip(std::uint64_t networkId): Framework::Scripting::Builtins::Entity(networkId) {}
 
-        // The live blip, or nullptr once it has been removed.
-        Shared::Entities::BlipEntity *ResolveBlip() const;
+        // A write handle on the live blip, empty once it has been removed.
+        Framework::Networking::Replication::Ref<Shared::Entities::BlipEntity> ResolveBlip() const;
 
         std::string GetType() const;
         void SetType(std::string type);

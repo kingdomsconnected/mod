@@ -2,6 +2,7 @@
 
 #include "core/scripting/script_context.h"
 #include "core/scripting/wrap.h"
+#include "core/tick_rpc.h"
 #include "shared/scripting/rotation_arg.h"
 
 #include "features/cart/cart_verbs.h"
@@ -76,7 +77,7 @@ namespace KCDC::Scripting {
         // JS: cart.destroy()
         void JS_Destroy(const v8::FunctionCallbackInfo<v8::Value> &info) {
             if (auto *self = Self(info)) {
-                KCDC::Features::Cart::Carts::Destroy(self->ResolveCart());
+                KCDC::Features::Cart::Carts::Destroy(self->GetId());
             }
         }
 
@@ -87,26 +88,44 @@ namespace KCDC::Scripting {
 
             auto *self   = Self(info);
             auto *player = PlayerArg(info, 0);
-            auto *cart   = self != nullptr ? self->ResolveCart() : nullptr;
-            if (cart == nullptr || player == nullptr || info.Length() < 2 || !info[1]->IsString()) {
-                isolate->ThrowError(v8pp::to_v8(isolate, std::string("Cart.putPlayer: expected (player, seat), the seat one of ") + SeatNames(cart)));
-                return;
-            }
+            // Converted before the cart is taken: reading a script value may run script.
+            const bool wellFormed   = player != nullptr && info.Length() >= 2 && info[1]->IsString();
+            const std::string named = wellFormed ? v8pp::from_v8<std::string>(isolate, info[1]) : std::string();
 
-            const std::uint8_t seat = ParseSeat(cart, v8pp::from_v8<std::string>(isolate, info[1]));
-            if (seat >= Shared::Entities::CartEntity::kSeatCount) {
-                isolate->ThrowError(v8pp::to_v8(isolate, std::string("Cart.putPlayer: this cart's seats are ") + SeatNames(cart)));
+            bool resolved      = false;
+            std::uint8_t seat  = static_cast<std::uint8_t>(Shared::Entities::CartEntity::kSeatCount);
+            std::string names;
+            {
+                auto cart = self != nullptr ? self->ResolveCart() : Framework::Networking::Replication::Ref<Shared::Entities::CartEntity>();
+                resolved  = static_cast<bool>(cart);
+                names     = SeatNames(resolved ? &*cart : nullptr);
+                if (resolved && wellFormed) {
+                    seat = ParseSeat(&*cart, named);
+                }
+            }
+            if (!resolved || !wellFormed) {
+                isolate->ThrowError(v8pp::to_v8(isolate, std::string("Cart.putPlayer: expected (player, seat), the seat one of ") + names));
                 return;
             }
-            info.GetReturnValue().Set(KCDC::Features::Cart::Carts::Seat(cart, seat, player->GetId()));
+            if (seat >= Shared::Entities::CartEntity::kSeatCount) {
+                isolate->ThrowError(v8pp::to_v8(isolate, std::string("Cart.putPlayer: this cart's seats are ") + names));
+                return;
+            }
+            // Seat takes the cart again and raises a veto: with nothing held.
+            info.GetReturnValue().Set(KCDC::Features::Cart::Carts::Seat(self->GetId(), seat, player->GetId()));
         }
 
         // JS: cart.removePlayer(player) -> boolean
         void JS_RemovePlayer(const v8::FunctionCallbackInfo<v8::Value> &info) {
             auto *self   = Self(info);
             auto *player = PlayerArg(info, 0);
-            auto *cart   = self != nullptr ? self->ResolveCart() : nullptr;
-            if (cart == nullptr || player == nullptr || cart->SeatOf(player->GetId()) >= Shared::Entities::CartEntity::kSeatCount) {
+            bool seated  = false;
+            if (self != nullptr && player != nullptr) {
+                auto cart = self->ResolveCart();
+                seated    = cart && cart->SeatOf(player->GetId()) < Shared::Entities::CartEntity::kSeatCount;
+            }
+            // Unseat walks the carts and raises `cartExit`: after the cart is let go of.
+            if (!seated) {
                 info.GetReturnValue().Set(false);
                 return;
             }
@@ -119,31 +138,45 @@ namespace KCDC::Scripting {
             v8::HandleScope handleScope(isolate);
 
             auto *self = Self(info);
-            auto *cart = self != nullptr ? self->ResolveCart() : nullptr;
-            if (cart == nullptr || info.Length() < 1 || !info[0]->IsString()) {
+            if (self == nullptr || info.Length() < 1 || !info[0]->IsString()) {
                 info.GetReturnValue().SetNull();
                 return;
             }
-            const std::uint8_t seat = ParseSeat(cart, v8pp::from_v8<std::string>(isolate, info[0]));
-            if (seat >= Shared::Entities::CartEntity::kSeatCount || cart->seats[seat] == 0) {
+            const std::string named  = v8pp::from_v8<std::string>(isolate, info[0]);
+            std::uint64_t occupantId = 0;
+            {
+                auto cart = self->ResolveCart();
+                if (cart) {
+                    const std::uint8_t seat = ParseSeat(&*cart, named);
+                    occupantId              = seat < Shared::Entities::CartEntity::kSeatCount ? cart->seats[seat] : 0;
+                }
+            }
+            if (occupantId == 0) {
                 info.GetReturnValue().SetNull();
                 return;
             }
-            info.GetReturnValue().Set(WrapPlayer(isolate, cart->seats[seat]));
+            info.GetReturnValue().Set(WrapPlayer(isolate, occupantId));
         }
 
         // JS: cart.seatOf(player) -> string | null
         void JS_SeatOf(const v8::FunctionCallbackInfo<v8::Value> &info) {
             v8::Isolate *isolate = info.GetIsolate();
-            auto *self           = Self(info);
-            auto *cart           = self != nullptr ? self->ResolveCart() : nullptr;
-            auto *player         = PlayerArg(info, 0);
-            const std::size_t at = cart != nullptr && player != nullptr ? cart->SeatOf(player->GetId()) : Shared::Entities::CartEntity::kSeatCount;
+            auto *self   = Self(info);
+            auto *player = PlayerArg(info, 0);
+            std::size_t at = Shared::Entities::CartEntity::kSeatCount;
+            std::string name;
+            if (self != nullptr && player != nullptr) {
+                if (auto cart = self->ResolveCart()) {
+                    at                                  = cart->SeatOf(player->GetId());
+                    const Shared::Game::CartSeat *found = at < Shared::Entities::CartEntity::kSeatCount ? cart->Seats().At(static_cast<std::uint8_t>(at)) : nullptr;
+                    name                                = found != nullptr ? std::string(found->name) : std::string();
+                }
+            }
             if (at >= Shared::Entities::CartEntity::kSeatCount) {
                 info.GetReturnValue().SetNull();
                 return;
             }
-            info.GetReturnValue().Set(v8pp::to_v8(isolate, CartSeatName(cart->GetNetworkID(), static_cast<std::uint8_t>(at))));
+            info.GetReturnValue().Set(v8pp::to_v8(isolate, name));
         }
 
         // JS: cart.teleport(position, rotation?) -> boolean
@@ -152,14 +185,24 @@ namespace KCDC::Scripting {
             v8::HandleScope handleScope(isolate);
 
             auto *self = Self(info);
-            auto *cart = self != nullptr ? self->ResolveCart() : nullptr;
-            if (cart == nullptr || info.Length() < 1 || !info[0]->IsObject()) {
+            if (self == nullptr || info.Length() < 1 || !info[0]->IsObject()) {
                 info.GetReturnValue().Set(false);
                 return;
             }
+            // The current rotation is read first and let go of: the arguments are converted with nothing held.
+            glm::quat current {1.0F, 0.0F, 0.0F, 0.0F};
+            {
+                auto cart = self->ResolveCart();
+                if (!cart) {
+                    info.GetReturnValue().Set(false);
+                    return;
+                }
+                current = cart->rotation;
+            }
             const glm::vec3 position = v8pp::convert<glm::vec3>::from_v8(isolate, info[0]);
-            const glm::quat rotation = info.Length() >= 2 ? ParseRotationArg(isolate, info[1], cart->rotation) : cart->rotation;
-            info.GetReturnValue().Set(KCDC::Features::Cart::Carts::Teleport(cart, position, rotation));
+            const glm::quat rotation = info.Length() >= 2 ? ParseRotationArg(isolate, info[1], current) : current;
+            auto cart                = self->ResolveCart();
+            info.GetReturnValue().Set(cart && KCDC::Features::Cart::Carts::Teleport(&*cart, position, rotation));
         }
 
         // JS: Cart.spawn(blueprint?, position?, rotation?, virtualWorld?) -> Cart
@@ -190,12 +233,12 @@ namespace KCDC::Scripting {
                 virtualWorld = static_cast<std::uint32_t>(v8pp::from_v8<double>(isolate, info[3]));
             }
 
-            auto *cart = KCDC::Features::Cart::Carts::Spawn(*blueprint, position, rotation, virtualWorld);
-            if (cart == nullptr) {
+            const std::uint64_t cartNetworkId = KCDC::Features::Cart::Carts::Spawn(*blueprint, position, rotation, virtualWorld);
+            if (cartNetworkId == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Cart.spawn: the cart could not be created, or a cartSpawn handler destroyed it"));
                 return;
             }
-            info.GetReturnValue().Set(WrapCart(isolate, cart->GetNetworkID()));
+            info.GetReturnValue().Set(WrapCart(isolate, cartNetworkId));
         }
 
         // JS: Cart.all(virtualWorld?) -> Cart[]
@@ -206,8 +249,8 @@ namespace KCDC::Scripting {
             v8::Local<v8::Array> carts     = v8::Array::New(isolate);
 
             std::uint32_t index = 0;
-            for (auto *cart : KCDC::Features::Cart::Carts::Collect(WorldArg(info, 0))) {
-                carts->Set(context, index++, WrapCart(isolate, cart->GetNetworkID())).Check();
+            for (const std::uint64_t cartNetworkId : KCDC::Features::Cart::Carts::Collect(WorldArg(info, 0))) {
+                carts->Set(context, index++, WrapCart(isolate, cartNetworkId)).Check();
             }
             info.GetReturnValue().Set(carts);
         }
@@ -246,38 +289,45 @@ namespace KCDC::Scripting {
     } // namespace
 
     std::string CartSeatName(std::uint64_t cartNetworkId, std::uint8_t seat) {
-        const Shared::Entities::CartEntity *cart = KCDC::Features::Cart::Carts::Find(cartNetworkId);
-        const Shared::Game::CartSeat *found      = cart != nullptr ? cart->Seats().At(seat) : nullptr;
+        if (Framework::CoreModules::GetReplication() == nullptr) {
+            return std::string();
+        }
+        // Takes the cart: called while building event arguments, with nothing held.
+        auto cart                           = KCDC::Core::EntityWorld().Read<Shared::Entities::CartEntity>(cartNetworkId);
+        const Shared::Game::CartSeat *found = cart ? cart->Seats().At(seat) : nullptr;
         return found != nullptr ? std::string(found->name) : std::string();
     }
 
-    Shared::Entities::CartEntity *Cart::ResolveCart() const {
-        return dynamic_cast<Shared::Entities::CartEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::CartEntity> Cart::ResolveCart() const {
+        return ResolveAs<Shared::Entities::CartEntity>();
     }
 
     std::string Cart::GetBlueprint() const {
-        auto *cart = ResolveCart();
-        return cart != nullptr ? cart->blueprint : std::string();
+        auto cart = ResolveCart();
+        return cart ? cart->blueprint : std::string();
     }
 
     int Cart::GetHorseCount() const {
-        auto *cart                                   = ResolveCart();
-        const Shared::Game::CartBlueprint *blueprint = cart != nullptr ? Shared::Game::FindCartBlueprint(cart->blueprint) : nullptr;
+        auto cart                                    = ResolveCart();
+        const Shared::Game::CartBlueprint *blueprint = cart ? Shared::Game::FindCartBlueprint(cart->blueprint) : nullptr;
         return blueprint != nullptr ? Shared::Game::CartHarnessSlots(*blueprint) : 0;
     }
 
     v8::Local<v8::Value> Cart::GetDriverHandle(v8::Isolate *isolate) const {
         v8::EscapableHandleScope handleScope(isolate);
-        auto *cart = ResolveCart();
-        if (cart == nullptr || cart->Driver() == 0) {
+        std::uint64_t driver = 0;
+        if (auto cart = ResolveCart()) {
+            driver = cart->Driver();
+        }
+        if (driver == 0) {
             return handleScope.Escape(v8::Null(isolate).As<v8::Value>());
         }
-        return handleScope.Escape(WrapPlayer(isolate, cart->Driver()));
+        return handleScope.Escape(WrapPlayer(isolate, driver));
     }
 
     std::string Cart::GetPace() const {
-        auto *cart = ResolveCart();
-        if (cart == nullptr || !Shared::Entities::IsCartPace(cart->pace)) {
+        auto cart = ResolveCart();
+        if (!cart || !Shared::Entities::IsCartPace(cart->pace)) {
             return "stand";
         }
         switch (static_cast<Shared::Entities::CartPace>(cart->pace)) {
@@ -290,18 +340,20 @@ namespace KCDC::Scripting {
     }
 
     float Cart::GetMaxSpeed() const {
-        auto *cart = ResolveCart();
-        return cart != nullptr ? cart->maxSpeed : Shared::Entities::CartEntity::kDefaultMaxSpeed;
+        auto cart = ResolveCart();
+        return cart ? cart->maxSpeed : Shared::Entities::CartEntity::kDefaultMaxSpeed;
     }
 
     void Cart::SetMaxSpeed(float maxSpeed) {
-        KCDC::Features::Cart::Carts::SetMaxSpeed(ResolveCart(), maxSpeed);
+        if (auto cart = ResolveCart()) {
+            KCDC::Features::Cart::Carts::SetMaxSpeed(&*cart, maxSpeed);
+        }
     }
 
     std::vector<std::string> Cart::GetSeatNames() const {
         std::vector<std::string> names;
-        auto *cart                                = ResolveCart();
-        const Shared::Game::CartSeatLayout layout = cart != nullptr ? cart->Seats() : Shared::Game::CartSeatLayout {};
+        auto cart                                 = ResolveCart();
+        const Shared::Game::CartSeatLayout layout = cart ? cart->Seats() : Shared::Game::CartSeatLayout {};
         for (std::size_t seat = 0; seat < layout.count; ++seat) {
             names.emplace_back(layout.seats[seat].name);
         }
@@ -310,8 +362,12 @@ namespace KCDC::Scripting {
 
     std::string Cart::ToString() const {
         std::ostringstream ss;
-        auto *cart = ResolveCart();
-        ss << "Cart{ id: " << GetId() << ", blueprint: '" << GetBlueprint() << "', driver: " << (cart != nullptr ? cart->Driver() : 0) << ", pace: " << GetPace() << " }";
+        // Each getter takes the cart for itself: the driver is read and let go of before them.
+        std::uint64_t driver = 0;
+        if (auto cart = ResolveCart()) {
+            driver = cart->Driver();
+        }
+        ss << "Cart{ id: " << GetId() << ", blueprint: '" << GetBlueprint() << "', driver: " << driver << ", pace: " << GetPace() << " }";
         return ss.str();
     }
 

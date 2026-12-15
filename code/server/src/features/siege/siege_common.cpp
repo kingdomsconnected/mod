@@ -5,6 +5,10 @@
 #include "shared/features/npc/npc_entity.h"
 #include "shared/features/siege/siege_ballistics.h"
 
+#include <core_modules.h>
+#include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
+
 #include <utility>
 
 namespace KCDC::Features::Siege {
@@ -12,19 +16,24 @@ namespace KCDC::Features::Siege {
         if (!(damage > 0.0F) || !(radius > 0.0F)) {
             return;
         }
+        auto *replication = Framework::CoreModules::GetReplication();
+        if (replication == nullptr) {
+            return;
+        }
+        Framework::Networking::Replication::World &world = replication->GetWorld();
         std::vector<std::pair<std::uint64_t, float>> struck;
-        for (Shared::Entities::NpcEntity *npc : Npc::Npcs::Collect(virtualWorld)) {
-            if (npc == nullptr || !npc->alive) {
-                continue;
+        world.ForEachRead<Shared::Entities::NpcEntity>([&](Framework::Networking::Replication::ConstRef<Shared::Entities::NpcEntity> &npc) {
+            if (!npc->alive || npc->GetVirtualWorld() != virtualWorld) {
+                return;
             }
             const float share = Shared::Game::Siege::DamageFalloff(glm::distance(npc->position, point), radius);
             if (share > 0.0F) {
-                struck.emplace_back(npc->GetNetworkID(), damage * share);
+                struck.emplace_back(npc.Id(), damage * share);
             }
-        }
+        });
         for (const std::pair<std::uint64_t, float> &hit : struck) {
-            if (Shared::Entities::NpcEntity *npc = Npc::Npcs::Find(hit.first)) {
-                Npc::Npcs::Damage(npc, attackerNetworkId, hit.second);
+            if (Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> npc = world.Write<Shared::Entities::NpcEntity>(hit.first)) {
+                Npc::Npcs::Damage(&*npc, attackerNetworkId, hit.second);
             }
         }
     }

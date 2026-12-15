@@ -6,7 +6,7 @@
 #include <networking/replication/replication_manager.h>
 
 namespace KCDC::Features::Player {
-    std::size_t Ledge::Relay(const KCDC::Shared::RPC::PlayerLedgeGrab &grab, KCDC::Shared::Entities::HumanEntity &actor) {
+    std::size_t Ledge::Relay(const KCDC::Shared::RPC::PlayerLedgeGrab &grab, std::uint64_t actorNetworkId, MafiaNet::PeerGuid actorOwner) {
         auto *net         = Framework::CoreModules::GetNetworkPeer();
         auto *replication = Framework::CoreModules::GetReplication();
         if (net == nullptr || replication == nullptr) {
@@ -14,16 +14,16 @@ namespace KCDC::Features::Player {
         }
 
         KCDC::Shared::RPC::PlayerLedgeGrab relay = grab;
-        relay.climberNetworkId                    = actor.GetNetworkID();
+        relay.climberNetworkId                    = actorNetworkId;
         relay.relayedAt                           = MafiaNet::GetTime();
         std::size_t recipients                    = 0;
         // Only the peers that have the climber's body can play its grab.
-        replication->ForEachStreamingPeer(&actor, [&](MafiaNet::PeerGuid peer) {
-            if (peer != actor.ownerGUID) {
+        for (const MafiaNet::PeerGuid peer : replication->StreamingPeers(actorNetworkId)) {
+            if (peer != actorOwner) {
                 net->SendRPC(relay, MafiaNet::ToGuid(peer), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered, Framework::Networking::Channel::Presentation);
                 ++recipients;
             }
-        });
+        }
         return recipients;
     }
 } // namespace KCDC::Features::Player

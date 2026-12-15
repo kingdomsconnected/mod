@@ -1,11 +1,14 @@
 #include "world_query_service.h"
 
+#include "core/tick_rpc.h"
+
 #include "features/world/world_query_scripting.h"
 
 #include <core_modules.h>
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 
 #include <mafianet/get_time.h>
 
@@ -47,27 +50,27 @@ namespace KCDC::Features::World {
         _level     = level;
         _levelHash = KCDC::Shared::RPC::LevelHash(level);
 
-        auto *net = Framework::CoreModules::GetNetworkPeer();
-        if (net == nullptr) {
+        if (KCDC::Core::GetNetworkServer() == nullptr) {
             Framework::Logging::GetLogger(kLogger)->error("World query RPC installation has no network peer");
             return;
         }
 
-        net->RegisterRPC<KCDC::Shared::RPC::WorldQueryAnswer>([this](const KCDC::Shared::RPC::WorldQueryAnswer &answer, MafiaNet::Packet *packet) {
-            QueueAnswer(answer, packet);
+        // On the tick, like every handler; queued still, so they are resolved in `Update` as before.
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::WorldQueryAnswer>([this](const KCDC::Shared::RPC::WorldQueryAnswer &answer, Framework::Networking::Sender sender) {
+            QueueAnswer(answer, sender);
         });
-        net->RegisterRPC<KCDC::Shared::RPC::WeaponHitReport>([this](const KCDC::Shared::RPC::WeaponHitReport &report, MafiaNet::Packet *packet) {
-            QueueWeaponHit(report, packet);
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::WeaponHitReport>([this](const KCDC::Shared::RPC::WeaponHitReport &report, Framework::Networking::Sender sender) {
+            QueueWeaponHit(report, sender);
         });
     }
 
-    void WorldQueryService::QueueWeaponHit(const KCDC::Shared::RPC::WeaponHitReport &report, MafiaNet::Packet *packet) {
-        if (packet == nullptr || !report.IsSane()) {
+    void WorldQueryService::QueueWeaponHit(const KCDC::Shared::RPC::WeaponHitReport &report, const Framework::Networking::Sender &sender) {
+        if (!report.IsSane()) {
             return;
         }
         std::scoped_lock lock(_incomingMutex);
         if (_incomingWeaponHits.size() < kMaxIncomingWeaponHits) {
-            _incomingWeaponHits.emplace_back(report, MafiaNet::ToPeerGuid(packet->guid));
+            _incomingWeaponHits.emplace_back(report, sender.Guid());
         }
     }
 
@@ -76,16 +79,21 @@ namespace KCDC::Features::World {
             return;
         }
 
-        KCDC::Shared::Entities::HumanEntity *player = nullptr;
+        // The sender's player, read in the walk: the event below is raised with nothing held.
+        const glm::vec3 point(report.hit.pointX, report.hit.pointY, report.hit.pointZ);
+        std::uint64_t playerNetworkId = 0;
+        bool inReach                  = false;
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<KCDC::Shared::Entities::HumanEntity>([&](KCDC::Shared::Entities::HumanEntity *human) {
-                if (player == nullptr && human->ownerGUID == sender) {
-                    player = human;
+            replication->GetWorld().ForEachRead<KCDC::Shared::Entities::HumanEntity>([&](Framework::Networking::Replication::ConstRef<KCDC::Shared::Entities::HumanEntity> &human) {
+                if (human->ownerGUID != sender) {
+                    return Framework::Networking::Replication::Walk::Continue;
                 }
+                playerNetworkId = human.Id();
+                inReach         = human->transformReady && glm::distance(point, human->position) <= kMaxWeaponReach;
+                return Framework::Networking::Replication::Walk::Stop;
             });
         }
-        const glm::vec3 point(report.hit.pointX, report.hit.pointY, report.hit.pointZ);
-        if (player == nullptr || !player->transformReady || glm::distance(point, player->position) > kMaxWeaponReach) {
+        if (playerNetworkId == 0 || !inReach) {
             return;
         }
 
@@ -98,16 +106,16 @@ namespace KCDC::Features::World {
         if (++budget.count > kMaxWeaponHitsPerSecond) {
             return;
         }
-        KCDC::Scripting::Events::PlayerWeaponHit(player->GetNetworkID(), report.hit);
+        KCDC::Scripting::Events::PlayerWeaponHit(playerNetworkId, report.hit);
     }
 
-    void WorldQueryService::QueueAnswer(const KCDC::Shared::RPC::WorldQueryAnswer &answer, MafiaNet::Packet *packet) {
-        if (packet == nullptr || !answer.IsSane()) {
+    void WorldQueryService::QueueAnswer(const KCDC::Shared::RPC::WorldQueryAnswer &answer, const Framework::Networking::Sender &sender) {
+        if (!answer.IsSane()) {
             return;
         }
         std::scoped_lock lock(_incomingMutex);
         if (_incomingAnswers.size() < kMaxIncomingAnswers) {
-            _incomingAnswers.emplace_back(answer, MafiaNet::ToPeerGuid(packet->guid));
+            _incomingAnswers.emplace_back(answer, sender.Guid());
         }
     }
 

@@ -11,6 +11,7 @@
 #include <logging/logger.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 
 #include <mafianet/virtual_world.h>
 
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string_view>
+#include <utility>
 
 namespace KCDC::Features::Prop {
     namespace {
@@ -29,12 +31,12 @@ namespace KCDC::Features::Prop {
         }
     } // namespace
 
-    std::vector<Shared::Entities::PropEntity *> Props::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
-        std::vector<Shared::Entities::PropEntity *> props;
+    std::vector<std::uint64_t> Props::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
+        std::vector<std::uint64_t> props;
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Shared::Entities::PropEntity>([&](Shared::Entities::PropEntity *prop) {
-                if (Shared::Entities::InWorld(prop, virtualWorld)) {
-                    props.push_back(prop);
+            replication->GetWorld().ForEachRead<Shared::Entities::PropEntity>([&](Framework::Networking::Replication::ConstRef<Shared::Entities::PropEntity> &prop) {
+                if (Shared::Entities::InWorld(&*prop, virtualWorld)) {
+                    props.push_back(prop.Id());
                 }
             });
         }
@@ -45,68 +47,70 @@ namespace KCDC::Features::Prop {
         return KCDC::Shared::StreamedAssets::Policy::IsStreamedModelPath(path) && Server::Get()->GetAssetPaks().HasEntry(KCDC::Shared::StreamedAssets::kLaneStream, path);
     }
 
-    Shared::Entities::PropEntity *Props::Spawn(std::size_t modelIndex, const std::string &streamedModel, const glm::vec3 &position, const glm::quat &rotation, float scale, Shared::Entities::PropPhysics physics, std::uint32_t virtualWorld, const glm::vec3 &axisScale) {
+    std::uint64_t Props::Spawn(std::size_t modelIndex, const std::string &streamedModel, const glm::vec3 &position, const glm::quat &rotation, float scale, Shared::Entities::PropPhysics physics, std::uint32_t virtualWorld, const glm::vec3 &axisScale) {
         const bool streamed = modelIndex == Shared::Game::kNoPropModel;
         if (streamed ? !IsStreamedModel(streamedModel) : Shared::Game::PropModelAt(modelIndex) == nullptr) {
-            return nullptr;
+            return 0;
         }
         if (!Shared::Game::IsFinite(position) || !Shared::Game::IsUsableRotation(rotation) || !std::isfinite(scale) || !Shared::Game::IsFinite(axisScale)) {
-            return nullptr;
+            return 0;
         }
 
         auto *replication = Framework::CoreModules::GetReplication();
         if (replication == nullptr) {
-            return nullptr;
+            return 0;
         }
 
-        auto *prop = replication->CreateEntity<Shared::Entities::PropEntity>();
-        if (prop == nullptr) {
-            return nullptr;
+        std::uint64_t networkId = 0;
+        {
+            Framework::Networking::Replication::Ref<Shared::Entities::PropEntity> prop = replication->GetWorld().Create<Shared::Entities::PropEntity>();
+            if (!prop) {
+                return 0;
+            }
+
+            // All of it before the entity replicates, so it rides the construction snapshot rather than arriving a tick after the mesh was built from the defaults.
+            prop->modelIndex      = streamed ? Shared::Entities::PropEntity::kNoModel : static_cast<std::uint32_t>(modelIndex);
+            prop->streamedModel   = streamed ? streamedModel : std::string();
+            prop->physics         = physics;
+            prop->scale           = ClampScale(scale);
+            prop->axisScale       = glm::clamp(axisScale, glm::vec3(0.01F), glm::vec3(100.0F));
+            prop->position        = position;
+            prop->rotation        = glm::normalize(rotation);
+            prop->restPosition        = prop->position;
+            prop->restRotation        = prop->rotation;
+            prop->motion.homePosition = prop->position;
+            prop->motion.homeRotation = prop->rotation;
+            prop->motion.anchor       = prop->position;
+            prop->streaming.range = Shared::Entities::PropEntity::kStreamRange;
+            prop->SetVirtualWorld(virtualWorld);
+
+            Framework::Logging::GetLogger(kLogger)->info("Spawned prop {} ('{}', {}, {:.2f}x) in world {} at {:.2f}, {:.2f}, {:.2f}", prop.Id(), ModelOf(&*prop)->name, Shared::Entities::PropPhysicsName(prop->physics), prop->scale, virtualWorld, position.x, position.y,
+                position.z);
+            networkId = prop.Id();
         }
 
-        // All of it before the entity replicates, so it rides the construction snapshot rather than arriving a tick after the mesh was built from the defaults.
-        prop->modelIndex      = streamed ? Shared::Entities::PropEntity::kNoModel : static_cast<std::uint32_t>(modelIndex);
-        prop->streamedModel   = streamed ? streamedModel : std::string();
-        prop->physics         = physics;
-        prop->scale           = ClampScale(scale);
-        prop->axisScale       = glm::clamp(axisScale, glm::vec3(0.01F), glm::vec3(100.0F));
-        prop->position        = position;
-        prop->rotation        = glm::normalize(rotation);
-        prop->restPosition        = prop->position;
-        prop->restRotation        = prop->rotation;
-        prop->motion.homePosition = prop->position;
-        prop->motion.homeRotation = prop->rotation;
-        prop->motion.anchor       = prop->position;
-        prop->streaming.range = Shared::Entities::PropEntity::kStreamRange;
-        prop->SetVirtualWorld(virtualWorld);
-
-        Framework::Logging::GetLogger(kLogger)->info("Spawned prop {} ('{}', {}, {:.2f}x) in world {} at {:.2f}, {:.2f}, {:.2f}", prop->GetNetworkID(), ModelOf(prop)->name, Shared::Entities::PropPhysicsName(prop->physics), prop->scale, virtualWorld, position.x, position.y,
-            position.z);
-
-        const auto networkId = prop->GetNetworkID();
+        // Raised with the prop let go: a handler runs before this returns on the script thread.
         Scripting::Events::PropSpawned(networkId);
         // A spawn handler may immediately destroy the entity.
-        return replication->GetEntity<Shared::Entities::PropEntity>(networkId);
+        return replication->GetWorld().Is<Shared::Entities::PropEntity>(networkId) ? networkId : 0;
     }
 
-    void Props::Destroy(Shared::Entities::PropEntity *prop) {
-        if (prop == nullptr) {
+    void Props::Destroy(std::uint64_t propNetworkId) {
+        auto *replication = Framework::CoreModules::GetReplication();
+        if (replication == nullptr || !replication->GetWorld().Is<Shared::Entities::PropEntity>(propNetworkId)) {
             return;
         }
 
         // While the entity is still here, so a handler can read it.
-        Scripting::Events::PropDestroyed(prop->GetNetworkID());
-
-        if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->DestroyEntity(prop);
-        }
+        Scripting::Events::PropDestroyed(propNetworkId);
+        replication->GetWorld().Destroy(propNetworkId);
     }
 
     std::size_t Props::DestroyAll(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
         // Collected first: destroying while iterating would mutate the set the walk is standing in.
-        const std::vector<Shared::Entities::PropEntity *> doomed = Collect(virtualWorld);
-        for (auto *prop : doomed) {
-            Destroy(prop);
+        const std::vector<std::uint64_t> doomed = Collect(virtualWorld);
+        for (const std::uint64_t propNetworkId : doomed) {
+            Destroy(propNetworkId);
         }
 
         if (!doomed.empty()) {
@@ -118,8 +122,8 @@ namespace KCDC::Features::Prop {
     std::size_t Props::Count(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
         std::size_t count = 0;
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Shared::Entities::PropEntity>([&](Shared::Entities::PropEntity *prop) {
-                count += InWorld(prop, virtualWorld) ? 1 : 0;
+            replication->GetWorld().ForEachRead<Shared::Entities::PropEntity>([&](Framework::Networking::Replication::ConstRef<Shared::Entities::PropEntity> &prop) {
+                count += InWorld(&*prop, virtualWorld) ? 1 : 0;
             });
         }
         return count;
@@ -171,29 +175,43 @@ namespace KCDC::Features::Prop {
         return true;
     }
 
-    bool Props::Move(Shared::Entities::PropEntity *prop, Shared::RPC::PropMotion motion) {
+    bool Props::Move(std::uint64_t propNetworkId, Shared::RPC::PropMotion motion) {
         auto *replication = Framework::CoreModules::GetReplication();
         auto *net         = Framework::CoreModules::GetNetworkPeer();
-        if (prop == nullptr || prop->physics != Shared::Entities::PropPhysics::Rigid || replication == nullptr || net == nullptr) {
+        if (replication == nullptr || net == nullptr) {
             return false;
         }
+        Framework::Networking::Replication::World &world = replication->GetWorld();
 
-        motion.propNetworkId = prop->GetNetworkID();
+        // Read and let go: an election below takes every entity in turn.
+        MafiaNet::PeerGuid owner = MafiaNet::UNASSIGNED_PEER_GUID;
+        {
+            Framework::Networking::Replication::ConstRef<Shared::Entities::PropEntity> prop = world.Read<Shared::Entities::PropEntity>(propNetworkId);
+            if (!prop || prop->physics != Shared::Entities::PropPhysics::Rigid) {
+                return false;
+            }
+            owner = prop->ownerGUID;
+        }
+
+        motion.propNetworkId = propNetworkId;
         if (!motion.IsSane()) {
             return false;
         }
 
         // A prop nobody was near enough to simulate is offered round now rather than at the next pass, so a push straight after a spawn finds the client that will run it.
-        if (prop->ownerGUID == MafiaNet::UNASSIGNED_PEER_GUID) {
+        if (owner == MafiaNet::UNASSIGNED_PEER_GUID) {
             replication->Delegation().UpdateNow();
+            if (Framework::Networking::Replication::ConstRef<Shared::Entities::PropEntity> prop = world.Read<Shared::Entities::PropEntity>(propNetworkId)) {
+                owner = prop->ownerGUID;
+            }
         }
-        if (prop->ownerGUID == MafiaNet::UNASSIGNED_PEER_GUID) {
+        if (owner == MafiaNet::UNASSIGNED_PEER_GUID) {
             Framework::Logging::GetLogger(kLogger)->debug("Prop {} motion (kind {}) not sent: no player is near enough to simulate it", motion.propNetworkId, motion.kind);
             return false;
         }
 
         // Ordered: a push and the sleep that follows it must land in the order they were made.
-        net->SendRPC(motion, MafiaNet::ToGuid(prop->ownerGUID), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        net->SendRPC(motion, MafiaNet::ToGuid(owner), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
         Framework::Logging::GetLogger(kLogger)->debug("Prop {} motion (kind {}) sent to its simulator", motion.propNetworkId, motion.kind);
         return true;
     }
@@ -221,31 +239,41 @@ namespace KCDC::Features::Prop {
         if (replication == nullptr) {
             return;
         }
+        Framework::Networking::Replication::World &world = replication->GetWorld();
 
-        std::vector<Shared::Entities::PropEntity *> stopped;
-        replication->ForEach<Shared::Entities::PropEntity>([&](Shared::Entities::PropEntity *prop) {
+        std::vector<std::uint64_t> stopped;
+        world.ForEach<Shared::Entities::PropEntity>([&](Framework::Networking::Replication::Ref<Shared::Entities::PropEntity> &prop) {
             if (prop->physics != Shared::Entities::PropPhysics::Rigid || prop->resting == prop->motion.wasResting) {
                 return;
             }
             prop->motion.wasResting = prop->resting;
             if (prop->resting) {
-                stopped.push_back(prop);
+                stopped.push_back(prop.Id());
             }
         });
 
         // Raised after the walk: a handler may destroy a prop, or spawn one.
-        for (Shared::Entities::PropEntity *prop : stopped) {
-            const std::uint64_t networkId = prop->GetNetworkID();
-            // A simulator's word for where the body stopped. One that says it went farther than a body could is put back where it last rested.
-            if (glm::distance(prop->restPosition, prop->motion.anchor) > kMaxRestTravel || !Shared::Game::IsUsableRotation(prop->restRotation)) {
-                Framework::Logging::GetLogger(kLogger)->warn("Prop {} reported resting {:.1f} m from where it last rested; put back", networkId, glm::distance(prop->restPosition, prop->motion.anchor));
-                prop->position     = prop->motion.anchor;
-                prop->restPosition = prop->motion.anchor;
-                prop->ForceState();
-                continue;
+        for (const std::uint64_t networkId : stopped) {
+            glm::vec3 restPosition {0.0F};
+            glm::quat restRotation(1.0F, 0.0F, 0.0F, 0.0F);
+            {
+                Framework::Networking::Replication::Ref<Shared::Entities::PropEntity> prop = world.Write<Shared::Entities::PropEntity>(networkId);
+                if (!prop) {
+                    continue;
+                }
+                // A simulator's word for where the body stopped. One that says it went farther than a body could is put back where it last rested.
+                if (glm::distance(prop->restPosition, prop->motion.anchor) > kMaxRestTravel || !Shared::Game::IsUsableRotation(prop->restRotation)) {
+                    Framework::Logging::GetLogger(kLogger)->warn("Prop {} reported resting {:.1f} m from where it last rested; put back", networkId, glm::distance(prop->restPosition, prop->motion.anchor));
+                    prop->position     = prop->motion.anchor;
+                    prop->restPosition = prop->motion.anchor;
+                    prop->ForceState();
+                    continue;
+                }
+                prop->motion.anchor = prop->restPosition;
+                restPosition        = prop->restPosition;
+                restRotation        = glm::normalize(prop->restRotation);
             }
-            prop->motion.anchor = prop->restPosition;
-            Scripting::Events::PropRested(networkId, prop->restPosition, glm::normalize(prop->restRotation));
+            Scripting::Events::PropRested(networkId, restPosition, restRotation);
         }
     }
 
@@ -266,23 +294,31 @@ namespace KCDC::Features::Prop {
     }
 
     std::vector<std::string> Props::Describe(std::optional<MafiaNet::VirtualWorldId> virtualWorld, std::size_t limit) {
-        std::vector<Shared::Entities::PropEntity *> props = Collect(virtualWorld);
+        // Each prop's line is written while it is held: the model's name is a view into the prop.
+        std::vector<std::pair<std::uint64_t, std::string>> props;
+        if (auto *replication = Framework::CoreModules::GetReplication()) {
+            replication->GetWorld().ForEachRead<Shared::Entities::PropEntity>([&](Framework::Networking::Replication::ConstRef<Shared::Entities::PropEntity> &prop) {
+                if (!Shared::Entities::InWorld(&*prop, virtualWorld)) {
+                    return;
+                }
+                const std::optional<Shared::Game::PropModelEntry> model = ModelOf(&*prop);
+                const std::string_view name                             = model ? model->name : std::string_view("<unknown model>");
+                props.emplace_back(prop.Id(), fmt::format("{}: {} ({}, {:.2f}x) at {:.1f}, {:.1f}, {:.1f}", prop.Id(), name, Shared::Entities::PropPhysicsName(prop->physics), prop->scale, prop->position.x, prop->position.y, prop->position.z));
+            });
+        }
 
         // Newest first, and only here: NetworkIDs are handed out in order, so
         // the id is the age, and nothing but a listing cares about the order.
-        std::sort(props.begin(), props.end(), [](Shared::Entities::PropEntity *lhs, Shared::Entities::PropEntity *rhs) {
-            return lhs->GetNetworkID() > rhs->GetNetworkID();
+        std::sort(props.begin(), props.end(), [](const std::pair<std::uint64_t, std::string> &lhs, const std::pair<std::uint64_t, std::string> &rhs) {
+            return lhs.first > rhs.first;
         });
 
         std::vector<std::string> lines;
-        for (auto *prop : props) {
+        for (std::pair<std::uint64_t, std::string> &prop : props) {
             if (lines.size() >= limit) {
                 break;
             }
-
-            const std::optional<Shared::Game::PropModelEntry> model = ModelOf(prop);
-            const std::string_view name                             = model ? model->name : std::string_view("<unknown model>");
-            lines.push_back(fmt::format("{}: {} ({}, {:.2f}x) at {:.1f}, {:.1f}, {:.1f}", prop->GetNetworkID(), name, Shared::Entities::PropPhysicsName(prop->physics), prop->scale, prop->position.x, prop->position.y, prop->position.z));
+            lines.push_back(std::move(prop.second));
         }
         return lines;
     }

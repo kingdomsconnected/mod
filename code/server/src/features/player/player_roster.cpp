@@ -3,6 +3,7 @@
 #include "shared/game/mod_item_tables.h"
 
 #include "core/server.h"
+#include "core/tick_rpc.h"
 
 #include "shared/features/player/player_appearance.h"
 #include "shared/features/player/player_carry.h"
@@ -27,26 +28,21 @@
 #include <utility>
 
 namespace KCDC::Features::Player {
-    Shared::Entities::HumanEntity *Players::Find(std::uint64_t networkId) {
+    std::uint64_t Players::Find(std::uint64_t networkId) {
         auto *replication = Framework::CoreModules::GetReplication();
-        return replication != nullptr && networkId != 0 ? replication->GetEntity<Shared::Entities::HumanEntity>(networkId) : nullptr;
+        return replication != nullptr && networkId != 0 && KCDC::Core::EntityWorld().Is<Shared::Entities::HumanEntity>(networkId) ? networkId : 0;
     }
 
-    Shared::Entities::HumanEntity *Players::FromPacket(MafiaNet::Packet *packet) {
-        auto *replication = Framework::CoreModules::GetReplication();
-        return replication != nullptr && packet != nullptr ? replication->GetViewerAs<Shared::Entities::HumanEntity>(MafiaNet::ToPeerGuid(packet->guid)) : nullptr;
-    }
-
-    Shared::Entities::HumanEntity *Players::CarrierOf(std::uint64_t carriedNetworkId) {
+    std::uint64_t Players::CarrierOf(std::uint64_t carriedNetworkId) {
         auto *replication = Framework::CoreModules::GetReplication();
         if (replication == nullptr || carriedNetworkId == 0) {
-            return nullptr;
+            return 0;
         }
 
-        Shared::Entities::HumanEntity *carrier = nullptr;
-        replication->ForEach<Shared::Entities::HumanEntity>([&carrier, carriedNetworkId](Shared::Entities::HumanEntity *human) {
+        std::uint64_t carrier = 0;
+        KCDC::Core::EntityWorld().ForEachRead<Shared::Entities::HumanEntity>([&carrier, carriedNetworkId](Framework::Networking::Replication::ConstRef<Shared::Entities::HumanEntity> &human) {
             if (human->carriedNetworkId == carriedNetworkId) {
-                carrier = human;
+                carrier = human.Id();
             }
         });
         return carrier;
@@ -90,43 +86,43 @@ namespace KCDC::Features::Player {
         return true;
     }
 
-    Shared::Entities::HumanEntity *Players::FindByName(std::string_view query, bool &ambiguous) {
+    std::uint64_t Players::FindByName(std::string_view query, bool &ambiguous) {
         ambiguous         = false;
         auto *replication = Framework::CoreModules::GetReplication();
         if (replication == nullptr || query.empty()) {
-            return nullptr;
+            return 0;
         }
 
         std::uint16_t slot = 0;
         const auto parsed  = std::from_chars(query.data(), query.data() + query.size(), slot);
         const bool isSlot  = parsed.ec == std::errc {} && parsed.ptr == query.data() + query.size();
 
-        Shared::Entities::HumanEntity *exact  = nullptr;
-        Shared::Entities::HumanEntity *prefix = nullptr;
-        Shared::Entities::HumanEntity *bySlot = nullptr;
-        std::size_t prefixCount               = 0;
+        std::uint64_t exact     = 0;
+        std::uint64_t prefix    = 0;
+        std::uint64_t bySlot    = 0;
+        std::size_t prefixCount = 0;
 
-        replication->ForEach<Shared::Entities::HumanEntity>([&](Shared::Entities::HumanEntity *human) {
+        KCDC::Core::EntityWorld().ForEachRead<Shared::Entities::HumanEntity>([&](Framework::Networking::Replication::ConstRef<Shared::Entities::HumanEntity> &human) {
             if (isSlot && human->playerIndex == slot) {
-                bySlot = human;
+                bySlot = human.Id();
             }
             if (Framework::Utils::StringUtils::EqualsIgnoreCase(human->nickname, query)) {
-                exact = human;
+                exact = human.Id();
             }
             else if (Framework::Utils::StringUtils::StartsWithIgnoreCase(human->nickname, query)) {
-                prefix = human;
+                prefix = human.Id();
                 ++prefixCount;
             }
         });
 
-        if (exact != nullptr) {
+        if (exact != 0) {
             return exact;
         }
         if (prefixCount == 1) {
             return prefix;
         }
         ambiguous = prefixCount > 1;
-        return ambiguous ? nullptr : bySlot;
+        return ambiguous ? 0 : bySlot;
     }
 
     const Shared::Game::ItemClassEntry *Players::ResolveItemClass(std::string_view query) {
@@ -244,17 +240,25 @@ namespace KCDC::Features::Player {
     }
 
     bool Players::GiveItem(Shared::Entities::HumanEntity *player, const Shared::Game::ItemClassEntry &item, std::uint32_t amount) {
+        return player != nullptr && GiveItem(player->GetNetworkID(), item, amount);
+    }
+
+    bool Players::GiveItem(std::uint64_t playerNetworkId, const Shared::Game::ItemClassEntry &item, std::uint32_t amount) {
         auto *server = Server::Get();
-        return player != nullptr && server != nullptr && server->GetInventory().Grant(player->GetNetworkID(), std::string(item.guid), amount).ok;
+        return playerNetworkId != 0 && server != nullptr && server->GetInventory().Grant(playerNetworkId, std::string(item.guid), amount).ok;
     }
 
     bool Players::TakeItem(Shared::Entities::HumanEntity *player, const Shared::Game::ItemClassEntry &item, std::uint32_t amount, ItemRequests::OutcomeHandler handler) {
+        return player != nullptr && TakeItem(player->GetNetworkID(), item, amount, std::move(handler));
+    }
+
+    bool Players::TakeItem(std::uint64_t playerNetworkId, const Shared::Game::ItemClassEntry &item, std::uint32_t amount, ItemRequests::OutcomeHandler handler) {
         auto *server = Server::Get();
-        if (player == nullptr || server == nullptr) {
+        if (playerNetworkId == 0 || server == nullptr) {
             return false;
         }
 
-        const auto result = server->GetInventory().Take(player->GetNetworkID(), std::string(item.guid), amount);
+        const auto result = server->GetInventory().Take(playerNetworkId, std::string(item.guid), amount);
         ItemRequests::Outcome outcome;
         outcome.answered  = true;
         outcome.reason    = result.code;

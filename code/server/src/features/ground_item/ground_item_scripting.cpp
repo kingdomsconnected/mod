@@ -62,7 +62,8 @@ namespace KCDC::Scripting {
         // JS: groundItem.destroy()
         void JS_Destroy(const v8::FunctionCallbackInfo<v8::Value> &info) {
             if (auto *self = Self(info)) {
-                KCDC::Features::GroundItem::GroundItems::Destroy(self->ResolveGroundItem());
+                // By id: the verb raises groundItemDestroy, so nothing may be held while it runs.
+                KCDC::Features::GroundItem::GroundItems::Destroy(self->GetId());
             }
         }
 
@@ -140,13 +141,13 @@ namespace KCDC::Scripting {
             item.health    = static_cast<float>(health);
             item.condition = static_cast<float>(condition);
 
-            auto *groundItem = KCDC::Features::GroundItem::GroundItems::Spawn(item, position, rotation, virtualWorld, carryable, name);
-            if (groundItem == nullptr) {
+            const std::uint64_t groundItem = KCDC::Features::GroundItem::GroundItems::Spawn(item, position, rotation, virtualWorld, carryable, name);
+            if (groundItem == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "GroundItem.spawn: no client could build " + query + " as described (check the amount, health and condition), or a groundItemSpawn handler took it away"));
                 return;
             }
 
-            info.GetReturnValue().Set(WrapGroundItem(isolate, groundItem->GetNetworkID()));
+            info.GetReturnValue().Set(WrapGroundItem(isolate, groundItem));
         }
 
         // JS: GroundItem.all() -> GroundItem[]
@@ -157,8 +158,8 @@ namespace KCDC::Scripting {
             v8::Local<v8::Array> groundItems = v8::Array::New(isolate);
 
             std::uint32_t index = 0;
-            for (auto *groundItem : KCDC::Features::GroundItem::GroundItems::Collect(std::nullopt)) {
-                groundItems->Set(context, index++, WrapGroundItem(isolate, groundItem->GetNetworkID())).Check();
+            for (const std::uint64_t groundItem : KCDC::Features::GroundItem::GroundItems::Collect(std::nullopt)) {
+                groundItems->Set(context, index++, WrapGroundItem(isolate, groundItem)).Check();
             }
 
             info.GetReturnValue().Set(groundItems);
@@ -184,53 +185,53 @@ namespace KCDC::Scripting {
         }
     } // namespace
 
-    Shared::Entities::GroundItemEntity *GroundItem::ResolveGroundItem() const {
-        return dynamic_cast<Shared::Entities::GroundItemEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::GroundItemEntity> GroundItem::ResolveGroundItem() const {
+        return ResolveAs<Shared::Entities::GroundItemEntity>();
     }
 
     std::string GroundItem::GetItemClass() const {
-        auto *groundItem = ResolveGroundItem();
-        return groundItem != nullptr ? Detail::FormatItemClass(groundItem->item.itemClass) : std::string();
+        const auto groundItem = ResolveGroundItem();
+        return groundItem ? Detail::FormatItemClass(groundItem->item.itemClass) : std::string();
     }
 
     std::uint32_t GroundItem::GetAmount() const {
-        auto *groundItem = ResolveGroundItem();
-        return groundItem != nullptr ? groundItem->item.amount : 0;
+        const auto groundItem = ResolveGroundItem();
+        return groundItem ? groundItem->item.amount : 0;
     }
 
     std::uint32_t GroundItem::GetQuality() const {
-        auto *groundItem = ResolveGroundItem();
-        return groundItem != nullptr ? groundItem->item.quality : 0;
+        const auto groundItem = ResolveGroundItem();
+        return groundItem ? groundItem->item.quality : 0;
     }
 
     float GroundItem::GetHealth() const {
-        auto *groundItem = ResolveGroundItem();
-        return groundItem != nullptr ? groundItem->item.health : -1.0F;
+        const auto groundItem = ResolveGroundItem();
+        return groundItem ? groundItem->item.health : -1.0F;
     }
 
     float GroundItem::GetCondition() const {
-        auto *groundItem = ResolveGroundItem();
-        return groundItem != nullptr ? groundItem->item.condition : -1.0F;
+        const auto groundItem = ResolveGroundItem();
+        return groundItem ? groundItem->item.condition : -1.0F;
     }
 
     bool GroundItem::GetResting() const {
-        auto *groundItem = ResolveGroundItem();
-        return groundItem != nullptr && groundItem->resting;
+        const auto groundItem = ResolveGroundItem();
+        return groundItem && groundItem->resting;
     }
 
     bool GroundItem::GetCarryable() const {
-        auto *groundItem = ResolveGroundItem();
-        return groundItem != nullptr && groundItem->carryable;
+        const auto groundItem = ResolveGroundItem();
+        return groundItem && groundItem->carryable;
     }
 
     std::string GroundItem::GetName() const {
-        auto *groundItem = ResolveGroundItem();
-        return groundItem != nullptr ? groundItem->name : std::string();
+        const auto groundItem = ResolveGroundItem();
+        return groundItem ? groundItem->name : std::string();
     }
 
     std::uint64_t GroundItem::GetDroppedById() const {
-        auto *groundItem = ResolveGroundItem();
-        return groundItem != nullptr ? groundItem->sourcePlayerNetworkId : 0;
+        const auto groundItem = ResolveGroundItem();
+        return groundItem ? groundItem->sourcePlayerNetworkId : 0;
     }
 
     v8::Local<v8::Value> GroundItem::GetDroppedByHandle(v8::Isolate *isolate) const {

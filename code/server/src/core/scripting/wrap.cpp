@@ -40,11 +40,12 @@
 
 namespace KCDC::Scripting {
     namespace {
-        // Whether `networkId` still names a live entity of this type.
+        // Whether `networkId` still names a live entity of this type. Reads the world's table of ids and takes no
+        // entity lock, so a wrapper may be built with a handle held (an event argument made inside a handler).
         template <typename Entity>
         bool Alive(std::uint64_t networkId) {
             auto *replication = Framework::CoreModules::GetReplication();
-            return replication != nullptr && networkId != 0 && replication->GetEntity<Entity>(networkId) != nullptr;
+            return replication != nullptr && networkId != 0 && replication->GetWorld().Is<Entity>(networkId);
         }
     } // namespace
 

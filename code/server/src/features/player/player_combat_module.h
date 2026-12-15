@@ -11,6 +11,7 @@
 #include "shared/features/player/player_entity.h"
 
 #include <mafianet/types.h>
+#include <networking/sender.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -64,11 +65,11 @@ namespace KCDC::Features::Player {
 
         void OnPlayerDisconnect(std::uint64_t playerNetworkId);
 
-        /** Relays one player's swing to the peers that hold their body, and opens its window. */
-        std::size_t Relay(const KCDC::Shared::RPC::CombatAttack &attack, Framework::Networking::Replication::NetworkEntity &actor);
+        /** Relays one player's swing to the peers that hold their body, and opens its window. Asks for the actor's streaming peers, which takes a handle on it: call with no handle held. */
+        std::size_t Relay(const KCDC::Shared::RPC::CombatAttack &attack, std::uint64_t actorNetworkId, MafiaNet::PeerGuid actorOwner);
 
-        /** Relays an action a player's machine ran on its own body; a swing the engine started opens a window too. */
-        std::size_t RelayReaction(const KCDC::Shared::RPC::CombatReaction &reaction, Framework::Networking::Replication::NetworkEntity &actor);
+        /** Relays an action a player's machine ran on its own body; a swing the engine started opens a window too. Call with no handle held, as Relay. */
+        std::size_t RelayReaction(const KCDC::Shared::RPC::CombatReaction &reaction, std::uint64_t actorNetworkId, MafiaNet::PeerGuid actorOwner);
 
         /** How far apart two fighters may stand, in metres, for one's blade to reach the other: a lunge, and the bodies' replication lag. */
         static constexpr float kMaxMeleeReach = 6.0F;
@@ -99,7 +100,7 @@ namespace KCDC::Features::Player {
         static constexpr std::uint64_t kQueryMaximumMs = 700;
 
       private:
-        void OnNpcReaction(const KCDC::Shared::RPC::CombatReaction &reaction, MafiaNet::Packet *packet);
+        void OnNpcReaction(const KCDC::Shared::RPC::CombatReaction &reaction, const Framework::Networking::Sender &sender);
         bool ProcessNpcReport(const KCDC::Shared::RPC::CombatReportQueue::Entry &entry);
         struct NpcSwingContext {
             std::uint32_t incarnation = 0;
@@ -108,17 +109,17 @@ namespace KCDC::Features::Player {
         };
         std::unordered_map<std::uint64_t, NpcSwingContext> _npcSwingContexts;
 
-        void OnHitReport(const KCDC::Shared::RPC::CombatHitReport &report, MafiaNet::Packet *packet);
+        void OnHitReport(const KCDC::Shared::RPC::CombatHitReport &report, const Framework::Networking::Sender &sender);
         bool ProcessReport(const KCDC::Shared::RPC::CombatReportQueue::Entry &entry);
 
         /** Opens `generation`'s window on `attacker`'s ledger. */
         bool OpenSwing(std::uint64_t attackerNetworkId, std::uint32_t generation, std::uint32_t windowMs, std::uint8_t strikesPerVictim = 1, bool counter = false);
 
-        /** Checks a victim's report and rules on it. */
-        void OnVictimReport(const KCDC::Shared::RPC::CombatHitReport &report, KCDC::Shared::Entities::HumanEntity &victim);
+        /** Checks a victim's report and rules on it. Takes the bodies itself: call with no handle held. */
+        void OnVictimReport(const KCDC::Shared::RPC::CombatHitReport &report, std::uint64_t victimNetworkId);
 
-        /** Checks an attacker's claim and holds it for the victim's report. */
-        void OnAttackerClaim(const KCDC::Shared::RPC::CombatHitReport &report, KCDC::Shared::Entities::HumanEntity &attacker);
+        /** Checks an attacker's claim and holds it for the victim's report. Takes the bodies itself: call with no handle held. */
+        void OnAttackerClaim(const KCDC::Shared::RPC::CombatHitReport &report, std::uint64_t attackerNetworkId);
 
         /** The victim's account of how it defended against a claimed swing. */
         void OnClaimAnswer(const KCDC::Shared::RPC::CombatClaimAnswer &answer, std::uint64_t senderId);
@@ -148,11 +149,11 @@ namespace KCDC::Features::Player {
         /** Whether the bodies stand within reach, by the positions the server holds. */
         static bool WithinReach(const KCDC::Shared::Entities::HumanEntity &attacker, const KCDC::Shared::Entities::HumanEntity &victim);
 
-        /** Lets the gamemode have its say, then sends the ruling; `reportedAt` is when the blow's account arrived. */
-        void Rule(const KCDC::Shared::RPC::CombatHitReport &report, KCDC::Shared::Entities::HumanEntity &attacker, KCDC::Shared::Entities::HumanEntity &victim, KCDC::Shared::RPC::CombatHitResolver resolver, std::uint64_t reportedAt);
+        /** Lets the gamemode have its say, then sends the ruling; `reportedAt` is when the blow's account arrived. Takes the bodies itself and lets go of them around the synchronous `playerHit`: call with no handle held. */
+        void Rule(const KCDC::Shared::RPC::CombatHitReport &report, std::uint64_t attackerNetworkId, std::uint64_t victimNetworkId, KCDC::Shared::RPC::CombatHitResolver resolver, std::uint64_t reportedAt);
 
-        /** Sends a ruling to the two owners and to every peer that holds either body. */
-        void Broadcast(const KCDC::Shared::RPC::CombatOutcome &outcome, KCDC::Shared::Entities::HumanEntity &attacker, KCDC::Shared::Entities::HumanEntity &victim);
+        /** Sends a ruling to the two owners and to every peer that holds either body. Call with no handle held. */
+        void Broadcast(const KCDC::Shared::RPC::CombatOutcome &outcome, MafiaNet::PeerGuid attackerOwner, MafiaNet::PeerGuid victimOwner);
 
         Missile *_missiles = nullptr;
         KCDC::Shared::RPC::CombatReportQueue _reports;

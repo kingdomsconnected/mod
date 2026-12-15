@@ -1,5 +1,6 @@
 #include "area_service.h"
 #include "area_scripting.h"
+#include "core/tick_rpc.h"
 #include "shared/features/area/area_collision_entity.h"
 
 #include "shared/features/cart/cart_entity.h"
@@ -297,11 +298,7 @@ namespace KCDC::Features::Area {
 
     void AreaService::RemoveCollision(AreaRecord &area) {
         if (area.collisionNetworkId != 0) {
-            if (auto *replication = Framework::CoreModules::GetReplication()) {
-                if (auto *entity = replication->GetEntity<Shared::Entities::AreaCollisionEntity>(area.collisionNetworkId)) {
-                    replication->DestroyEntity(entity);
-                }
-            }
+            KCDC::Core::EntityWorld().Destroy(area.collisionNetworkId);
             area.collisionNetworkId = 0;
         }
     }
@@ -317,16 +314,21 @@ namespace KCDC::Features::Area {
             RemoveCollision(area);
             return true;
         }
-        auto *replication = Framework::CoreModules::GetReplication();
-        auto *entity      = replication ? replication->GetEntity<Shared::Entities::AreaCollisionEntity>(area.collisionNetworkId) : nullptr;
-        if (!entity && replication) {
-            entity = replication->CreateEntity<Shared::Entities::AreaCollisionEntity>();
+        auto &world = KCDC::Core::EntityWorld();
+        Framework::Networking::Replication::Ref<Shared::Entities::AreaCollisionEntity> entity;
+        if (world.Is<Shared::Entities::AreaCollisionEntity>(area.collisionNetworkId)) {
+            entity = world.Write<Shared::Entities::AreaCollisionEntity>(area.collisionNetworkId);
+        }
+        if (!entity) {
+            // Empty, so nothing is held: Create may be called.
+            entity.Reset();
+            entity = world.Create<Shared::Entities::AreaCollisionEntity>();
         }
         if (!entity) {
             error = "Area collision could not be replicated.";
             return false;
         }
-        area.collisionNetworkId = entity->GetNetworkID();
+        area.collisionNetworkId = entity.Id();
         Shared::Game::AreaDefinition boundary;
         boundary.id                     = "collision";
         boundary.shape                  = area.definition.shape;
@@ -482,30 +484,28 @@ namespace KCDC::Features::Area {
     }
 
     void AreaService::Update() {
-        auto *replication = Framework::CoreModules::GetReplication();
-        if (replication == nullptr) {
-            return;
-        }
+        auto &world = KCDC::Core::EntityWorld();
 
         for (auto &entry : _tracked) {
             entry.second.seen = false;
         }
 
         // A body is only measured once its owner has reported a real pose; before that it sits at the origin.
-        replication->ForEach<KCDC::Shared::Entities::HumanEntity>([this](KCDC::Shared::Entities::HumanEntity *human) {
+        // Follow only measures and queues crossings, asking the world for nothing; they are raised once every walk is over.
+        world.ForEachRead<KCDC::Shared::Entities::HumanEntity>([this](Framework::Networking::Replication::ConstRef<KCDC::Shared::Entities::HumanEntity> &human) {
             if (human->transformReady) {
-                Follow(human->GetNetworkID(), AreaOccupantKind::Player, human->position, human->GetVirtualWorld());
+                Follow(human.Id(), AreaOccupantKind::Player, human->position, human->GetVirtualWorld());
             }
         });
-        replication->ForEach<KCDC::Shared::Entities::HorseEntity>([this](KCDC::Shared::Entities::HorseEntity *horse) {
-            Follow(horse->GetNetworkID(), AreaOccupantKind::Horse, horse->position, horse->GetVirtualWorld());
+        world.ForEachRead<KCDC::Shared::Entities::HorseEntity>([this](Framework::Networking::Replication::ConstRef<KCDC::Shared::Entities::HorseEntity> &horse) {
+            Follow(horse.Id(), AreaOccupantKind::Horse, horse->position, horse->GetVirtualWorld());
         });
-        replication->ForEach<KCDC::Shared::Entities::CartEntity>([this](KCDC::Shared::Entities::CartEntity *cart) {
-            Follow(cart->GetNetworkID(), AreaOccupantKind::Cart, cart->position, cart->GetVirtualWorld());
+        world.ForEachRead<KCDC::Shared::Entities::CartEntity>([this](Framework::Networking::Replication::ConstRef<KCDC::Shared::Entities::CartEntity> &cart) {
+            Follow(cart.Id(), AreaOccupantKind::Cart, cart->position, cart->GetVirtualWorld());
         });
-        replication->ForEach<KCDC::Shared::Entities::NpcEntity>([this](KCDC::Shared::Entities::NpcEntity *npc) {
+        world.ForEachRead<KCDC::Shared::Entities::NpcEntity>([this](Framework::Networking::Replication::ConstRef<KCDC::Shared::Entities::NpcEntity> &npc) {
             if (npc->transformReady) {
-                Follow(npc->GetNetworkID(), AreaOccupantKind::Npc, npc->position, npc->GetVirtualWorld());
+                Follow(npc.Id(), AreaOccupantKind::Npc, npc->position, npc->GetVirtualWorld());
             }
         });
 

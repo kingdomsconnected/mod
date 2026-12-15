@@ -6,6 +6,8 @@
 #include "shared/features/siege/siege_entity.h"
 #include "shared/features/siege/siege_rpc.h"
 
+#include <networking/sender.h>
+
 #include <mafianet/virtual_world.h>
 #include <mafianet/types.h>
 
@@ -58,11 +60,12 @@ namespace KCDC::Features::Siege {
         /** Takes a player who has left the server out of every place they held, and off the winch pull. */
         void OnPlayerDisconnect(std::uint64_t playerNetworkId);
 
-        Shared::Entities::SiegeEngineEntity *Spawn(std::size_t assetIndex, const glm::vec3 &position, const glm::quat &rotation, MafiaNet::VirtualWorldId virtualWorld);
-        void Destroy(Shared::Entities::SiegeEngineEntity *engine);
+        std::uint64_t Spawn(std::size_t assetIndex, const glm::vec3 &position, const glm::quat &rotation, MafiaNet::VirtualWorldId virtualWorld);
+        /** Raises `siegeEngineDestroy`, then removes the engine. Call with no handle held. */
+        void Destroy(std::uint64_t engineNetworkId);
         std::size_t DestroyAll(std::optional<MafiaNet::VirtualWorldId> virtualWorld);
-        static std::vector<Shared::Entities::SiegeEngineEntity *> Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld);
-        static Shared::Entities::SiegeEngineEntity *Find(std::uint64_t networkId);
+        static std::vector<std::uint64_t> Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld);
+        static std::uint64_t Find(std::uint64_t networkId);
 
         /** Starts the reload cycle of an unloaded engine, taking one shot from its ammunition. */
         SiegeResult Load(Shared::Entities::SiegeEngineEntity &engine);
@@ -95,11 +98,11 @@ namespace KCDC::Features::Siege {
          */
         void SetMaxHealth(Shared::Entities::SiegeEngineEntity &engine, float maxHealth);
 
-        /** Sets what is left of it; 0 wrecks it, raising `siegeEngineWreck` with nobody to blame. Ignored for an unharmable engine. */
-        void SetHealth(Shared::Entities::SiegeEngineEntity &engine, float health);
+        /** Sets what is left of it; 0 wrecks it, raising `siegeEngineWreck` with nobody to blame. Ignored for an unharmable engine. Call with no handle held: the event is raised after the engine is let go. */
+        void SetHealth(std::uint64_t engineNetworkId, float health);
 
-        /** Takes `amount` off a harmable engine, wrecking it at 0. Raises `siegeEngineDamage`, then `siegeEngineWreck`. */
-        void Damage(Shared::Entities::SiegeEngineEntity &engine, float amount, std::uint64_t attackerNetworkId);
+        /** Takes `amount` off a harmable engine, wrecking it at 0. Raises `siegeEngineDamage`, then `siegeEngineWreck`. Call with no handle held. */
+        void Damage(std::uint64_t engineNetworkId, float amount, std::uint64_t attackerNetworkId);
 
         /** Makes a wrecked or damaged engine whole and idle again. */
         void Repair(Shared::Entities::SiegeEngineEntity &engine);
@@ -114,9 +117,10 @@ namespace KCDC::Features::Siege {
          * Puts a player in the engine's place, or takes whoever is there out
          * of it with 0. A player holds one place at a time, so they leave any
          * other engine or winch first. False for a player who is not
-         * connected.
+         * connected, or an engine that is gone. Call with no handle held:
+         * leaving the other places walks every engine.
          */
-        bool SetOperator(Shared::Entities::SiegeEngineEntity &engine, std::uint64_t playerNetworkId);
+        bool SetOperator(std::uint64_t engineNetworkId, std::uint64_t playerNetworkId);
 
       private:
         struct Tuning {
@@ -178,13 +182,13 @@ namespace KCDC::Features::Siege {
         /** How high a trebuchet's frame stands over its base, in metres: a blast is measured to the nearer of the two. */
         static constexpr float kFrameHeight = 3.0F;
 
-        void OnImpactReport(const Shared::RPC::SiegeImpactReport &report, MafiaNet::Packet *packet);
+        void OnImpactReport(const Shared::RPC::SiegeImpactReport &report, const Framework::Networking::Sender &sender);
 
         /** A player asked something of an engine: checked, offered to scripts, then done. */
-        void OnUse(const Shared::RPC::SiegeUse &use, MafiaNet::Packet *packet);
+        void OnUse(const Shared::RPC::SiegeUse &use, const Framework::Networking::Sender &sender);
 
         /** The operator's look: laid on when the engine can reach it, else as near as it can along the look. */
-        void OnAim(const Shared::RPC::SiegeAim &aim, MafiaNet::Packet *packet);
+        void OnAim(const Shared::RPC::SiegeAim &aim, const Framework::Networking::Sender &sender);
 
         /** Settles a step that has run its course, starting the next one of a load. */
         void Advance(Shared::Entities::SiegeEngineEntity &engine, std::uint64_t now);
@@ -192,31 +196,32 @@ namespace KCDC::Features::Siege {
         /** Holds a winding short of hands at the winches, and lets it go on once they are there. */
         void HoldForCrew(Shared::Entities::SiegeEngineEntity &engine, std::uint64_t now);
 
-        /** Lets go of an operator or crewman who has disconnected or walked away. */
-        void CheckPlaces(Shared::Entities::SiegeEngineEntity &engine);
+        /** Lets go of an operator or crewman who has disconnected or walked away. Takes the engine, then each player, one at a time: call with no handle held. */
+        void CheckPlaces(std::uint64_t engineNetworkId);
 
         /**
          * Plays each crewman's pull for as long as the arm is being winched
          * down, and takes it off him when it stops or he leaves; only ever
-         * the pull this service put on him.
+         * the pull this service put on him. Call with no handle held.
          */
-        void SyncCrewAnimations(Shared::Entities::SiegeEngineEntity &engine);
+        void SyncCrewAnimations(std::uint64_t engineNetworkId);
 
-        /** Ends the pull this service put on a player, if it is still what they play. */
+        /** Ends the pull this service put on a player, if it is still what they play. Call with no handle held. */
         void StopPull(std::uint64_t playerNetworkId);
 
-        /** Takes a player out of every place they hold on any engine. */
+        /** Takes a player out of every place they hold on any engine. Walks every engine: call with no handle held. */
         void LeaveAllPlaces(std::uint64_t playerNetworkId);
 
         /** Takes a player out of every place they hold on this engine, holding its winding when that cost it a crewman. */
         void LeavePlaces(Shared::Entities::SiegeEngineEntity &engine, std::uint64_t playerNetworkId);
 
-        void Wreck(Shared::Entities::SiegeEngineEntity &engine, std::uint64_t attackerNetworkId);
+        /** Wrecks the engine; the caller raises `siegeEngineWreck` once it has let the engine go. */
+        void Wreck(Shared::Entities::SiegeEngineEntity &engine);
 
         void Launch(Shot &shot, std::uint64_t now);
         void Land(const Shot &shot, const glm::vec3 &point);
 
-        /** Harms the engines within a blast. True when it reached any. */
+        /** Harms the engines within a blast. True when it reached any. Call with no handle held. */
         bool HarmEngines(const Shot &shot, const glm::vec3 &point);
 
         /** The connected player best placed to trace the shot: the attacker when near enough, else whoever is nearest the target. */

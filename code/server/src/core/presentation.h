@@ -62,11 +62,11 @@ namespace KCDC::Core {
             Deferred,
         };
 
-        void QueueDoor(const KCDC::Shared::RPC::DoorInteraction &report, MafiaNet::Packet *packet);
-        void QueueAttack(const KCDC::Shared::RPC::CombatAttack &attack, MafiaNet::Packet *packet);
-        void QueueLedgeGrab(const KCDC::Shared::RPC::PlayerLedgeGrab &grab, MafiaNet::Packet *packet);
-        void QueueReaction(const KCDC::Shared::RPC::CombatReaction &reaction, MafiaNet::Packet *packet);
-        void Queue(QueuedPresentation &&presentation, MafiaNet::Packet *packet);
+        void QueueDoor(const KCDC::Shared::RPC::DoorInteraction &report, MafiaNet::PeerGuid sender);
+        void QueueAttack(const KCDC::Shared::RPC::CombatAttack &attack, MafiaNet::PeerGuid sender);
+        void QueueLedgeGrab(const KCDC::Shared::RPC::PlayerLedgeGrab &grab, MafiaNet::PeerGuid sender);
+        void QueueReaction(const KCDC::Shared::RPC::CombatReaction &reaction, MafiaNet::PeerGuid sender);
+        void Queue(QueuedPresentation &&presentation, MafiaNet::PeerGuid sender);
         void Ingest(QueuedPresentation &&presentation);
         PresentationDisposition Process(std::uint64_t actorNetworkId, SenderPresentations &sender, std::uint64_t sequence, PendingPresentation &presentation, std::uint64_t now);
 

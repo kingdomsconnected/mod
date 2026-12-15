@@ -4,6 +4,7 @@
 #include "shared/features/player/player_rock_throw_history.h"
 
 #include <mafianet/types.h>
+#include <networking/sender.h>
 #include <unordered_map>
 
 namespace KCDC::Features::Player {
@@ -15,7 +16,7 @@ namespace KCDC::Features::Player {
         void Update();
 
       private:
-        void OnLaunched(const KCDC::Shared::RPC::RockLaunched &message, MafiaNet::Packet *packet);
+        void OnLaunched(const KCDC::Shared::RPC::RockLaunched &message, const Framework::Networking::Sender &sender);
 
         // Per thrower body; Update drops a body once it is gone, which
         // covers disconnection.

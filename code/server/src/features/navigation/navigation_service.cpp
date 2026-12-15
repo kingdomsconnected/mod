@@ -1,4 +1,5 @@
 #include "navigation_service.h"
+#include "core/tick_rpc.h"
 #include "navmesh_discovery.h"
 
 
@@ -23,13 +24,21 @@ namespace KCDC::Features::Navigation {
         return Navmesh::ReadPak(path, base, overlays, error);
     }
 
-    void NavigationService::Install(const std::string &level, const std::string &source, fu2::function<const KCDC::Shared::Entities::DoorEntity *(std::uint64_t) const> findDoor) {
+    void NavigationService::Install(const std::string &level, const std::string &source, fu2::function<std::uint64_t(std::uint64_t) const> findDoor) {
         _findDoor      = std::move(findDoor);
         _unlockedDoors = [this](const EntityLink &link) {
-            return MayCross(DoorPolicy::Unlocked, link, link.kind == TileCodec::kDoorLinkKind ? _findDoor(link.entityGuid) : nullptr);
+            if (link.kind != TileCodec::kDoorLinkKind) {
+                return true;
+            }
+            const auto door = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::DoorEntity>(_findDoor(link.entityGuid));
+            return MayCross(DoorPolicy::Unlocked, link, door ? &*door : nullptr);
         };
         _openDoors = [this](const EntityLink &link) {
-            return MayCross(DoorPolicy::Open, link, link.kind == TileCodec::kDoorLinkKind ? _findDoor(link.entityGuid) : nullptr);
+            if (link.kind != TileCodec::kDoorLinkKind) {
+                return true;
+            }
+            const auto door = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::DoorEntity>(_findDoor(link.entityGuid));
+            return MayCross(DoorPolicy::Open, link, door ? &*door : nullptr);
         };
         _noDoors = [](const EntityLink &link) {
             return MayCross(DoorPolicy::None, link, nullptr);

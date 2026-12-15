@@ -51,19 +51,19 @@ namespace KCDC::Features::SmartObject {
         /**
          * Places a smart object in one virtual world, under GUIDs every
          * client builds its parts by. The caller (a script, a world resource)
-         * owns it. Null, with `error` saying why, for an unknown blueprint or
+         * owns it. Its network id, or 0 with `error` saying why, for an unknown blueprint or
          * a transform that is not finite.
          */
-        Shared::Entities::SmartObjectEntity *Spawn(const Shared::Game::SmartObjectDefinition &definition, MafiaNet::VirtualWorldId virtualWorld, std::string &error);
+        std::uint64_t Spawn(const Shared::Game::SmartObjectDefinition &definition, MafiaNet::VirtualWorldId virtualWorld, std::string &error);
 
-        /** Takes a placed smart object down everywhere. */
+        /** Takes a placed smart object down everywhere. Asks the world for no handle, so the caller passes the object it holds. */
         void Despawn(Shared::Entities::SmartObjectEntity &object);
 
         /** What a placed object was placed as, in the form `Spawn` takes it; null for one that has gone. */
         const Shared::Game::SmartObjectDefinition *DefinitionOf(const Shared::Entities::SmartObjectEntity &object) const;
 
-        /** Every placed smart object, in one virtual world or in all of them. */
-        std::vector<Shared::Entities::SmartObjectEntity *> Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) const;
+        /** The network id of every placed smart object, in one virtual world or in all of them. Takes no handle. */
+        std::vector<std::uint64_t> Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) const;
 
         /** Every station players in `virtualWorld` can use: the level's own not taken out of it, and the placed ones there. */
         std::vector<Station> Stations(MafiaNet::VirtualWorldId virtualWorld) const;

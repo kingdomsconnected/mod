@@ -6,6 +6,7 @@
 #include "shared/features/door/door_definition.h"
 #include "shared/features/door/door_rpc.h"
 #include "shared/features/player/player_entity.h"
+#include "test_world.h"
 
 #include <core_modules.h>
 #include <filesystem>
@@ -63,7 +64,7 @@ int RunDoorApiSuite() {
 
         auto &doors = server.GetDoors();
         auto &gates = server.GetGates();
-        if (doors.Find(kDoorGuid, MafiaNet::VIRTUAL_WORLD_GLOBAL) == nullptr || gates.Collect(MafiaNet::VIRTUAL_WORLD_GLOBAL).empty()) {
+        if (doors.Find(kDoorGuid, MafiaNet::VIRTUAL_WORLD_GLOBAL) == 0 || gates.Collect(MafiaNet::VIRTUAL_WORLD_GLOBAL).empty()) {
             throw std::runtime_error("the level's doors and gates are built in the global world at boot");
         }
 
@@ -76,33 +77,32 @@ int RunDoorApiSuite() {
         if (!server.GetScriptingModule()->GetEngine()->ExecuteResourceFile("doors", "resources/doors/ask.js")) {
             throw std::runtime_error("Door API assertion failed: " + server.GetScriptingModule()->GetEngine()->GetLastError());
         }
-        auto *door = doors.Find(kDoorGuid, 5);
-        if (door == nullptr || gates.Collect(5).size() != 1) {
+        const std::uint64_t doorId = doors.Find(kDoorGuid, 5);
+        if (doorId == 0 || gates.Collect(5).size() != 1) {
             throw std::runtime_error("the world 5 copies are indexed");
         }
-        const std::uint64_t doorId = door->GetNetworkID();
-        const std::uint64_t gateId = gates.Collect(5).front()->GetNetworkID();
+        const std::uint64_t gateId = gates.Collect(5).front();
 
         // Stopping the resource destroys them; the services must not hand them out again.
         if (!server.GetScriptingModule()->GetResourceManager()->StopResource("doors")) {
             throw std::runtime_error("resource teardown fixture failed");
         }
         auto *replication = Framework::CoreModules::GetReplication();
-        if (replication->GetEntityByNetworkID(doorId) != nullptr || replication->GetEntityByNetworkID(gateId) != nullptr) {
+        if (replication->GetWorld().Exists(doorId) || replication->GetWorld().Exists(gateId)) {
             throw std::runtime_error("the stopped resource destroyed the copies it owned");
         }
-        if (doors.Find(kDoorGuid, 5) != nullptr || !doors.Collect(5).empty() || !gates.Collect(5).empty()) {
+        if (doors.Find(kDoorGuid, 5) != 0 || !doors.Collect(5).empty() || !gates.Collect(5).empty()) {
             throw std::runtime_error("a destroyed copy is still indexed");
         }
         gates.Update();
-        if (doors.Find(kDoorGuid, MafiaNet::VIRTUAL_WORLD_GLOBAL) == nullptr || gates.Collect(MafiaNet::VIRTUAL_WORLD_GLOBAL).empty()) {
+        if (doors.Find(kDoorGuid, MafiaNet::VIRTUAL_WORLD_GLOBAL) == 0 || gates.Collect(MafiaNet::VIRTUAL_WORLD_GLOBAL).empty()) {
             throw std::runtime_error("the global copies outlive the resource");
         }
 
         // Asked for again, each is built anew.
-        auto *rebuiltDoor = doors.Resolve(kDoorGuid, 5);
-        auto *rebuiltGate = gates.Resolve(kGateGuid, 5);
-        if (rebuiltDoor == nullptr || rebuiltGate == nullptr || rebuiltDoor->GetNetworkID() == doorId || rebuiltGate->GetNetworkID() == gateId || doors.Find(kDoorGuid, 5) != rebuiltDoor || gates.Collect(5).size() != 1) {
+        const std::uint64_t rebuiltDoor = doors.Resolve(kDoorGuid, 5);
+        const std::uint64_t rebuiltGate = gates.Resolve(kGateGuid, 5);
+        if (rebuiltDoor == 0 || rebuiltGate == 0 || rebuiltDoor == doorId || rebuiltGate == gateId || doors.Find(kDoorGuid, 5) != rebuiltDoor || gates.Collect(5).size() != 1) {
             throw std::runtime_error("a destroyed copy is built anew when asked for");
         }
 
@@ -114,23 +114,23 @@ int RunDoorApiSuite() {
             definition.position = position;
             definition.name     = name;
             std::string error;
-            auto *hung = doors.Spawn(definition, MafiaNet::VIRTUAL_WORLD_GLOBAL, error);
-            if (hung == nullptr) {
+            const std::uint64_t hung = doors.Spawn(definition, MafiaNet::VIRTUAL_WORLD_GLOBAL, error);
+            if (hung == 0) {
                 throw std::runtime_error("hanging a door: " + error);
             }
-            return hung->GetNetworkID();
+            return hung;
         };
         const std::uint64_t doomedId  = hang("doomed", glm::vec3(100.0F, 100.0F, 50.0F));
         const std::uint64_t keptId    = hang("kept", glm::vec3(120.0F, 100.0F, 50.0F));
         const std::uint64_t refusedId = hang("refused", glm::vec3(140.0F, 100.0F, 50.0F));
         const std::uint64_t barredId  = hang("barred", glm::vec3(160.0F, 100.0F, 50.0F));
-        auto *actor                   = replication->CreateEntity<KCDC::Shared::Entities::HumanEntity>();
+        auto *actor                   = KCDC::Tests::TestWorld::Make<KCDC::Shared::Entities::HumanEntity>(replication);
         if (actor == nullptr) {
             throw std::runtime_error("the acting body could not be created");
         }
         actor->SetVirtualWorld(1);
         const auto work = [&](std::uint64_t doorId, const glm::vec3 &at) {
-            auto *door = replication->GetEntity<KCDC::Shared::Entities::DoorEntity>(doorId);
+            auto *door = KCDC::Tests::TestWorld::Find<KCDC::Shared::Entities::DoorEntity>(replication, doorId);
             KCDC::Shared::RPC::DoorInteraction interaction;
             interaction.levelHash = KCDC::Shared::RPC::DoorLevelHash("kutnohorsko");
             interaction.doorGuid  = door->doorGuid;
@@ -139,21 +139,21 @@ int RunDoorApiSuite() {
             interaction.locked    = door->locked;
             interaction.fromFront = true;
             actor->position       = at + glm::vec3(1.0F, 0.0F, 0.0F);
-            doors.ProcessInteraction(interaction, *actor);
+            doors.ProcessInteraction(interaction, actor->GetNetworkID());
         };
         work(doomedId, glm::vec3(100.0F, 100.0F, 50.0F));
-        if (replication->GetEntityByNetworkID(doomedId) != nullptr) {
+        if (replication->GetWorld().Exists(doomedId)) {
             throw std::runtime_error("the handler destroyed the door the report was about");
         }
         work(keptId, glm::vec3(120.0F, 100.0F, 50.0F));
-        auto *kept = replication->GetEntity<KCDC::Shared::Entities::DoorEntity>(keptId);
+        auto *kept = KCDC::Tests::TestWorld::Find<KCDC::Shared::Entities::DoorEntity>(replication, keptId);
         if (kept == nullptr || !kept->open) {
             throw std::runtime_error("a body in world 1 opens a door hung in the global world");
         }
         // Refused, the door stays shut, and its state goes back out so the reporter's client puts its own door back.
-        const std::uint32_t refusedToken = replication->GetEntity<KCDC::Shared::Entities::DoorEntity>(refusedId)->stateToken;
+        const std::uint32_t refusedToken = KCDC::Tests::TestWorld::Find<KCDC::Shared::Entities::DoorEntity>(replication, refusedId)->stateToken;
         work(refusedId, glm::vec3(140.0F, 100.0F, 50.0F));
-        auto *refused = replication->GetEntity<KCDC::Shared::Entities::DoorEntity>(refusedId);
+        auto *refused = KCDC::Tests::TestWorld::Find<KCDC::Shared::Entities::DoorEntity>(replication, refusedId);
         if (refused == nullptr || refused->open || !refused->changedByServer || refused->stateToken == refusedToken) {
             throw std::runtime_error("a doorInteract handler returning false keeps the door shut and corrects the reporter");
         }
@@ -172,7 +172,7 @@ int RunDoorApiSuite() {
         if (!server.GetScriptingModule()->GetEngine()->ExecuteResourceFile("interact", "resources/interact/bar.js")) {
             throw std::runtime_error("Door API assertion failed: " + server.GetScriptingModule()->GetEngine()->GetLastError());
         }
-        auto *barred = replication->GetEntity<KCDC::Shared::Entities::DoorEntity>(barredId);
+        auto *barred = KCDC::Tests::TestWorld::Find<KCDC::Shared::Entities::DoorEntity>(replication, barredId);
         if (barred == nullptr || barred->usable) {
             throw std::runtime_error("door.usable reaches the replicated door");
         }
@@ -185,7 +185,7 @@ int RunDoorApiSuite() {
         if (!barred->open) {
             throw std::runtime_error("a door made usable again opens");
         }
-        replication->DestroyEntity(actor);
+        KCDC::Tests::TestWorld::Destroy(replication, actor);
 
         server.Shutdown();
         initialized = false;

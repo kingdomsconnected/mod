@@ -9,6 +9,7 @@
 
 #include <mafianet/virtual_world.h>
 #include <mafianet/types.h>
+#include <networking/sender.h>
 
 #include <glm/gtc/quaternion.hpp>
 #include <glm/vec3.hpp>
@@ -80,8 +81,12 @@ namespace KCDC::Features::Door {
          * re-sent so the reporter's client puts its own door back the way the
          * server has it. One that changes nothing is re-sent the same way but
          * still relayed, so viewers watch the body that worked the door.
+         *
+         * Call with no entity handle held: the actor and the door are taken
+         * here, let go while `doorInteract` handlers run, and let go again
+         * before the relay asks for the actor's streaming peers.
          */
-        void ProcessInteraction(const KCDC::Shared::RPC::DoorInteraction &interaction, KCDC::Shared::Entities::HumanEntity &actor);
+        void ProcessInteraction(const KCDC::Shared::RPC::DoorInteraction &interaction, std::uint64_t actorNetworkId);
         void OnPlayerDisconnect(MafiaNet::PeerGuid guid);
 
         /**
@@ -108,7 +113,11 @@ namespace KCDC::Features::Door {
          */
         void SetUsable(KCDC::Shared::Entities::DoorEntity &door, bool usable);
 
-        /** Navigation reads this world without creating replicas during path searches. */
+        /**
+         * Navigation reads this world without creating replicas during path
+         * searches. Both take a handle on the door: call with none held.
+         * PreparePassage may also build the door's copy in that world.
+         */
         bool CanNavigate(std::uint64_t guid, MafiaNet::VirtualWorldId world) const;
         Shared::Game::DoorPassage PreparePassage(std::uint64_t guid, MafiaNet::VirtualWorldId world, const glm::vec3 &position, MafiaNet::Time now);
 
@@ -127,27 +136,29 @@ namespace KCDC::Features::Door {
          */
         bool QueryNearest(KCDC::Shared::Entities::HumanEntity &caller, NearestDoorHandler handler);
 
-        /** The replicated door for one level GUID in one virtual world, or null. */
-        KCDC::Shared::Entities::DoorEntity *Find(std::uint64_t doorGuid, MafiaNet::VirtualWorldId virtualWorld) const;
+        /** The network id of the replicated door for one level GUID in one virtual world, or 0. */
+        std::uint64_t Find(std::uint64_t doorGuid, MafiaNet::VirtualWorldId virtualWorld) const;
 
         /**
          * As Find, but a door the level places is built on first ask in a
          * virtual world other than the global one, where every door already
-         * exists from boot. Null only for a GUID the level does not place.
+         * exists from boot. 0 only for a GUID the level does not place.
+         * Building a copy creates an entity: call with no handle held.
          */
-        KCDC::Shared::Entities::DoorEntity *Resolve(std::uint64_t doorGuid, MafiaNet::VirtualWorldId virtualWorld);
+        std::uint64_t Resolve(std::uint64_t doorGuid, MafiaNet::VirtualWorldId virtualWorld);
 
-        /** Every door this server knows, in one virtual world or in all of them. */
-        std::vector<KCDC::Shared::Entities::DoorEntity *> Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) const;
+        /** The network ids of every door this server knows, in one virtual world or in all of them. */
+        std::vector<std::uint64_t> Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) const;
 
         /**
          * Hangs a door in one virtual world, closed, under a GUID every client
-         * builds it by. The caller (a script, a world resource) owns it: it
-         * goes with `Despawn`, or with the resource that made it. Null, with
+         * builds it by, and returns its network id. The caller (a script, a
+         * world resource) owns it: it goes with `Despawn`, or with the
+         * resource that made it. Call with no handle held. 0, with
          * `error` saying why, for an unknown model, a transform that is not
          * finite, or a key that is not an item class.
          */
-        KCDC::Shared::Entities::DoorEntity *Spawn(const KCDC::Shared::Game::DoorDefinition &definition, MafiaNet::VirtualWorldId virtualWorld, std::string &error);
+        std::uint64_t Spawn(const KCDC::Shared::Game::DoorDefinition &definition, MafiaNet::VirtualWorldId virtualWorld, std::string &error);
 
         /** Takes a hung door down everywhere. Does nothing to one the level places; `Remove` takes those out. */
         void Despawn(KCDC::Shared::Entities::DoorEntity &door);
@@ -197,7 +208,6 @@ namespace KCDC::Features::Door {
         };
 
         struct DoorRecord {
-            KCDC::Shared::Entities::DoorEntity *entity         = nullptr;
             std::uint64_t networkId                            = 0;
             const KCDC::Shared::Game::DoorPlacement *placement = nullptr; // never null once indexed
             bool lockedByServer                                = false;
@@ -210,7 +220,8 @@ namespace KCDC::Features::Door {
          * destroys it when it stops (Resource::DestroyOwnedEntities) while the
          * record stays. NetworkIDs are never reused: an id that no longer
          * resolves is that copy gone, and its record is read as absent until
-         * the door is asked for again and built anew.
+         * the door is asked for again and built anew. Reads the world's table
+         * of ids only, so it is allowed with a handle held.
          */
         static bool IsLive(const DoorRecord &record);
 
@@ -230,7 +241,7 @@ namespace KCDC::Features::Door {
         };
 
         /** Creates one door in one virtual world, in the state the level builds it in, or as `spawned` hangs it. */
-        KCDC::Shared::Entities::DoorEntity *Materialize(const KCDC::Shared::Game::DoorPlacement &placement, MafiaNet::VirtualWorldId virtualWorld, const KCDC::Shared::Entities::SpawnedDoor *spawned = nullptr);
+        std::uint64_t Materialize(const KCDC::Shared::Game::DoorPlacement &placement, MafiaNet::VirtualWorldId virtualWorld, const KCDC::Shared::Entities::SpawnedDoor *spawned = nullptr);
 
         /**
          * Takes down every copy a level edit has taken out, and builds again
@@ -247,13 +258,14 @@ namespace KCDC::Features::Door {
 
         /** Re-sends a door's state unchanged, so every client puts it back the way the server has it. */
         static void Correct(KCDC::Shared::Entities::DoorEntity &door);
-        void QueueNearestAnswer(const KCDC::Shared::RPC::DoorNearestAnswer &answer, MafiaNet::Packet *packet);
+        void QueueNearestAnswer(const KCDC::Shared::RPC::DoorNearestAnswer &answer, const Framework::Networking::Sender &sender);
         void ResolveNearestAnswer(const KCDC::Shared::RPC::DoorNearestAnswer &answer, MafiaNet::PeerGuid sender);
 
         /** Settles one outstanding query and drops it, so its handler cannot run twice. */
         void SettleNearest(std::uint64_t requestId, const NearestDoor &answer);
 
-        std::size_t RelayInteraction(KCDC::Shared::RPC::DoorInteraction &interaction, KCDC::Shared::Entities::HumanEntity &actor) const;
+        /** Sends an accepted interaction to the actor's watchers. Asks for its streaming peers: call with no handle held. */
+        std::size_t RelayInteraction(KCDC::Shared::RPC::DoorInteraction &interaction, std::uint64_t actorNetworkId, MafiaNet::PeerGuid actorOwner) const;
 
         std::unordered_map<DoorKey, DoorRecord, DoorKeyHash> _index;
 

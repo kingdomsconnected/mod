@@ -1,8 +1,10 @@
 #include "features/player/player_combat_module.h"
 
+#include "core/tick_rpc.h"
 #include "features/npc/npc_verbs.h"
 #include "features/player/player_combat_blow.h"
 #include "features/player/player_combatant.h"
+#include "features/player/player_roster.h"
 #include "features/player/player_scripting.h"
 #include "shared/features/npc/npc_entity.h"
 #include "shared/features/npc/npc_rpc.h"
@@ -31,8 +33,9 @@ namespace KCDC::Features::Player {
             return source == KCDC::Shared::RPC::CombatHitSource::Missile ? "missile" : "melee";
         }
 
+        // Asks for both bodies' streaming peers, which takes a handle on each: call with no handle held.
         template <typename T>
-        void SendToPair(T message, Framework::Networking::Replication::NetworkEntity &first, Framework::Networking::Replication::NetworkEntity &second) {
+        void SendToPair(T message, std::uint64_t firstId, MafiaNet::PeerGuid firstOwner, std::uint64_t secondId, MafiaNet::PeerGuid secondOwner) {
             auto *net         = Framework::CoreModules::GetNetworkPeer();
             auto *replication = Framework::CoreModules::GetReplication();
             if (net == nullptr || replication == nullptr) {
@@ -46,10 +49,21 @@ namespace KCDC::Features::Player {
                 sent.push_back(peer);
                 net->SendRPC(message, MafiaNet::ToGuid(peer), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered, Framework::Networking::Channel::Presentation);
             };
-            send(first.ownerGUID);
-            send(second.ownerGUID);
-            replication->ForEachStreamingPeer(&first, send);
-            replication->ForEachStreamingPeer(&second, send);
+            send(firstOwner);
+            send(secondOwner);
+            for (const MafiaNet::PeerGuid peer : replication->StreamingPeers(firstId)) {
+                send(peer);
+            }
+            for (const MafiaNet::PeerGuid peer : replication->StreamingPeers(secondId)) {
+                send(peer);
+            }
+        }
+
+        /** Whether an NPC attacker is still swinging in the order a report names. */
+        bool NpcAttacking(const Combatant &attacker, const KCDC::Shared::RPC::CombatHitReport &report) {
+            const auto *npc = attacker.npc;
+            return npc->alive && npc->spawnEpoch == report.attackerIncarnation && npc->intentRevision == report.attackerRevision && npc->intent.kind == KCDC::Shared::Game::NpcIntentKind::Attack && npc->ownerGUID != MafiaNet::UNASSIGNED_PEER_GUID
+                   && !KCDC::Shared::Game::HasFlag(npc->flags, KCDC::Shared::Game::NpcFlags::Frozen);
         }
     } // namespace
 
@@ -60,56 +74,64 @@ namespace KCDC::Features::Player {
             Framework::Logging::GetLogger(kLogger)->error("Combat referee installation has no network peer");
             return;
         }
-        net->RegisterRPC<KCDC::Shared::RPC::NpcCombatReaction>([this](const KCDC::Shared::RPC::NpcCombatReaction &message, MafiaNet::Packet *packet) {
-            OnNpcReaction(message.reaction, packet);
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::NpcCombatReaction>([this](const KCDC::Shared::RPC::NpcCombatReaction &message, Framework::Networking::Sender sender) {
+            OnNpcReaction(message.reaction, sender);
         });
-        net->RegisterRPC<KCDC::Shared::RPC::CombatHitReport>([this](const KCDC::Shared::RPC::CombatHitReport &report, MafiaNet::Packet *packet) {
-            OnHitReport(report, packet);
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::CombatHitReport>([this](const KCDC::Shared::RPC::CombatHitReport &report, Framework::Networking::Sender sender) {
+            OnHitReport(report, sender);
         });
-        net->RegisterRPC<KCDC::Shared::RPC::CombatClaimAnswer>([this](const KCDC::Shared::RPC::CombatClaimAnswer &answer, MafiaNet::Packet *packet) {
-            auto *replication = Framework::CoreModules::GetReplication();
-            auto *sender      = packet != nullptr && replication != nullptr ? replication->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(MafiaNet::ToPeerGuid(packet->guid)) : nullptr;
-            if (sender != nullptr && answer.IsSane() && _answers.size() < 512) {
-                _answers.emplace_back(answer, sender->GetNetworkID());
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::CombatClaimAnswer>([this](const KCDC::Shared::RPC::CombatClaimAnswer &answer, Framework::Networking::Sender sender) {
+            const std::uint64_t senderId = Players::Find(sender.Avatar());
+            if (senderId != 0 && answer.IsSane() && _answers.size() < 512) {
+                _answers.emplace_back(answer, senderId);
             }
         });
     }
 
-    void Combat::OnNpcReaction(const KCDC::Shared::RPC::CombatReaction &reaction, MafiaNet::Packet *packet) {
+    void Combat::OnNpcReaction(const KCDC::Shared::RPC::CombatReaction &reaction, const Framework::Networking::Sender &sender) {
         auto *replication = Framework::CoreModules::GetReplication();
-        auto *npc         = replication != nullptr ? replication->GetEntity<KCDC::Shared::Entities::NpcEntity>(reaction.actorNetworkId) : nullptr;
-        // Only the NPC's simulator speaks for it, and only for its current life and order.
-        if (packet == nullptr || npc == nullptr || !reaction.IsSane() || !npc->alive || npc->ownerGUID != MafiaNet::ToPeerGuid(packet->guid) || npc->spawnEpoch != reaction.incarnation || npc->stateEpoch != reaction.epoch || npc->intentRevision != reaction.combatRevision) {
+        if (replication == nullptr || !replication->GetWorld().Is<KCDC::Shared::Entities::NpcEntity>(reaction.actorNetworkId)) {
             return;
         }
-        if (KCDC::Shared::Game::HasFlag(npc->flags, KCDC::Shared::Game::NpcFlags::Frozen)) {
-            return;
+        std::uint64_t npcId         = 0;
+        MafiaNet::PeerGuid npcOwner = MafiaNet::UNASSIGNED_PEER_GUID;
+        {
+            auto [actor, other] = Combatant::FindPair(reaction.actorNetworkId, reaction.opponentNetworkId);
+            auto *npc           = actor.npc;
+            // Only the NPC's simulator speaks for it, and only for its current life and order.
+            if (npc == nullptr || !reaction.IsSane() || !npc->alive || npc->ownerGUID != sender.Guid() || npc->spawnEpoch != reaction.incarnation || npc->stateEpoch != reaction.epoch || npc->intentRevision != reaction.combatRevision) {
+                return;
+            }
+            if (KCDC::Shared::Game::HasFlag(npc->flags, KCDC::Shared::Game::NpcFlags::Frozen)) {
+                return;
+            }
+            // A swing is admitted only at the opponent the server ordered.
+            const bool swing = reaction.kind == KCDC::Shared::RPC::CombatReaction::Attack || reaction.kind == KCDC::Shared::RPC::CombatReaction::Riposte || reaction.kind == KCDC::Shared::RPC::CombatReaction::SyncPerfectBlock;
+            if (swing && (npc->intent.kind != KCDC::Shared::Game::NpcIntentKind::Attack || npc->intent.targetNetworkId != reaction.opponentNetworkId)) {
+                return;
+            }
+            // The same id twice leaves `other` empty: an NPC is never its own opponent.
+            if (!other || other.entity == npc || !MafiaNet::VirtualWorldsCanSee(other.entity->GetVirtualWorld(), npc->GetVirtualWorld())) {
+                return;
+            }
+            auto &context = _npcSwingContexts[npc->GetNetworkID()];
+            if (context.incarnation != npc->spawnEpoch || context.revision != npc->intentRevision) {
+                _ledgers.erase(npc->GetNetworkID());
+                context = {npc->spawnEpoch, npc->intentRevision, 0};
+            }
+            if (reaction.presentationSequence <= context.sequence) {
+                return;
+            }
+            context.sequence = reaction.presentationSequence;
+            npcId            = npc->GetNetworkID();
+            npcOwner         = npc->ownerGUID;
         }
-        // A swing is admitted only at the opponent the server ordered.
-        const bool swing = reaction.kind == KCDC::Shared::RPC::CombatReaction::Attack || reaction.kind == KCDC::Shared::RPC::CombatReaction::Riposte || reaction.kind == KCDC::Shared::RPC::CombatReaction::SyncPerfectBlock;
-        if (swing && (npc->intent.kind != KCDC::Shared::Game::NpcIntentKind::Attack || npc->intent.targetNetworkId != reaction.opponentNetworkId)) {
-            return;
-        }
-        const Combatant other = Combatant::Find(reaction.opponentNetworkId);
-        if (!other || other.entity == npc || !MafiaNet::VirtualWorldsCanSee(other.entity->GetVirtualWorld(), npc->GetVirtualWorld())) {
-            return;
-        }
-        auto &context = _npcSwingContexts[npc->GetNetworkID()];
-        if (context.incarnation != npc->spawnEpoch || context.revision != npc->intentRevision) {
-            _ledgers.erase(npc->GetNetworkID());
-            context = {npc->spawnEpoch, npc->intentRevision, 0};
-        }
-        if (reaction.presentationSequence <= context.sequence) {
-            return;
-        }
-        context.sequence = reaction.presentationSequence;
-        RelayReaction(reaction, *npc);
+        RelayReaction(reaction, npcId, npcOwner);
     }
 
     bool Combat::ProcessNpcReport(const KCDC::Shared::RPC::CombatReportQueue::Entry &entry) {
-        const auto &report       = entry.report;
-        const Combatant attacker = Combatant::Find(report.attackerNetworkId);
-        const Combatant victim   = Combatant::Find(entry.sender);
+        const auto &report      = entry.report;
+        auto [attacker, victim] = Combatant::FindPair(report.attackerNetworkId, entry.sender);
         if (!attacker || !victim || attacker.entity == victim.entity || !MafiaNet::VirtualWorldsCanSee(attacker.entity->GetVirtualWorld(), victim.entity->GetVirtualWorld()) || report.IsClaim()) {
             return true;
         }
@@ -122,15 +144,10 @@ namespace KCDC::Features::Player {
         if (victim.npc != nullptr ? (!victim.npc->alive || victim.npc->intentRevision != report.reporterRevision || victim.npc->ownerGUID == MafiaNet::UNASSIGNED_PEER_GUID) : !victim.CanAct()) {
             return true;
         }
-        const bool missile   = report.Source() == KCDC::Shared::RPC::CombatHitSource::Missile;
-        const auto attacking = [&attacker, &report] {
-            const auto *npc = attacker.npc;
-            return npc->alive && npc->spawnEpoch == report.attackerIncarnation && npc->intentRevision == report.attackerRevision && npc->intent.kind == KCDC::Shared::Game::NpcIntentKind::Attack && npc->ownerGUID != MafiaNet::UNASSIGNED_PEER_GUID
-                   && !KCDC::Shared::Game::HasFlag(npc->flags, KCDC::Shared::Game::NpcFlags::Frozen);
-        };
+        const bool missile = report.Source() == KCDC::Shared::RPC::CombatHitSource::Missile;
         if (attacker.npc != nullptr) {
             // An NPC strikes only the target it was ordered at, in the order that swung.
-            if (!attacking() || attacker.npc->intent.targetNetworkId != entry.sender) {
+            if (!NpcAttacking(attacker, report) || attacker.npc->intent.targetNetworkId != entry.sender) {
                 return true;
             }
             const auto context = _npcSwingContexts.find(attacker.entity->GetNetworkID());
@@ -177,7 +194,11 @@ namespace KCDC::Features::Player {
                 loss = std::max(loss, victim.npc->health);
             }
         }
-        if (victim.human != nullptr) {
+        const std::uint64_t attackerId = attacker.entity->GetNetworkID();
+        const std::uint64_t victimId   = victim.entity->GetNetworkID();
+        const bool victimIsNpc         = victim.npc != nullptr;
+        const bool attackerIsNpc       = attacker.npc != nullptr;
+        if (!victimIsNpc) {
             KCDC::Scripting::Events::PlayerHitProposal proposal;
             proposal.missile      = missile;
             proposal.damage       = loss;
@@ -186,16 +207,21 @@ namespace KCDC::Features::Player {
             proposal.reason       = KCDC::Shared::Game::ToDamageReason(report.reason);
             proposal.flags        = report.flags;
             proposal.bodyPart     = report.hasInputs ? KCDC::Shared::Game::BodyPartOfSubpart(report.hitSubpart) : KCDC::Shared::Game::kNoBodyPart;
-            const auto victimId   = victim.entity->GetNetworkID();
-            const bool allowed    = KCDC::Scripting::Events::PlayerHit(victimId, attacker.entity->GetNetworkID(), proposal);
+            // `playerHit` is synchronous and its handlers may take either body: both are let go first.
+            attacker.Reset();
+            victim.Reset();
+            const bool allowed = KCDC::Scripting::Events::PlayerHit(victimId, attackerId, proposal);
             // A synchronous handler may remove either body or change the NPC's order.
-            if (Combatant::Find(victimId).entity != victim.entity || Combatant::Find(report.attackerNetworkId).entity != attacker.entity) {
+            auto [attackerAgain, victimAgain] = Combatant::FindPair(attackerId, victimId);
+            attacker                          = std::move(attackerAgain);
+            victim                            = std::move(victimAgain);
+            if (!attacker || !victim || (attacker.npc != nullptr) != attackerIsNpc || victim.npc != nullptr) {
                 return true;
             }
             if (!victim.CanAct() || victim.Incarnation() != victimLife || victim.entity->stateEpoch != report.epoch) {
                 return true;
             }
-            if (attacker.npc != nullptr && (!attacking() || attacker.entity->stateEpoch != entry.otherEpoch)) {
+            if (attacker.npc != nullptr && (!NpcAttacking(attacker, report) || attacker.entity->stateEpoch != entry.otherEpoch)) {
                 return true;
             }
             if (WasCancelled(report.attackerNetworkId, victimId, entry.receivedAt)) {
@@ -205,8 +231,8 @@ namespace KCDC::Features::Player {
         }
         KCDC::Shared::RPC::CombatOutcome outcome;
         outcome.sequence          = ++_lastRuling;
-        outcome.attackerNetworkId = attacker.entity->GetNetworkID();
-        outcome.victimNetworkId   = victim.entity->GetNetworkID();
+        outcome.attackerNetworkId = attackerId;
+        outcome.victimNetworkId   = victimId;
         outcome.victimIncarnation = victimLife;
         outcome.victimEpoch       = victim.entity->stateEpoch;
         outcome.attackGeneration  = report.attackGeneration;
@@ -222,12 +248,21 @@ namespace KCDC::Features::Player {
         outcome.impact            = report.impact;
         outcome.ruledAt           = now;
         outcome.reportedAt        = entry.receivedAt;
-        SendToPair(outcome, *attacker.entity, *victim.entity);
-        if (victim.npc != nullptr) {
-            KCDC::Features::Npc::Npcs::Damage(victim.npc, attacker.entity->GetNetworkID(), loss);
+
+        const MafiaNet::PeerGuid attackerOwner = attacker.entity->ownerGUID;
+        const MafiaNet::PeerGuid victimOwner   = victim.entity->ownerGUID;
+        // The ruling goes out with nothing held: it asks for both bodies' streaming peers.
+        attacker.Reset();
+        victim.Reset();
+        SendToPair(outcome, attackerId, attackerOwner, victimId, victimOwner);
+        if (victimIsNpc) {
+            // Npcs::Damage works on the NPC it is handed and asks the world for nothing else.
+            if (auto npc = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::NpcEntity>(victimId)) {
+                KCDC::Features::Npc::Npcs::Damage(&*npc, attackerId, loss);
+            }
         }
         else if (loss > 0.0F) {
-            KCDC::Scripting::Events::PlayerDamaged(victim.entity->GetNetworkID(), attacker.entity->GetNetworkID(), loss, KCDC::Shared::Game::kNoBodyPart, KCDC::Shared::Game::ToDamageReason(report.reason));
+            KCDC::Scripting::Events::PlayerDamaged(victimId, attackerId, loss, KCDC::Shared::Game::kNoBodyPart, KCDC::Shared::Game::ToDamageReason(report.reason));
         }
         return true;
     }
@@ -253,10 +288,23 @@ namespace KCDC::Features::Player {
 
     bool Combat::Cancel(std::uint64_t player, std::uint64_t opponent) {
         auto *replication = Framework::CoreModules::GetReplication();
-        auto *first       = replication != nullptr ? replication->GetEntity<KCDC::Shared::Entities::HumanEntity>(player) : nullptr;
-        auto *second      = replication != nullptr ? replication->GetEntity<KCDC::Shared::Entities::HumanEntity>(opponent) : nullptr;
-        if (first == nullptr || second == nullptr || first == second || first->GetVirtualWorld() != second->GetVirtualWorld()) {
+        if (replication == nullptr || player == opponent) {
             return false;
+        }
+        KCDC::Shared::RPC::CombatCancel message;
+        MafiaNet::PeerGuid firstOwner  = MafiaNet::UNASSIGNED_PEER_GUID;
+        MafiaNet::PeerGuid secondOwner = MafiaNet::UNASSIGNED_PEER_GUID;
+        {
+            auto [first, second] = replication->GetWorld().Read<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::HumanEntity>(player, opponent);
+            if (!first || !second || first->GetVirtualWorld() != second->GetVirtualWorld()) {
+                return false;
+            }
+            message.firstIncarnation  = first->soul.incarnation;
+            message.secondIncarnation = second->soul.incarnation;
+            message.firstEpoch        = first->stateEpoch;
+            message.secondEpoch       = second->stateEpoch;
+            firstOwner                = first->ownerGUID;
+            secondOwner               = second->ownerGUID;
         }
         const auto now                              = MafiaNet::GetTime();
         _cancelledAt[std::minmax(player, opponent)] = now;
@@ -267,15 +315,11 @@ namespace KCDC::Features::Player {
         });
         _ledgers[player].CancelAgainst(opponent);
         _ledgers[opponent].CancelAgainst(player);
-        KCDC::Shared::RPC::CombatCancel message;
-        message.first             = player;
-        message.second            = opponent;
-        message.cancelledAt       = now;
-        message.firstIncarnation  = first->soul.incarnation;
-        message.secondIncarnation = second->soul.incarnation;
-        message.firstEpoch        = first->stateEpoch;
-        message.secondEpoch       = second->stateEpoch;
-        SendToPair(message, *first, *second);
+        message.first       = player;
+        message.second      = opponent;
+        message.cancelledAt = now;
+        // Sent with both bodies let go: it asks for their streaming peers.
+        SendToPair(message, player, firstOwner, opponent, secondOwner);
         KCDC::Scripting::Events::PlayerCombatCancelled(player, opponent);
         return true;
     }
@@ -289,7 +333,7 @@ namespace KCDC::Features::Player {
     // A combat event plays on the attacker's body, so it goes to exactly the
     // peers that have that body: the audience interest, virtual worlds and
     // budgets already chose. The attacker's own machine played it first.
-    std::size_t Combat::Relay(const KCDC::Shared::RPC::CombatAttack &attack, Framework::Networking::Replication::NetworkEntity &actor) {
+    std::size_t Combat::Relay(const KCDC::Shared::RPC::CombatAttack &attack, std::uint64_t actorNetworkId, MafiaNet::PeerGuid actorOwner) {
         auto *net         = Framework::CoreModules::GetNetworkPeer();
         auto *replication = Framework::CoreModules::GetReplication();
         if (net == nullptr || replication == nullptr) {
@@ -297,25 +341,25 @@ namespace KCDC::Features::Player {
         }
 
         KCDC::Shared::RPC::CombatAttack relay = attack;
-        relay.attackerNetworkId               = actor.GetNetworkID();
+        relay.attackerNetworkId               = actorNetworkId;
         relay.relayedAt                       = MafiaNet::GetTime();
         if (attack.phase == KCDC::Shared::RPC::CombatAttack::Commit) {
-            if (OpenSwing(actor.GetNetworkID(), attack.attackGeneration, attack.windowMs)) {
-                _attacks.emplace_back(actor.GetNetworkID(), attack.opponentNetworkId, relay.relayedAt);
+            if (OpenSwing(actorNetworkId, attack.attackGeneration, attack.windowMs)) {
+                _attacks.emplace_back(actorNetworkId, attack.opponentNetworkId, relay.relayedAt);
             }
         }
 
         std::size_t recipients = 0;
-        replication->ForEachStreamingPeer(&actor, [&](MafiaNet::PeerGuid peer) {
-            if (peer != actor.ownerGUID) {
+        for (const MafiaNet::PeerGuid peer : replication->StreamingPeers(actorNetworkId)) {
+            if (peer != actorOwner) {
                 net->SendRPC(relay, MafiaNet::ToGuid(peer), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered, Framework::Networking::Channel::Presentation);
                 ++recipients;
             }
-        });
+        }
         return recipients;
     }
 
-    std::size_t Combat::RelayReaction(const KCDC::Shared::RPC::CombatReaction &reaction, Framework::Networking::Replication::NetworkEntity &actor) {
+    std::size_t Combat::RelayReaction(const KCDC::Shared::RPC::CombatReaction &reaction, std::uint64_t actorNetworkId, MafiaNet::PeerGuid actorOwner) {
         auto *net         = Framework::CoreModules::GetNetworkPeer();
         auto *replication = Framework::CoreModules::GetReplication();
         if (net == nullptr || replication == nullptr) {
@@ -323,31 +367,31 @@ namespace KCDC::Features::Player {
         }
 
         KCDC::Shared::RPC::CombatReaction relay = reaction;
-        relay.actorNetworkId                    = actor.GetNetworkID();
+        relay.actorNetworkId                    = actorNetworkId;
         relay.relayedAt                         = MafiaNet::GetTime();
         if (reaction.kind == KCDC::Shared::RPC::CombatReaction::Attack) {
-            if (OpenSwing(actor.GetNetworkID(), reaction.attackGeneration, reaction.windowMs)) {
-                _attacks.emplace_back(actor.GetNetworkID(), reaction.opponentNetworkId, relay.relayedAt);
+            if (OpenSwing(actorNetworkId, reaction.attackGeneration, reaction.windowMs)) {
+                _attacks.emplace_back(actorNetworkId, reaction.opponentNetworkId, relay.relayedAt);
             }
         }
         if (reaction.kind == KCDC::Shared::RPC::CombatReaction::Riposte) {
-            if (OpenSwing(actor.GetNetworkID(), reaction.attackGeneration, reaction.windowMs, 1, true)) {
-                _attacks.emplace_back(actor.GetNetworkID(), reaction.opponentNetworkId, relay.relayedAt);
+            if (OpenSwing(actorNetworkId, reaction.attackGeneration, reaction.windowMs, 1, true)) {
+                _attacks.emplace_back(actorNetworkId, reaction.opponentNetworkId, relay.relayedAt);
             }
         }
         if (reaction.kind == KCDC::Shared::RPC::CombatReaction::SyncPerfectBlock && reaction.attackGeneration != 0) {
-            if (OpenSwing(actor.GetNetworkID(), reaction.attackGeneration, reaction.windowMs, KCDC::Shared::RPC::CombatSwingLedger::kSyncStrikesPerVictim)) {
-                _attacks.emplace_back(actor.GetNetworkID(), reaction.opponentNetworkId, relay.relayedAt);
+            if (OpenSwing(actorNetworkId, reaction.attackGeneration, reaction.windowMs, KCDC::Shared::RPC::CombatSwingLedger::kSyncStrikesPerVictim)) {
+                _attacks.emplace_back(actorNetworkId, reaction.opponentNetworkId, relay.relayedAt);
             }
         }
 
         // An NPC's action goes out under its own message: player presentation
         // admission would name the receiving connection's player as its actor.
-        const bool npc         = replication->GetEntity<KCDC::Shared::Entities::NpcEntity>(actor.GetNetworkID()) != nullptr;
+        const bool npc         = replication->GetWorld().Is<KCDC::Shared::Entities::NpcEntity>(actorNetworkId);
         std::size_t recipients = 0;
-        replication->ForEachStreamingPeer(&actor, [&](MafiaNet::PeerGuid peer) {
-            if (peer == actor.ownerGUID) {
-                return;
+        for (const MafiaNet::PeerGuid peer : replication->StreamingPeers(actorNetworkId)) {
+            if (peer == actorOwner) {
+                continue;
             }
             if (npc) {
                 KCDC::Shared::RPC::NpcCombatReaction message {relay};
@@ -357,7 +401,7 @@ namespace KCDC::Features::Player {
                 net->SendRPC(relay, MafiaNet::ToGuid(peer), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered, Framework::Networking::Channel::Presentation);
             }
             ++recipients;
-        });
+        }
         return recipients;
     }
 
@@ -371,26 +415,30 @@ namespace KCDC::Features::Player {
         return attacker.transformReady && victim.transformReady && glm::distance(attacker.position, victim.position) <= kMaxMeleeReach;
     }
 
-    void Combat::OnHitReport(const KCDC::Shared::RPC::CombatHitReport &report, MafiaNet::Packet *packet) {
+    void Combat::OnHitReport(const KCDC::Shared::RPC::CombatHitReport &report, const Framework::Networking::Sender &sender) {
         const auto logger = Framework::Logging::GetLogger(kLogger);
         auto *replication = Framework::CoreModules::GetReplication();
-        if (packet == nullptr || replication == nullptr) {
+        if (replication == nullptr) {
             return;
         }
         if (!report.IsSane()) {
-            logger->warn("Rejected a malformed hit report from peer {}", static_cast<std::uint64_t>(MafiaNet::ToPeerGuid(packet->guid)));
+            logger->warn("Rejected a malformed hit report from peer {}", static_cast<std::uint64_t>(sender.Guid()));
             return;
         }
+        auto &world                  = replication->GetWorld();
+        const std::uint64_t senderId = Players::Find(sender.Avatar());
 
         // A blow with an NPC on either side: the victim is the NPC its
         // simulator names, or the sender's own player for an NPC's blow.
-        const Combatant attacker = Combatant::Find(report.attackerNetworkId);
-        if (report.reporterNetworkId != 0 || attacker.npc != nullptr) {
-            if (report.IsClaim() || report.IsEmptyTouch() || !attacker || replication->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(MafiaNet::ToPeerGuid(packet->guid)) == nullptr) {
+        const bool attackerNpc = world.Is<KCDC::Shared::Entities::NpcEntity>(report.attackerNetworkId);
+        if (report.reporterNetworkId != 0 || attackerNpc) {
+            const bool attackerExists = attackerNpc || world.Is<KCDC::Shared::Entities::HumanEntity>(report.attackerNetworkId);
+            if (report.IsClaim() || report.IsEmptyTouch() || !attackerExists || senderId == 0) {
                 return;
             }
-            const Combatant victim = Combatant::Sender(report.reporterNetworkId, MafiaNet::ToPeerGuid(packet->guid));
-            if (!victim || (report.reporterNetworkId != 0 && victim.npc == nullptr)) {
+            const std::uint64_t victimId = Combatant::SenderId(report.reporterNetworkId, sender.Guid());
+            auto [attacker, victim]      = Combatant::FindPair(report.attackerNetworkId, victimId);
+            if (!attacker || !victim || !victim.SpeaksFor(sender.Guid()) || (report.reporterNetworkId != 0 && victim.npc == nullptr)) {
                 return;
             }
             _reports.Push({report, victim.entity->GetNetworkID(), MafiaNet::GetTime(), attacker.Incarnation(), attacker.entity->stateEpoch});
@@ -399,20 +447,26 @@ namespace KCDC::Features::Player {
 
         // Whoever sent it is the side it speaks for: a client only ever
         // reports blows on its own body, and only ever claims its own.
-        auto *sender = replication->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(MafiaNet::ToPeerGuid(packet->guid));
-        if (sender == nullptr) {
+        if (senderId == 0) {
+            return;
+        }
+        const std::uint64_t otherId = report.IsClaim() ? report.victimNetworkId : report.attackerNetworkId;
+        if (otherId == senderId) {
+            return;
+        }
+        auto [sending, other] = world.Read<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::HumanEntity>(senderId, otherId);
+        if (!sending) {
             return;
         }
         // A report from a past life, or a touch that carries no blow, is
         // nothing to rule on.
-        if (!sender->soul.valid || report.incarnation != sender->soul.incarnation || report.epoch != sender->stateEpoch || report.IsEmptyTouch()) {
+        if (!sending->soul.valid || report.incarnation != sending->soul.incarnation || report.epoch != sending->stateEpoch || report.IsEmptyTouch()) {
             return;
         }
-        auto *other = replication->GetEntity<KCDC::Shared::Entities::HumanEntity>(report.IsClaim() ? report.victimNetworkId : report.attackerNetworkId);
-        if (other == nullptr || other == sender || !other->soul.valid) {
+        if (!other || !other->soul.valid) {
             return;
         }
-        _reports.Push({report, sender->GetNetworkID(), MafiaNet::GetTime(), other->soul.incarnation, other->stateEpoch});
+        _reports.Push({report, senderId, MafiaNet::GetTime(), other->soul.incarnation, other->stateEpoch});
     }
 
     bool Combat::ProcessReport(const KCDC::Shared::RPC::CombatReportQueue::Entry &entry) {
@@ -421,106 +475,130 @@ namespace KCDC::Features::Player {
             return true;
         }
         const auto &report = entry.report;
-        if (report.reporterNetworkId != 0 || replication->GetEntity<KCDC::Shared::Entities::NpcEntity>(report.attackerNetworkId) != nullptr) {
+        if (report.reporterNetworkId != 0 || replication->GetWorld().Is<KCDC::Shared::Entities::NpcEntity>(report.attackerNetworkId)) {
             return ProcessNpcReport(entry);
         }
-        if (WasCancelled(entry.sender, report.IsClaim() ? report.victimNetworkId : report.attackerNetworkId, entry.receivedAt)) {
+        const std::uint64_t otherId = report.IsClaim() ? report.victimNetworkId : report.attackerNetworkId;
+        if (WasCancelled(entry.sender, otherId, entry.receivedAt)) {
             return true;
         }
-        auto *sender = replication->GetEntity<KCDC::Shared::Entities::HumanEntity>(entry.sender);
-        auto *other  = replication->GetEntity<KCDC::Shared::Entities::HumanEntity>(report.IsClaim() ? report.victimNetworkId : report.attackerNetworkId);
-        if (sender == nullptr || other == nullptr || !sender->soul.valid || !other->soul.valid || sender->soul.incarnation != report.incarnation || sender->stateEpoch != report.epoch || other->soul.incarnation != entry.otherIncarnation || other->stateEpoch != entry.otherEpoch) {
+        // One body named twice is no fight: the claim and the report both refuse it.
+        if (otherId == entry.sender) {
             return true;
+        }
+        {
+            auto [sender, other] = replication->GetWorld().Read<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::HumanEntity>(entry.sender, otherId);
+            if (!sender || !other || !sender->soul.valid || !other->soul.valid || sender->soul.incarnation != report.incarnation || sender->stateEpoch != report.epoch || other->soul.incarnation != entry.otherIncarnation || other->stateEpoch != entry.otherEpoch) {
+                return true;
+            }
         }
         if (report.IsClaim() && report.attackerNetworkId != entry.sender) {
             return true;
         }
         if (report.Source() == KCDC::Shared::RPC::CombatHitSource::Melee) {
             const auto ledger = _ledgers.find(report.attackerNetworkId);
-            const auto check  = ledger != _ledgers.end() ? ledger->second.Check(report.attackGeneration, report.IsClaim() ? other->GetNetworkID() : entry.sender, MafiaNet::GetTime(), kStrikeSlackMs) : KCDC::Shared::RPC::CombatSwingLedger::Result::UnknownSwing;
+            const auto check  = ledger != _ledgers.end() ? ledger->second.Check(report.attackGeneration, report.IsClaim() ? otherId : entry.sender, MafiaNet::GetTime(), kStrikeSlackMs) : KCDC::Shared::RPC::CombatSwingLedger::Result::UnknownSwing;
             if (check == KCDC::Shared::RPC::CombatSwingLedger::Result::UnknownSwing) {
                 return false;
             }
         }
+        // Both take the bodies again themselves, with nothing held here.
         if (report.IsClaim()) {
-            OnAttackerClaim(report, *sender);
+            OnAttackerClaim(report, entry.sender);
         }
         else {
-            OnVictimReport(report, *sender);
+            OnVictimReport(report, entry.sender);
         }
         return true;
     }
 
-    void Combat::OnVictimReport(const KCDC::Shared::RPC::CombatHitReport &report, KCDC::Shared::Entities::HumanEntity &victim) {
+    void Combat::OnVictimReport(const KCDC::Shared::RPC::CombatHitReport &report, std::uint64_t victimNetworkId) {
         const auto logger                               = Framework::Logging::GetLogger(kLogger);
-        auto *attacker                                  = Framework::CoreModules::GetReplication()->GetEntity<KCDC::Shared::Entities::HumanEntity>(report.attackerNetworkId);
         const KCDC::Shared::RPC::CombatHitSource source = report.Source();
-        if (attacker == nullptr || attacker == &victim) {
-            logger->warn("Rejected a {} hit report naming no other player: victim={} attacker={}", SourceName(source), victim.GetNetworkID(), report.attackerNetworkId);
+        if (report.attackerNetworkId == victimNetworkId) {
+            logger->warn("Rejected a {} hit report naming no other player: victim={} attacker={}", SourceName(source), victimNetworkId, report.attackerNetworkId);
             return;
         }
-        if (!CanFight(*attacker, victim)) {
-            return;
-        }
-
-        const std::uint64_t now = MafiaNet::GetTime();
-        if (source == KCDC::Shared::RPC::CombatHitSource::Melee) {
-            // The swing has to be one this server relayed, still able to land,
-            // and not one that already struck this body -- an attacker's claim
-            // ruled on first is the same blow.
-            const auto ledger                                        = _ledgers.find(attacker->GetNetworkID());
-            const KCDC::Shared::RPC::CombatSwingLedger::Result check = ledger != _ledgers.end() ? ledger->second.Check(report.attackGeneration, victim.GetNetworkID(), now, kStrikeSlackMs) : KCDC::Shared::RPC::CombatSwingLedger::Result::UnknownSwing;
-            if (check == KCDC::Shared::RPC::CombatSwingLedger::Result::AlreadyStruck) {
+        {
+            auto [attacker, victim] = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::HumanEntity>(report.attackerNetworkId, victimNetworkId);
+            if (!victim) {
                 return;
             }
-            if (check != KCDC::Shared::RPC::CombatSwingLedger::Result::Accepted) {
-                logger->warn("Rejected a melee hit: attacker={} victim={} generation={} reason={}", attacker->GetNetworkID(), victim.GetNetworkID(), report.attackGeneration, KCDC::Shared::RPC::CombatSwingLedger::ResultName(check));
+            if (!attacker) {
+                logger->warn("Rejected a {} hit report naming no other player: victim={} attacker={}", SourceName(source), victimNetworkId, report.attackerNetworkId);
                 return;
             }
-            // Out of reach, the swing is not spent: the attacker's own claim of
-            // it may still stand.
-            if (!WithinReach(*attacker, victim)) {
-                logger->warn("Rejected a melee hit from out of reach: attacker={} victim={} generation={} distance={:.2f}", attacker->GetNetworkID(), victim.GetNetworkID(), report.attackGeneration, glm::distance(attacker->position, victim.position));
+            if (!CanFight(*attacker, *victim)) {
                 return;
             }
-            ledger->second.Strike(report.attackGeneration, victim.GetNetworkID(), now, kStrikeSlackMs);
 
-            // The victim saw it, against the guard it really held: whatever
-            // the attacker's machine claimed of the same swing is moot.
-            _claims.erase({attacker->GetNetworkID(), report.attackGeneration, victim.GetNetworkID()});
-        }
-        else if (_missiles == nullptr || !_missiles->ClaimDamage(attacker->GetNetworkID(), report.shotSequence, victim.GetNetworkID(), now)) {
-            logger->warn("Rejected a missile hit no accepted impact owes: shooter={} victim={} sequence={}", attacker->GetNetworkID(), victim.GetNetworkID(), report.shotSequence);
-            return;
+            const std::uint64_t now = MafiaNet::GetTime();
+            if (source == KCDC::Shared::RPC::CombatHitSource::Melee) {
+                // The swing has to be one this server relayed, still able to land,
+                // and not one that already struck this body -- an attacker's claim
+                // ruled on first is the same blow.
+                const auto ledger                                        = _ledgers.find(KCDC::Core::NetworkIdOf(*attacker));
+                const KCDC::Shared::RPC::CombatSwingLedger::Result check = ledger != _ledgers.end() ? ledger->second.Check(report.attackGeneration, KCDC::Core::NetworkIdOf(*victim), now, kStrikeSlackMs) : KCDC::Shared::RPC::CombatSwingLedger::Result::UnknownSwing;
+                if (check == KCDC::Shared::RPC::CombatSwingLedger::Result::AlreadyStruck) {
+                    return;
+                }
+                if (check != KCDC::Shared::RPC::CombatSwingLedger::Result::Accepted) {
+                    logger->warn("Rejected a melee hit: attacker={} victim={} generation={} reason={}", KCDC::Core::NetworkIdOf(*attacker), KCDC::Core::NetworkIdOf(*victim), report.attackGeneration, KCDC::Shared::RPC::CombatSwingLedger::ResultName(check));
+                    return;
+                }
+                // Out of reach, the swing is not spent: the attacker's own claim of
+                // it may still stand.
+                if (!WithinReach(*attacker, *victim)) {
+                    logger->warn("Rejected a melee hit from out of reach: attacker={} victim={} generation={} distance={:.2f}", KCDC::Core::NetworkIdOf(*attacker), KCDC::Core::NetworkIdOf(*victim), report.attackGeneration, glm::distance(attacker->position, victim->position));
+                    return;
+                }
+                ledger->second.Strike(report.attackGeneration, KCDC::Core::NetworkIdOf(*victim), now, kStrikeSlackMs);
+
+                // The victim saw it, against the guard it really held: whatever
+                // the attacker's machine claimed of the same swing is moot.
+                _claims.erase({KCDC::Core::NetworkIdOf(*attacker), report.attackGeneration, KCDC::Core::NetworkIdOf(*victim)});
+            }
+            else if (_missiles == nullptr || !_missiles->ClaimDamage(KCDC::Core::NetworkIdOf(*attacker), report.shotSequence, KCDC::Core::NetworkIdOf(*victim), now)) {
+                logger->warn("Rejected a missile hit no accepted impact owes: shooter={} victim={} sequence={}", KCDC::Core::NetworkIdOf(*attacker), KCDC::Core::NetworkIdOf(*victim), report.shotSequence);
+                return;
+            }
         }
 
-        Rule(report, *attacker, victim, KCDC::Shared::RPC::CombatHitResolver::Victim, now);
+        // Rule takes both bodies itself, and lets them go around `playerHit`.
+        Rule(report, report.attackerNetworkId, victimNetworkId, KCDC::Shared::RPC::CombatHitResolver::Victim, MafiaNet::GetTime());
     }
 
-    void Combat::OnAttackerClaim(const KCDC::Shared::RPC::CombatHitReport &report, KCDC::Shared::Entities::HumanEntity &attacker) {
+    void Combat::OnAttackerClaim(const KCDC::Shared::RPC::CombatHitReport &report, std::uint64_t attackerNetworkId) {
         const auto logger = Framework::Logging::GetLogger(kLogger);
         auto *net         = Framework::CoreModules::GetNetworkPeer();
-        auto *victim      = Framework::CoreModules::GetReplication()->GetEntity<KCDC::Shared::Entities::HumanEntity>(report.victimNetworkId);
-        if (report.attackerNetworkId != attacker.GetNetworkID() || victim == nullptr || victim == &attacker) {
-            logger->warn("Rejected a hit claim naming no other player: attacker={} claimedAttacker={} victim={}", attacker.GetNetworkID(), report.attackerNetworkId, report.victimNetworkId);
+        if (report.attackerNetworkId != attackerNetworkId || report.victimNetworkId == attackerNetworkId) {
+            logger->warn("Rejected a hit claim naming no other player: attacker={} claimedAttacker={} victim={}", attackerNetworkId, report.attackerNetworkId, report.victimNetworkId);
             return;
         }
-        if (!CanFight(attacker, *victim)) {
+        auto [attacker, victim] = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::HumanEntity>(attackerNetworkId, report.victimNetworkId);
+        if (!attacker) {
+            return;
+        }
+        if (!victim) {
+            logger->warn("Rejected a hit claim naming no other player: attacker={} claimedAttacker={} victim={}", attackerNetworkId, report.attackerNetworkId, report.victimNetworkId);
+            return;
+        }
+        if (!CanFight(*attacker, *victim)) {
             return;
         }
         // A claim is priced here or not taken: the health an unpriced one
         // would take is the attacker's own figure.
         if (!report.hasInputs || report.attackTypeId < 0) {
-            logger->warn("Rejected a hit claim with no hit data to price: attacker={} victim={} generation={}", attacker.GetNetworkID(), victim->GetNetworkID(), report.attackGeneration);
+            logger->warn("Rejected a hit claim with no hit data to price: attacker={} victim={} generation={}", KCDC::Core::NetworkIdOf(*attacker), KCDC::Core::NetworkIdOf(*victim), report.attackGeneration);
             return;
         }
 
         const std::uint64_t now                            = MafiaNet::GetTime();
-        const auto ledger                                  = _ledgers.find(attacker.GetNetworkID());
-        KCDC::Shared::RPC::CombatSwingLedger::Result check = ledger != _ledgers.end() ? ledger->second.Check(report.attackGeneration, victim->GetNetworkID(), now, kStrikeSlackMs) : KCDC::Shared::RPC::CombatSwingLedger::Result::UnknownSwing;
+        const auto ledger                                  = _ledgers.find(KCDC::Core::NetworkIdOf(*attacker));
+        KCDC::Shared::RPC::CombatSwingLedger::Result check = ledger != _ledgers.end() ? ledger->second.Check(report.attackGeneration, KCDC::Core::NetworkIdOf(*victim), now, kStrikeSlackMs) : KCDC::Shared::RPC::CombatSwingLedger::Result::UnknownSwing;
         // A claim is the fallback for a swing the victim saw nothing of: once
         // the victim reported it, every contact of it is the victim's to tell.
-        if (check == KCDC::Shared::RPC::CombatSwingLedger::Result::Accepted && ledger->second.StrikesOn(report.attackGeneration, victim->GetNetworkID()) > 0) {
+        if (check == KCDC::Shared::RPC::CombatSwingLedger::Result::Accepted && ledger->second.StrikesOn(report.attackGeneration, KCDC::Core::NetworkIdOf(*victim)) > 0) {
             check = KCDC::Shared::RPC::CombatSwingLedger::Result::AlreadyStruck;
         }
         // Already struck is the common case: the victim's own report of this
@@ -528,8 +606,8 @@ namespace KCDC::Features::Player {
         if (check != KCDC::Shared::RPC::CombatSwingLedger::Result::Accepted) {
             return;
         }
-        if (!WithinReach(attacker, *victim)) {
-            logger->warn("Rejected a hit claim from out of reach: attacker={} victim={} generation={} distance={:.2f}", attacker.GetNetworkID(), victim->GetNetworkID(), report.attackGeneration, glm::distance(attacker.position, victim->position));
+        if (!WithinReach(*attacker, *victim)) {
+            logger->warn("Rejected a hit claim from out of reach: attacker={} victim={} generation={} distance={:.2f}", KCDC::Core::NetworkIdOf(*attacker), KCDC::Core::NetworkIdOf(*victim), report.attackGeneration, glm::distance(attacker->position, victim->position));
             return;
         }
 
@@ -543,16 +621,19 @@ namespace KCDC::Features::Player {
         held.claimedAt         = now;
         held.victimIncarnation = victim->soul.incarnation;
         held.victimEpoch       = victim->stateEpoch;
-        _claims.try_emplace({attacker.GetNetworkID(), report.attackGeneration, victim->GetNetworkID()}, held);
+        _claims.try_emplace({KCDC::Core::NetworkIdOf(*attacker), report.attackGeneration, KCDC::Core::NetworkIdOf(*victim)}, held);
     }
 
     void Combat::Update() {
         // An NPC's swings belong to one life and one order; either ending closes them.
         if (auto *replication = Framework::CoreModules::GetReplication()) {
             std::erase_if(_npcSwingContexts, [this, replication](const auto &entry) {
-                const auto *npc = replication->GetEntity<KCDC::Shared::Entities::NpcEntity>(entry.first);
-                if (npc != nullptr && npc->spawnEpoch == entry.second.incarnation && npc->intentRevision == entry.second.revision) {
-                    return false;
+                {
+                    // One NPC at a time, let go before the next.
+                    const auto npc = replication->GetWorld().Read<KCDC::Shared::Entities::NpcEntity>(entry.first);
+                    if (npc && npc->spawnEpoch == entry.second.incarnation && npc->intentRevision == entry.second.revision) {
+                        return false;
+                    }
                 }
                 _ledgers.erase(entry.first);
                 return true;
@@ -561,13 +642,15 @@ namespace KCDC::Features::Player {
         std::vector<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>> attacks;
         attacks.swap(_attacks);
         for (const auto &[player, opponent, at] : attacks) {
-            if (WasCancelled(player, opponent, at)) {
+            if (WasCancelled(player, opponent, at) || player == opponent) {
                 continue;
             }
-            auto *replication = Framework::CoreModules::GetReplication();
-            auto *first       = replication->GetEntity<KCDC::Shared::Entities::HumanEntity>(player);
-            auto *second      = replication->GetEntity<KCDC::Shared::Entities::HumanEntity>(opponent);
-            if (first != nullptr && second != nullptr && first != second && CanFight(*first, *second) && WithinReach(*first, *second)) {
+            bool fighting = false;
+            {
+                auto [first, second] = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::HumanEntity>(player, opponent);
+                fighting             = first && second && CanFight(*first, *second) && WithinReach(*first, *second);
+            }
+            if (fighting) {
                 KCDC::Scripting::Events::PlayerAttack(player, opponent);
             }
         }
@@ -601,14 +684,21 @@ namespace KCDC::Features::Player {
             // The victim never said: its copy of the swing missed it, or never
             // played. Its machine is asked how it was really defending before
             // the attacker's account is taken.
-            auto *victim = replication != nullptr ? replication->GetEntity<KCDC::Shared::Entities::HumanEntity>(held.report.victimNetworkId) : nullptr;
-            if (held.queryId == 0 && net != nullptr && victim != nullptr && victim->ownerGUID != MafiaNet::UNASSIGNED_PEER_GUID) {
+            MafiaNet::PeerGuid victimOwner = MafiaNet::UNASSIGNED_PEER_GUID;
+            bool victimFound               = false;
+            if (replication != nullptr) {
+                if (const auto victim = replication->GetWorld().Read<KCDC::Shared::Entities::HumanEntity>(held.report.victimNetworkId)) {
+                    victimOwner = victim->ownerGUID;
+                    victimFound = true;
+                }
+            }
+            if (held.queryId == 0 && net != nullptr && victimFound && victimOwner != MafiaNet::UNASSIGNED_PEER_GUID) {
                 KCDC::Shared::RPC::CombatClaimQuery query;
                 query.queryId           = ++_lastQuery;
                 query.attackerNetworkId = held.report.attackerNetworkId;
                 query.attackGeneration  = held.report.attackGeneration;
-                net->SendRPC(query, MafiaNet::ToGuid(victim->ownerGUID), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered, Framework::Networking::Channel::Presentation);
-                const std::uint64_t ping = net->GetPeer() != nullptr ? static_cast<std::uint64_t>(std::max(net->GetPeer()->GetAveragePing(MafiaNet::ToGuid(victim->ownerGUID)), 0)) : 0;
+                net->SendRPC(query, MafiaNet::ToGuid(victimOwner), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered, Framework::Networking::Channel::Presentation);
+                const std::uint64_t ping = net->GetPeer() != nullptr ? static_cast<std::uint64_t>(std::max(net->GetPeer()->GetAveragePing(MafiaNet::ToGuid(victimOwner)), 0)) : 0;
                 held.queryId             = query.queryId;
                 held.ruleAt              = now + std::clamp(ping + kQueryMarginMs, kQueryMinimumMs, kQueryMaximumMs);
                 ++claim;
@@ -630,15 +720,14 @@ namespace KCDC::Features::Player {
         if (replication == nullptr || !answer.IsSane()) {
             return;
         }
-        auto *sender = replication->GetEntity<KCDC::Shared::Entities::HumanEntity>(senderId);
-        if (sender == nullptr) {
+        if (!replication->GetWorld().Is<KCDC::Shared::Entities::HumanEntity>(senderId)) {
             return;
         }
         const auto held = std::find_if(_claims.begin(), _claims.end(), [&answer](const auto &claim) {
             return claim.second.queryId == answer.queryId;
         });
         // Only the victim speaks for its own guard.
-        if (held == _claims.end() || held->second.report.victimNetworkId != sender->GetNetworkID()) {
+        if (held == _claims.end() || held->second.report.victimNetworkId != senderId) {
             return;
         }
         HeldClaim claim = held->second;
@@ -650,40 +739,55 @@ namespace KCDC::Features::Player {
     void Combat::RuleClaim(const HeldClaim &claim, std::uint64_t now) {
         const KCDC::Shared::RPC::CombatHitReport &report = claim.report;
         auto *replication                                = Framework::CoreModules::GetReplication();
-        auto *attacker                                   = replication != nullptr ? replication->GetEntity<KCDC::Shared::Entities::HumanEntity>(report.attackerNetworkId) : nullptr;
-        auto *victim                                     = replication != nullptr ? replication->GetEntity<KCDC::Shared::Entities::HumanEntity>(report.victimNetworkId) : nullptr;
-        if (attacker == nullptr || victim == nullptr || !CanFight(*attacker, *victim)) {
+        if (replication == nullptr || report.attackerNetworkId == report.victimNetworkId) {
             return;
         }
-        // A victim that died and came back while the claim was held is not
-        // the body the blade met.
-        if (victim->soul.incarnation != claim.victimIncarnation || victim->stateEpoch != claim.victimEpoch || attacker->soul.incarnation != report.incarnation || attacker->stateEpoch != report.epoch) {
-            return;
+        {
+            auto [attacker, victim] = replication->GetWorld().Read<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::HumanEntity>(report.attackerNetworkId, report.victimNetworkId);
+            if (!attacker || !victim || !CanFight(*attacker, *victim)) {
+                return;
+            }
+            // A victim that died and came back while the claim was held is not
+            // the body the blade met.
+            if (victim->soul.incarnation != claim.victimIncarnation || victim->stateEpoch != claim.victimEpoch || attacker->soul.incarnation != report.incarnation || attacker->stateEpoch != report.epoch) {
+                return;
+            }
         }
-        const auto ledger                                         = _ledgers.find(attacker->GetNetworkID());
-        const bool victimSpoke                                    = ledger != _ledgers.end() && ledger->second.StrikesOn(report.attackGeneration, victim->GetNetworkID()) > 0;
+        const auto ledger                                         = _ledgers.find(report.attackerNetworkId);
+        const bool victimSpoke                                    = ledger != _ledgers.end() && ledger->second.StrikesOn(report.attackGeneration, report.victimNetworkId) > 0;
         const KCDC::Shared::RPC::CombatSwingLedger::Result strike = victimSpoke                ? KCDC::Shared::RPC::CombatSwingLedger::Result::AlreadyStruck
-                                                                    : ledger != _ledgers.end() ? ledger->second.Strike(report.attackGeneration, victim->GetNetworkID(), now, kStrikeSlackMs + static_cast<std::uint32_t>(kClaimHoldMaximumMs + kQueryMaximumMs))
+                                                                    : ledger != _ledgers.end() ? ledger->second.Strike(report.attackGeneration, report.victimNetworkId, now, kStrikeSlackMs + static_cast<std::uint32_t>(kClaimHoldMaximumMs + kQueryMaximumMs))
                                                                                                : KCDC::Shared::RPC::CombatSwingLedger::Result::UnknownSwing;
         if (strike != KCDC::Shared::RPC::CombatSwingLedger::Result::Accepted) {
             return;
         }
-        Rule(report, *attacker, *victim, KCDC::Shared::RPC::CombatHitResolver::Attacker, claim.claimedAt);
+        Rule(report, report.attackerNetworkId, report.victimNetworkId, KCDC::Shared::RPC::CombatHitResolver::Attacker, claim.claimedAt);
     }
 
-    void Combat::Rule(const KCDC::Shared::RPC::CombatHitReport &report, KCDC::Shared::Entities::HumanEntity &attacker, KCDC::Shared::Entities::HumanEntity &victim, KCDC::Shared::RPC::CombatHitResolver resolver, std::uint64_t reportedAt) {
+    void Combat::Rule(const KCDC::Shared::RPC::CombatHitReport &report, std::uint64_t attackerNetworkId, std::uint64_t victimNetworkId, KCDC::Shared::RPC::CombatHitResolver resolver, std::uint64_t reportedAt) {
         const KCDC::Shared::RPC::CombatHitSource source = report.Source();
         const std::uint8_t bodyPart                     = KCDC::Shared::Game::BodyPartOfSubpart(report.hitSubpart);
         const std::uint8_t limb                         = KCDC::Shared::Game::FindHumanLimb(bodyPart) != nullptr ? bodyPart : KCDC::Shared::Game::kNoBodyPart;
         const auto reason                               = KCDC::Shared::Game::ToDamageReason(report.reason);
+        if (attackerNetworkId == victimNetworkId) {
+            return;
+        }
 
         // A swing is priced here, from what the server holds of both fighters.
         // The engine's own figure stands for an arrow, and for a victim's
         // report of a swing whose hit data never arrived -- the victim's
         // word about its own body, held to the engine's own clamp.
-        const auto ledger                           = _ledgers.find(attacker.GetNetworkID());
-        const bool counter                          = source == KCDC::Shared::RPC::CombatHitSource::Melee && ledger != _ledgers.end() && ledger->second.IsCounter(report.attackGeneration);
-        const std::optional<CombatBlow> blow        = CombatBlow::From(report, attacker, victim, counter);
+        const auto ledger  = _ledgers.find(attackerNetworkId);
+        const bool counter = source == KCDC::Shared::RPC::CombatHitSource::Melee && ledger != _ledgers.end() && ledger->second.IsCounter(report.attackGeneration);
+        std::optional<CombatBlow> blow;
+        {
+            // CombatBlow copies what it prices from, so the bodies are let go before the synchronous `playerHit`.
+            auto [attacker, victim] = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::HumanEntity>(attackerNetworkId, victimNetworkId);
+            if (!attacker || !victim) {
+                return;
+            }
+            blow = CombatBlow::From(report, *attacker, *victim, counter);
+        }
         const KCDC::Shared::Game::CombatPrice price = blow ? blow->Price() : KCDC::Shared::Game::CombatPrice {};
         const float unpriced                        = source == KCDC::Shared::RPC::CombatHitSource::Melee ? std::min(report.healthLoss, KCDC::Shared::Game::CombatPricingParams::kMaxDamage) : report.healthLoss;
 
@@ -704,8 +808,8 @@ namespace KCDC::Features::Player {
         proposal.bodyPartCoefficient = blow ? price.subpartCoefficient : 1.0F;
         proposal.weapon              = blow && blow->Weapon() != nullptr ? KCDC::Scripting::Detail::FormatItemClass(blow->Weapon()->itemClass) : std::string();
         const auto beforeHandler     = MafiaNet::GetTime();
-        const bool allowed           = KCDC::Scripting::Events::PlayerHit(victim.GetNetworkID(), attacker.GetNetworkID(), proposal);
-        if (WasCancelled(attacker.GetNetworkID(), victim.GetNetworkID(), beforeHandler)) {
+        const bool allowed           = KCDC::Scripting::Events::PlayerHit(victimNetworkId, attackerNetworkId, proposal);
+        if (WasCancelled(attackerNetworkId, victimNetworkId, beforeHandler)) {
             return;
         }
 
@@ -716,13 +820,24 @@ namespace KCDC::Features::Player {
         }
         const float ruledLoss = allowed && std::isfinite(decided) ? std::clamp(decided, 0.0F, KCDC::Shared::RPC::CombatHitReport::kMaxHealthLoss) : 0.0F;
         KCDC::Shared::RPC::CombatOutcome outcome;
+        MafiaNet::PeerGuid attackerOwner = MafiaNet::UNASSIGNED_PEER_GUID;
+        MafiaNet::PeerGuid victimOwner   = MafiaNet::UNASSIGNED_PEER_GUID;
+        {
+            // Read after the handler, which may have changed either body; a body it removed gets no ruling.
+            auto [attacker, victim] = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::HumanEntity>(attackerNetworkId, victimNetworkId);
+            if (!attacker || !victim) {
+                return;
+            }
+            outcome.victimIncarnation = victim->soul.incarnation;
+            outcome.victimEpoch       = victim->stateEpoch;
+            attackerOwner             = attacker->ownerGUID;
+            victimOwner               = victim->ownerGUID;
+        }
         outcome.sequence          = ++_lastRuling;
         outcome.source            = report.source;
         outcome.resolver          = static_cast<std::uint8_t>(resolver);
-        outcome.attackerNetworkId = attacker.GetNetworkID();
-        outcome.victimNetworkId   = victim.GetNetworkID();
-        outcome.victimIncarnation = victim.soul.incarnation;
-        outcome.victimEpoch       = victim.stateEpoch;
+        outcome.attackerNetworkId = attackerNetworkId;
+        outcome.victimNetworkId   = victimNetworkId;
         outcome.attackGeneration  = report.attackGeneration;
         outcome.shotSequence      = report.shotSequence;
         outcome.healthLoss        = ruledLoss;
@@ -744,16 +859,16 @@ namespace KCDC::Features::Player {
         outcome.ruledAt        = MafiaNet::GetTime();
         outcome.reportedAt     = reportedAt;
 
-        Broadcast(outcome, attacker, victim);
+        Broadcast(outcome, attackerOwner, victimOwner);
         Framework::Logging::GetLogger(kLogger)->debug("Ruled a {} hit #{} on the {}'s word: attacker={} victim={} generation={} shot={} ruled={:.2f} refused={}", SourceName(source), outcome.sequence,
-            resolver == KCDC::Shared::RPC::CombatHitResolver::Attacker ? "attacker" : "victim", attacker.GetNetworkID(), victim.GetNetworkID(), report.attackGeneration, report.shotSequence, ruledLoss, !allowed);
+            resolver == KCDC::Shared::RPC::CombatHitResolver::Attacker ? "attacker" : "victim", attackerNetworkId, victimNetworkId, report.attackGeneration, report.shotSequence, ruledLoss, !allowed);
 
         if (ruledLoss > 0.0F) {
-            KCDC::Scripting::Events::PlayerDamaged(victim.GetNetworkID(), attacker.GetNetworkID(), ruledLoss, limb, reason);
+            KCDC::Scripting::Events::PlayerDamaged(victimNetworkId, attackerNetworkId, ruledLoss, limb, reason);
         }
     }
 
-    void Combat::Broadcast(const KCDC::Shared::RPC::CombatOutcome &outcome, KCDC::Shared::Entities::HumanEntity &attacker, KCDC::Shared::Entities::HumanEntity &victim) {
-        SendToPair(outcome, attacker, victim);
+    void Combat::Broadcast(const KCDC::Shared::RPC::CombatOutcome &outcome, MafiaNet::PeerGuid attackerOwner, MafiaNet::PeerGuid victimOwner) {
+        SendToPair(outcome, outcome.attackerNetworkId, attackerOwner, outcome.victimNetworkId, victimOwner);
     }
 } // namespace KCDC::Features::Player

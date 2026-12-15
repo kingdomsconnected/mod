@@ -20,6 +20,6 @@ namespace KCDC::Scripting {
         else if (auto *entity = v8pp::class_<Framework::Scripting::Builtins::Entity>::unwrap_object(isolate, value)) {
             networkId = entity->GetId();
         }
-        return KCDC::Features::Player::Players::Find(networkId) != nullptr ? networkId : 0;
+        return KCDC::Features::Player::Players::Find(networkId);
     }
 } // namespace KCDC::Scripting

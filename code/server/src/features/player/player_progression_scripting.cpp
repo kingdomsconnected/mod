@@ -4,6 +4,7 @@
 #include "core/scripting/wrap.h"
 #include "core/server.h"
 #include "features/player/player_progression_module.h"
+#include "features/player/player_roster.h"
 
 #include "shared/features/player/player_entity.h"
 #include "shared/features/player/player_progression_bindings.h"
@@ -236,8 +237,9 @@ namespace KCDC::Scripting {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Player.addXp: expected (track, xp) with a positive xp"));
                 return;
             }
-            auto *authority = Authority();
-            info.GetReturnValue().Set(authority != nullptr && authority->AddXp(self->ResolveHuman(), static_cast<std::uint8_t>(track), xp, true));
+            auto *authority  = Authority();
+            const auto human = self->ResolveHuman();
+            info.GetReturnValue().Set(authority != nullptr && human && authority->AddXp(&*human, static_cast<std::uint8_t>(track), xp, true));
         }
 
         // JS: player.setLevel(track, level) -> boolean
@@ -257,8 +259,9 @@ namespace KCDC::Scripting {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Player.setLevel: level must be a finite nonnegative integer"));
                 return;
             }
-            auto *authority = Authority();
-            info.GetReturnValue().Set(authority != nullptr && authority->SetLevel(self->ResolveHuman(), static_cast<std::uint8_t>(track), static_cast<std::uint32_t>(std::min(level, 255.0))));
+            auto *authority  = Authority();
+            const auto human = self->ResolveHuman();
+            info.GetReturnValue().Set(authority != nullptr && human && authority->SetLevel(&*human, static_cast<std::uint8_t>(track), static_cast<std::uint32_t>(std::min(level, 255.0))));
         }
 
         void ChangeAbsoluteXp(const v8::FunctionCallbackInfo<v8::Value> &info, bool remove) {
@@ -273,8 +276,9 @@ namespace KCDC::Scripting {
                 isolate->ThrowError(v8pp::to_v8(isolate, "XP must be finite and nonnegative; removeXp requires at least 1/128 XP"));
                 return;
             }
-            auto *authority = Authority();
-            info.GetReturnValue().Set(authority != nullptr && (remove ? authority->RemoveXp(self->ResolveHuman(), static_cast<std::uint8_t>(track), xp) : authority->SetXp(self->ResolveHuman(), static_cast<std::uint8_t>(track), xp)));
+            auto *authority  = Authority();
+            const auto human = self->ResolveHuman();
+            info.GetReturnValue().Set(authority != nullptr && human && (remove ? authority->RemoveXp(&*human, static_cast<std::uint8_t>(track), xp) : authority->SetXp(&*human, static_cast<std::uint8_t>(track), xp)));
         }
         void JS_SetXp(const v8::FunctionCallbackInfo<v8::Value> &info) {
             ChangeAbsoluteXp(info, false);
@@ -289,7 +293,8 @@ namespace KCDC::Scripting {
             const Shared::Game::PerkEntry *perk = PerkArg(info.GetIsolate(), info.Length() > 0 ? info[0] : v8::Local<v8::Value>(), "Player.addPerk");
             auto *authority                     = Authority();
             if (self != nullptr && perk != nullptr) {
-                info.GetReturnValue().Set(authority != nullptr && authority->GrantPerk(self->ResolveHuman(), Shared::Game::PerkIndexOf(*perk)));
+                const auto human = self->ResolveHuman();
+                info.GetReturnValue().Set(authority != nullptr && human && authority->GrantPerk(&*human, Shared::Game::PerkIndexOf(*perk)));
             }
         }
 
@@ -298,7 +303,8 @@ namespace KCDC::Scripting {
             const Shared::Game::PerkEntry *perk = PerkArg(info.GetIsolate(), info.Length() > 0 ? info[0] : v8::Local<v8::Value>(), "Player.removePerk");
             auto *authority                     = Authority();
             if (self != nullptr && perk != nullptr) {
-                info.GetReturnValue().Set(authority != nullptr && authority->RemovePerk(self->ResolveHuman(), Shared::Game::PerkIndexOf(*perk)));
+                const auto human = self->ResolveHuman();
+                info.GetReturnValue().Set(authority != nullptr && human && authority->RemovePerk(&*human, Shared::Game::PerkIndexOf(*perk)));
             }
         }
 
@@ -315,15 +321,21 @@ namespace KCDC::Scripting {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Player.addPerkPoints: expected (track, count) with a count from 1 to 65535"));
                 return;
             }
-            auto *authority = Authority();
-            info.GetReturnValue().Set(authority != nullptr && authority->AddPerkPoints(self->ResolveHuman(), static_cast<std::uint8_t>(tree), static_cast<std::uint32_t>(count)));
+            auto *authority  = Authority();
+            const auto human = self->ResolveHuman();
+            info.GetReturnValue().Set(authority != nullptr && human && authority->AddPerkPoints(&*human, static_cast<std::uint8_t>(tree), static_cast<std::uint32_t>(count)));
         }
 
         // JS: player.respecPerks() -> boolean
         void JS_RespecPerks(const v8::FunctionCallbackInfo<v8::Value> &info) {
             Player *self    = Self(info);
             auto *authority = Authority();
-            info.GetReturnValue().Set(self != nullptr && authority != nullptr && authority->Respec(self->ResolveHuman()));
+            if (self == nullptr) {
+                info.GetReturnValue().Set(false);
+                return;
+            }
+            const auto human = self->ResolveHuman();
+            info.GetReturnValue().Set(authority != nullptr && human && authority->Respec(&*human));
         }
 
         // JS: player.progression -> ProgressionSnapshot | null
@@ -362,20 +374,26 @@ namespace KCDC::Scripting {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Player.restoreProgression: expected (snapshot)"));
                 return;
             }
-            auto *authority                      = Authority();
-            Shared::Entities::HumanEntity *human = self->ResolveHuman();
-            if (authority == nullptr || human == nullptr) {
+            auto *authority = Authority();
+            if (authority == nullptr || KCDC::Features::Player::Players::Find(self->GetId()) == 0) {
                 info.GetReturnValue().Set(false);
                 return;
             }
 
             try {
+                // Converted before the body is taken: stringifying can run script.
                 const auto encoded = StringifyValue(isolate, info[0]);
                 if (!encoded || encoded->size() > 65536) {
                     throw std::invalid_argument("Invalid or oversized progression snapshot");
                 }
-                const auto plan     = Shared::Game::ProgressionRestorePlan::Parse(nlohmann::json::parse(*encoded));
-                const auto *current = authority->Accepted(human->GetNetworkID());
+                const auto plan = Shared::Game::ProgressionRestorePlan::Parse(nlohmann::json::parse(*encoded));
+                const auto body = self->ResolveHuman();
+                if (!body) {
+                    info.GetReturnValue().Set(false);
+                    return;
+                }
+                Shared::Entities::HumanEntity *human = &*body;
+                const auto *current                  = authority->Accepted(human->GetNetworkID());
                 bool ok             = true;
                 for (const auto &[track, total] : plan.tracks) {
                     ok = authority->SetXp(human, track, static_cast<double>(total) / 128, false) && ok;

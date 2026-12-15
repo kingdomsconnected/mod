@@ -3,6 +3,7 @@
 #include "core/scripting/player_arg.h"
 #include "core/scripting/script_context.h"
 #include "core/scripting/wrap.h"
+#include "core/tick_rpc.h"
 
 #include "features/siege/siege_service.h"
 
@@ -37,14 +38,22 @@ namespace KCDC::Scripting {
             return v8pp::class_<SiegeEngine>::unwrap_object(info.GetIsolate(), info.This());
         }
 
-        // The live engine a prototype function was called on; throws and returns nullptr once it has gone.
-        Shared::Entities::SiegeEngineEntity *LiveSelf(const v8::FunctionCallbackInfo<v8::Value> &info, const char *verb) {
-            auto *self   = Self(info);
-            auto *engine = self != nullptr ? self->ResolveEngine() : nullptr;
-            if (engine == nullptr) {
+        // The live engine a prototype function was called on; throws and returns an empty handle once it has gone.
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> LiveSelf(const v8::FunctionCallbackInfo<v8::Value> &info, const char *verb) {
+            auto *self = Self(info);
+            Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine;
+            if (self != nullptr) {
+                engine = self->ResolveEngine();
+            }
+            if (!engine) {
                 info.GetIsolate()->ThrowError(v8pp::to_v8(info.GetIsolate(), std::string("siegeEngine.") + verb + ": this engine is no longer on the server"));
             }
             return engine;
+        }
+
+        // The id of the live engine a prototype function was called on, with nothing held; throws and returns 0 once it has gone.
+        std::uint64_t LiveSelfId(const v8::FunctionCallbackInfo<v8::Value> &info, const char *verb) {
+            return LiveSelf(info, verb).Id();
         }
 
         // A point argument, or nothing when it is not an object.
@@ -59,7 +68,7 @@ namespace KCDC::Scripting {
         // JS: siegeEngine.load() -> SiegeResult
         void JS_Load(const v8::FunctionCallbackInfo<v8::Value> &info) {
             v8::HandleScope handleScope(info.GetIsolate());
-            if (auto *engine = LiveSelf(info, "load")) {
+            if (Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = LiveSelf(info, "load")) {
                 info.GetReturnValue().Set(SiegeResultObject(info.GetIsolate(), KCDC::Features::Siege::SiegeService::Get().Load(*engine)));
             }
         }
@@ -68,25 +77,34 @@ namespace KCDC::Scripting {
         void JS_Fire(const v8::FunctionCallbackInfo<v8::Value> &info) {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
-            auto *engine = LiveSelf(info, "fire");
-            if (engine == nullptr) {
+            const std::uint64_t engineNetworkId = LiveSelfId(info, "fire");
+            if (engineNetworkId == 0) {
                 return;
             }
+            // The arguments are read before the engine is taken: reading them can run script.
             const std::optional<glm::vec3> target = PointArg(info, 0);
             if (!target) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "siegeEngine.fire: expected (target, attacker?)"));
                 return;
             }
             const std::uint64_t attacker = info.Length() >= 2 ? PlayerArg(isolate, info[1]) : 0;
-            info.GetReturnValue().Set(SiegeResultObject(isolate, KCDC::Features::Siege::SiegeService::Get().Fire(*engine, *target, attacker)));
+            KCDC::Features::Siege::SiegeResult result;
+            {
+                Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = KCDC::Core::EntityWorld().Write<Shared::Entities::SiegeEngineEntity>(engineNetworkId);
+                if (!engine) {
+                    return;
+                }
+                result = KCDC::Features::Siege::SiegeService::Get().Fire(*engine, *target, attacker);
+            }
+            info.GetReturnValue().Set(SiegeResultObject(isolate, result));
         }
 
         // JS: siegeEngine.aim(target) -> SiegeResult
         void JS_Aim(const v8::FunctionCallbackInfo<v8::Value> &info) {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
-            auto *engine = LiveSelf(info, "aim");
-            if (engine == nullptr) {
+            const std::uint64_t engineNetworkId = LiveSelfId(info, "aim");
+            if (engineNetworkId == 0) {
                 return;
             }
             const std::optional<glm::vec3> target = PointArg(info, 0);
@@ -94,15 +112,23 @@ namespace KCDC::Scripting {
                 isolate->ThrowError(v8pp::to_v8(isolate, "siegeEngine.aim: expected (target)"));
                 return;
             }
-            info.GetReturnValue().Set(SiegeResultObject(isolate, KCDC::Features::Siege::SiegeService::Get().Aim(*engine, *target)));
+            KCDC::Features::Siege::SiegeResult result;
+            {
+                Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = KCDC::Core::EntityWorld().Write<Shared::Entities::SiegeEngineEntity>(engineNetworkId);
+                if (!engine) {
+                    return;
+                }
+                result = KCDC::Features::Siege::SiegeService::Get().Aim(*engine, *target);
+            }
+            info.GetReturnValue().Set(SiegeResultObject(isolate, result));
         }
 
         // JS: siegeEngine.canHit(target) -> string
         void JS_CanHit(const v8::FunctionCallbackInfo<v8::Value> &info) {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
-            auto *engine = LiveSelf(info, "canHit");
-            if (engine == nullptr) {
+            const std::uint64_t engineNetworkId = LiveSelfId(info, "canHit");
+            if (engineNetworkId == 0) {
                 return;
             }
             const std::optional<glm::vec3> target = PointArg(info, 0);
@@ -110,12 +136,20 @@ namespace KCDC::Scripting {
                 isolate->ThrowError(v8pp::to_v8(isolate, "siegeEngine.canHit: expected (target)"));
                 return;
             }
-            info.GetReturnValue().Set(v8pp::to_v8(isolate, std::string(Shared::Game::Siege::AimResultReason(KCDC::Features::Siege::SiegeService::CanHit(*engine, *target)))));
+            Shared::Game::Siege::AimResult aim = Shared::Game::Siege::AimResult::Ok;
+            {
+                Framework::Networking::Replication::ConstRef<Shared::Entities::SiegeEngineEntity> engine = KCDC::Core::EntityWorld().Read<Shared::Entities::SiegeEngineEntity>(engineNetworkId);
+                if (!engine) {
+                    return;
+                }
+                aim = KCDC::Features::Siege::SiegeService::CanHit(*engine, *target);
+            }
+            info.GetReturnValue().Set(v8pp::to_v8(isolate, std::string(Shared::Game::Siege::AimResultReason(aim))));
         }
 
         // JS: siegeEngine.repair()
         void JS_Repair(const v8::FunctionCallbackInfo<v8::Value> &info) {
-            if (auto *engine = LiveSelf(info, "repair")) {
+            if (Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = LiveSelf(info, "repair")) {
                 KCDC::Features::Siege::SiegeService::Get().Repair(*engine);
             }
         }
@@ -124,8 +158,8 @@ namespace KCDC::Scripting {
         void JS_SetOperator(const v8::FunctionCallbackInfo<v8::Value> &info) {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
-            auto *engine = LiveSelf(info, "setOperator");
-            if (engine == nullptr) {
+            const std::uint64_t engineNetworkId = LiveSelfId(info, "setOperator");
+            if (engineNetworkId == 0) {
                 return;
             }
             const bool asked           = info.Length() >= 1 && !info[0]->IsNullOrUndefined();
@@ -134,13 +168,13 @@ namespace KCDC::Scripting {
                 isolate->ThrowError(v8pp::to_v8(isolate, "siegeEngine.setOperator: expected (player | null)"));
                 return;
             }
-            info.GetReturnValue().Set(KCDC::Features::Siege::SiegeService::Get().SetOperator(*engine, player));
+            info.GetReturnValue().Set(KCDC::Features::Siege::SiegeService::Get().SetOperator(engineNetworkId, player));
         }
 
         // JS: siegeEngine.destroy()
         void JS_Destroy(const v8::FunctionCallbackInfo<v8::Value> &info) {
             if (auto *self = Self(info)) {
-                KCDC::Features::Siege::SiegeService::Get().Destroy(self->ResolveEngine());
+                KCDC::Features::Siege::SiegeService::Get().Destroy(self->GetId());
             }
         }
 
@@ -165,12 +199,12 @@ namespace KCDC::Scripting {
             const glm::quat rotation = info.Length() >= 3 ? ParseRotationArg(isolate, info[2], glm::quat(1.0F, 0.0F, 0.0F, 0.0F)) : glm::quat(1.0F, 0.0F, 0.0F, 0.0F);
             const MafiaNet::VirtualWorldId virtualWorld = VirtualWorldArg(info, 3).value_or(MafiaNet::VIRTUAL_WORLD_GLOBAL);
 
-            auto *engine = KCDC::Features::Siege::SiegeService::Get().Spawn(assetIndex, position, rotation, virtualWorld);
-            if (engine == nullptr) {
+            const std::uint64_t engineNetworkId = KCDC::Features::Siege::SiegeService::Get().Spawn(assetIndex, position, rotation, virtualWorld);
+            if (engineNetworkId == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "SiegeEngine.spawn: failed to create entity"));
                 return;
             }
-            info.GetReturnValue().Set(WrapSiegeEngine(isolate, engine->GetNetworkID()));
+            info.GetReturnValue().Set(WrapSiegeEngine(isolate, engineNetworkId));
         }
 
         // JS: SiegeEngine.all(virtualWorld?) -> SiegeEngine[]
@@ -181,8 +215,8 @@ namespace KCDC::Scripting {
             v8::Local<v8::Array> engines   = v8::Array::New(isolate);
 
             std::uint32_t index = 0;
-            for (auto *engine : KCDC::Features::Siege::SiegeService::Collect(VirtualWorldArg(info, 0))) {
-                engines->Set(context, index++, WrapSiegeEngine(isolate, engine->GetNetworkID())).Check();
+            for (const std::uint64_t engineNetworkId : KCDC::Features::Siege::SiegeService::Collect(VirtualWorldArg(info, 0))) {
+                engines->Set(context, index++, WrapSiegeEngine(isolate, engineNetworkId)).Check();
             }
             info.GetReturnValue().Set(engines);
         }
@@ -213,172 +247,178 @@ namespace KCDC::Scripting {
         }
     } // namespace
 
-    Shared::Entities::SiegeEngineEntity *SiegeEngine::ResolveEngine() const {
-        return dynamic_cast<Shared::Entities::SiegeEngineEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> SiegeEngine::ResolveEngine() const {
+        return ResolveAs<Shared::Entities::SiegeEngineEntity>();
     }
 
     std::string SiegeEngine::GetKind() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr ? std::string(engine->Asset().name) : std::string();
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine ? std::string(engine->Asset().name) : std::string();
     }
 
     std::string SiegeEngine::GetCycle() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr ? std::string(Shared::Entities::SiegeStateName(engine->state)) : std::string();
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine ? std::string(Shared::Entities::SiegeStateName(engine->state)) : std::string();
     }
 
     bool SiegeEngine::IsLoaded() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr && engine->state == Shared::Entities::SiegeState::Ready;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine && engine->state == Shared::Entities::SiegeState::Ready;
     }
 
     float SiegeEngine::GetSpeed() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr ? engine->speed : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine ? engine->speed : 0.0F;
     }
 
     void SiegeEngine::SetSpeed(float speed) {
-        if (auto *engine = ResolveEngine()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine()) {
             KCDC::Features::Siege::SiegeService::Get().SetSpeed(*engine, speed);
         }
     }
 
     float SiegeEngine::GetDamage() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr ? KCDC::Features::Siege::SiegeService::Get().GetDamage(*engine) : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine ? KCDC::Features::Siege::SiegeService::Get().GetDamage(*engine) : 0.0F;
     }
 
     void SiegeEngine::SetDamage(float damage) {
-        if (auto *engine = ResolveEngine()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine()) {
             KCDC::Features::Siege::SiegeService::Get().SetDamage(*engine, damage);
         }
     }
 
     float SiegeEngine::GetDamageRadius() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr ? KCDC::Features::Siege::SiegeService::Get().GetDamageRadius(*engine) : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine ? KCDC::Features::Siege::SiegeService::Get().GetDamageRadius(*engine) : 0.0F;
     }
 
     void SiegeEngine::SetDamageRadius(float radius) {
-        if (auto *engine = ResolveEngine()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine()) {
             KCDC::Features::Siege::SiegeService::Get().SetDamageRadius(*engine, radius);
         }
     }
 
     bool SiegeEngine::IsUsable() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr && engine->usable;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine && engine->usable;
     }
 
     void SiegeEngine::SetUsable(bool usable) {
-        if (auto *engine = ResolveEngine()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine()) {
             engine->usable = usable;
         }
     }
 
     bool SiegeEngine::HasAimGuide() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr && engine->aimGuide;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine && engine->aimGuide;
     }
 
     void SiegeEngine::SetAimGuide(bool aimGuide) {
-        if (auto *engine = ResolveEngine()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine()) {
             engine->aimGuide = aimGuide;
         }
     }
 
     float SiegeEngine::GetRange() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr ? KCDC::Features::Siege::SiegeService::Get().GetRange(*engine) : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine ? KCDC::Features::Siege::SiegeService::Get().GetRange(*engine) : 0.0F;
     }
 
     void SiegeEngine::SetRange(float range) {
-        if (auto *engine = ResolveEngine()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine()) {
             KCDC::Features::Siege::SiegeService::Get().SetRange(*engine, range);
         }
     }
 
     float SiegeEngine::GetMinRange() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr ? engine->Asset().minRange : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine ? engine->Asset().minRange : 0.0F;
     }
 
     float SiegeEngine::GetMaxRange() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr ? engine->Asset().maxRange : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine ? engine->Asset().maxRange : 0.0F;
     }
 
     float SiegeEngine::GetLoadDuration() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr ? static_cast<float>(engine->StepDurationMs(Shared::Game::SiegeStep::Draw) + engine->StepDurationMs(Shared::Game::SiegeStep::Load)) / 1000.0F : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine ? static_cast<float>(engine->StepDurationMs(Shared::Game::SiegeStep::Draw) + engine->StepDurationMs(Shared::Game::SiegeStep::Load)) / 1000.0F : 0.0F;
     }
 
     float SiegeEngine::GetMaxHealth() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr ? engine->maxHealth : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine ? engine->maxHealth : 0.0F;
     }
 
     void SiegeEngine::SetMaxHealth(float maxHealth) {
-        if (auto *engine = ResolveEngine()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine()) {
             KCDC::Features::Siege::SiegeService::Get().SetMaxHealth(*engine, maxHealth);
         }
     }
 
     float SiegeEngine::GetHealth() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr ? engine->health : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine ? engine->health : 0.0F;
     }
 
     void SiegeEngine::SetHealth(float health) {
-        if (auto *engine = ResolveEngine()) {
-            KCDC::Features::Siege::SiegeService::Get().SetHealth(*engine, health);
-        }
+        KCDC::Features::Siege::SiegeService::Get().SetHealth(GetId(), health);
     }
 
     bool SiegeEngine::IsWrecked() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr && engine->state == Shared::Entities::SiegeState::Wrecked;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine && engine->state == Shared::Entities::SiegeState::Wrecked;
     }
 
     std::int32_t SiegeEngine::GetAmmo() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr ? engine->ammo : 0;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine ? engine->ammo : 0;
     }
 
     void SiegeEngine::SetAmmo(std::int32_t ammo) {
-        if (auto *engine = ResolveEngine()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine()) {
             KCDC::Features::Siege::SiegeService::Get().SetAmmo(*engine, ammo);
         }
     }
 
     std::uint32_t SiegeEngine::GetCrewRequired() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr ? engine->crewRequired : 0;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine ? engine->crewRequired : 0;
     }
 
     void SiegeEngine::SetCrewRequired(std::uint32_t required) {
-        if (auto *engine = ResolveEngine()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine()) {
             KCDC::Features::Siege::SiegeService::Get().SetCrewRequired(*engine, static_cast<std::uint8_t>(std::min<std::uint32_t>(required, 255)));
         }
     }
 
     std::uint32_t SiegeEngine::GetCrewPlaces() const {
-        auto *engine = ResolveEngine();
-        return engine != nullptr ? static_cast<std::uint32_t>(engine->CrewPlaces()) : 0;
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine();
+        return engine ? static_cast<std::uint32_t>(engine->CrewPlaces()) : 0;
     }
 
     v8::Local<v8::Value> SiegeEngine::GetOperatorHandle(v8::Isolate *isolate) const {
-        auto *engine = ResolveEngine();
-        return WrapPlayer(isolate, engine != nullptr ? engine->operatorNetworkId : 0);
+        std::uint64_t operatorNetworkId = 0;
+        if (Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine()) {
+            operatorNetworkId = engine->operatorNetworkId;
+        }
+        return WrapPlayer(isolate, operatorNetworkId);
     }
 
     v8::Local<v8::Value> SiegeEngine::GetCrewHandles(v8::Isolate *isolate) const {
         v8::Local<v8::Context> context = isolate->GetCurrentContext();
         v8::Local<v8::Array> crew      = v8::Array::New(isolate);
-        if (auto *engine = ResolveEngine()) {
+        // Read first, wrapped after the engine is let go.
+        std::vector<std::uint64_t> crewNetworkIds;
+        if (Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> engine = ResolveEngine()) {
             for (std::size_t place = 0; place < engine->CrewPlaces(); ++place) {
-                crew->Set(context, static_cast<std::uint32_t>(place), WrapPlayer(isolate, engine->crewNetworkIds[place])).Check();
+                crewNetworkIds.push_back(engine->crewNetworkIds[place]);
             }
+        }
+        for (std::size_t place = 0; place < crewNetworkIds.size(); ++place) {
+            crew->Set(context, static_cast<std::uint32_t>(place), WrapPlayer(isolate, crewNetworkIds[place])).Check();
         }
         return crew;
     }

@@ -1,4 +1,5 @@
 #include "presentation.h"
+#include "tick_rpc.h"
 #include "shared/features/npc/npc_entity.h"
 
 #include "features/player/player_combat_module.h"
@@ -8,6 +9,8 @@
 #include <core_modules.h>
 #include <logging/logger.h>
 #include <networking/network_peer.h>
+#include <networking/network_server.h>
+#include <networking/sender.h>
 #include <networking/replication/replication_manager.h>
 
 #include <mafianet/get_time.h>
@@ -50,73 +53,70 @@ namespace KCDC::Core {
     void Presentation::Install(KCDC::Features::Door::DoorService &door, KCDC::Features::Player::Combat &combat) {
         _door     = &door;
         _combat   = &combat;
-        auto *net = Framework::CoreModules::GetNetworkPeer();
+        auto *net = KCDC::Core::GetNetworkServer();
         if (net == nullptr) {
             Framework::Logging::GetLogger(kLogger)->error("Presentation RPC installation has no network peer");
             return;
         }
 
-        net->RegisterRPC<KCDC::Shared::RPC::DoorInteraction>([this](const KCDC::Shared::RPC::DoorInteraction &report, MafiaNet::Packet *packet) {
-            QueueDoor(report, packet);
+        // Registered on the packet thread itself rather than through RegisterTickRPC: these only stamp the
+        // report and put it in `_incoming`, which `_incomingMutex` guards, and Update folds it on the tick.
+        net->RegisterRPC<KCDC::Shared::RPC::DoorInteraction>([this](const KCDC::Shared::RPC::DoorInteraction &report, Framework::Networking::Sender sender, Framework::Networking::Replication::World &) {
+            QueueDoor(report, sender.Guid());
         });
-        net->RegisterRPC<KCDC::Shared::RPC::CombatAttack>([this](const KCDC::Shared::RPC::CombatAttack &attack, MafiaNet::Packet *packet) {
-            QueueAttack(attack, packet);
+        net->RegisterRPC<KCDC::Shared::RPC::CombatAttack>([this](const KCDC::Shared::RPC::CombatAttack &attack, Framework::Networking::Sender sender, Framework::Networking::Replication::World &) {
+            QueueAttack(attack, sender.Guid());
         });
-        net->RegisterRPC<KCDC::Shared::RPC::PlayerLedgeGrab>([this](const KCDC::Shared::RPC::PlayerLedgeGrab &grab, MafiaNet::Packet *packet) {
-            QueueLedgeGrab(grab, packet);
+        net->RegisterRPC<KCDC::Shared::RPC::PlayerLedgeGrab>([this](const KCDC::Shared::RPC::PlayerLedgeGrab &grab, Framework::Networking::Sender sender, Framework::Networking::Replication::World &) {
+            QueueLedgeGrab(grab, sender.Guid());
         });
-        net->RegisterRPC<KCDC::Shared::RPC::CombatReaction>([this](const KCDC::Shared::RPC::CombatReaction &reaction, MafiaNet::Packet *packet) {
-            QueueReaction(reaction, packet);
+        net->RegisterRPC<KCDC::Shared::RPC::CombatReaction>([this](const KCDC::Shared::RPC::CombatReaction &reaction, Framework::Networking::Sender sender, Framework::Networking::Replication::World &) {
+            QueueReaction(reaction, sender.Guid());
         });
     }
 
-    void Presentation::QueueDoor(const KCDC::Shared::RPC::DoorInteraction &report, MafiaNet::Packet *packet) {
+    void Presentation::QueueDoor(const KCDC::Shared::RPC::DoorInteraction &report, MafiaNet::PeerGuid sender) {
         QueuedPresentation presentation;
         presentation.payload             = report;
         presentation.sequence            = report.presentationSequence;
         presentation.actorIncarnation    = report.actorIncarnation;
         presentation.actorStateEpoch     = report.actorStateEpoch;
         presentation.actorCombatRevision = report.actorCombatRevision;
-        Queue(std::move(presentation), packet);
+        Queue(std::move(presentation), sender);
     }
 
-    void Presentation::QueueAttack(const KCDC::Shared::RPC::CombatAttack &attack, MafiaNet::Packet *packet) {
+    void Presentation::QueueAttack(const KCDC::Shared::RPC::CombatAttack &attack, MafiaNet::PeerGuid sender) {
         QueuedPresentation presentation;
         presentation.payload             = attack;
         presentation.sequence            = attack.presentationSequence;
         presentation.actorIncarnation    = attack.incarnation;
         presentation.actorStateEpoch     = attack.epoch;
         presentation.actorCombatRevision = attack.combatRevision;
-        Queue(std::move(presentation), packet);
+        Queue(std::move(presentation), sender);
     }
 
-    void Presentation::QueueLedgeGrab(const KCDC::Shared::RPC::PlayerLedgeGrab &grab, MafiaNet::Packet *packet) {
+    void Presentation::QueueLedgeGrab(const KCDC::Shared::RPC::PlayerLedgeGrab &grab, MafiaNet::PeerGuid sender) {
         QueuedPresentation presentation;
         presentation.payload             = grab;
         presentation.sequence            = grab.presentationSequence;
         presentation.actorIncarnation    = grab.incarnation;
         presentation.actorStateEpoch     = grab.epoch;
         presentation.actorCombatRevision = grab.combatRevision;
-        Queue(std::move(presentation), packet);
+        Queue(std::move(presentation), sender);
     }
 
-    void Presentation::QueueReaction(const KCDC::Shared::RPC::CombatReaction &reaction, MafiaNet::Packet *packet) {
+    void Presentation::QueueReaction(const KCDC::Shared::RPC::CombatReaction &reaction, MafiaNet::PeerGuid sender) {
         QueuedPresentation presentation;
         presentation.payload             = reaction;
         presentation.sequence            = reaction.presentationSequence;
         presentation.actorIncarnation    = reaction.incarnation;
         presentation.actorStateEpoch     = reaction.epoch;
         presentation.actorCombatRevision = reaction.combatRevision;
-        Queue(std::move(presentation), packet);
+        Queue(std::move(presentation), sender);
     }
 
-    void Presentation::Queue(QueuedPresentation &&presentation, MafiaNet::Packet *packet) {
-        if (packet == nullptr) {
-            Framework::Logging::GetLogger(kLogger)->warn("Rejected {} presentation without a packet", PresentationName(presentation.payload));
-            return;
-        }
-
-        presentation.sender     = MafiaNet::ToPeerGuid(packet->guid);
+    void Presentation::Queue(QueuedPresentation &&presentation, MafiaNet::PeerGuid sender) {
+        presentation.sender     = sender;
         presentation.receivedAt = MafiaNet::GetTime();
         std::scoped_lock lock(_incomingMutex);
         if (_incoming.size() >= kMaxIncomingPresentations) {
@@ -208,24 +208,28 @@ namespace KCDC::Core {
             return;
         }
 
-        auto *replication = Framework::CoreModules::GetReplication();
-        auto *actor       = replication != nullptr ? replication->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(presentation.sender) : nullptr;
-        if (actor == nullptr) {
-            logger->warn("Rejected {} presentation from peer {} because it has no Human viewer", PresentationName(presentation.payload), static_cast<std::uint64_t>(presentation.sender));
+        auto *replication                  = Framework::CoreModules::GetReplication();
+        const std::uint64_t actorNetworkId = replication != nullptr ? replication->GetViewerId(presentation.sender) : 0;
+        std::uint8_t actorEpoch            = 0;
+        std::uint32_t actorIncarnation     = 0;
+        {
+            auto actor = replication != nullptr ? replication->GetWorld().Read<KCDC::Shared::Entities::HumanEntity>(actorNetworkId) : Framework::Networking::Replication::ConstRef<KCDC::Shared::Entities::HumanEntity>();
+            if (!actor) {
+                logger->warn("Rejected {} presentation from peer {} because it has no Human viewer", PresentationName(presentation.payload), static_cast<std::uint64_t>(presentation.sender));
+                return;
+            }
+            actorEpoch       = actor->stateEpoch;
+            actorIncarnation = actor->soul.incarnation;
+        }
+        if (presentation.actorStateEpoch != actorEpoch) {
+            logger->warn("Rejected {} presentation with a mismatched server-authored epoch: actor={} presentationSequence={} reportEpoch={} actorEpoch={}", PresentationName(presentation.payload), actorNetworkId, presentation.sequence, presentation.actorStateEpoch, actorEpoch);
             return;
         }
-        if (presentation.actorStateEpoch != actor->stateEpoch) {
-            logger->warn("Rejected {} presentation with a mismatched server-authored epoch: actor={} presentationSequence={} reportEpoch={} actorEpoch={}", PresentationName(presentation.payload), actor->GetNetworkID(), presentation.sequence, presentation.actorStateEpoch,
-                actor->stateEpoch);
-            return;
-        }
-        if (presentation.actorIncarnation != actor->soul.incarnation && !KCDC::Shared::Game::HumanSoulState::IsNewer(presentation.actorIncarnation, actor->soul.incarnation)) {
-            logger->warn("Rejected {} presentation with a stale actor incarnation: actor={} presentationSequence={} reportIncarnation={} actorIncarnation={}", PresentationName(presentation.payload), actor->GetNetworkID(), presentation.sequence, presentation.actorIncarnation,
-                actor->soul.incarnation);
+        if (presentation.actorIncarnation != actorIncarnation && !KCDC::Shared::Game::HumanSoulState::IsNewer(presentation.actorIncarnation, actorIncarnation)) {
+            logger->warn("Rejected {} presentation with a stale actor incarnation: actor={} presentationSequence={} reportIncarnation={} actorIncarnation={}", PresentationName(presentation.payload), actorNetworkId, presentation.sequence, presentation.actorIncarnation, actorIncarnation);
             return;
         }
 
-        const std::uint64_t actorNetworkId = actor->GetNetworkID();
         auto [sender, inserted]            = _senders.try_emplace(actorNetworkId);
         if (inserted) {
             sender->second.sender = presentation.sender;
@@ -265,56 +269,78 @@ namespace KCDC::Core {
     Presentation::PresentationDisposition Presentation::Process(std::uint64_t actorNetworkId, SenderPresentations &sender, std::uint64_t sequence, PendingPresentation &presentation, std::uint64_t now) {
         const auto logger = Framework::Logging::GetLogger(kLogger);
         auto *replication = Framework::CoreModules::GetReplication();
-        auto *actor       = replication != nullptr ? replication->GetEntity<KCDC::Shared::Entities::HumanEntity>(actorNetworkId) : nullptr;
-        auto *viewer      = replication != nullptr ? replication->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(sender.sender) : nullptr;
-        if (actor == nullptr || actor != viewer) {
-            logger->warn("Rejected queued {} presentation because its sender Human disappeared: actor={} peer={} presentationSequence={}", PresentationName(presentation.payload), actorNetworkId, static_cast<std::uint64_t>(sender.sender), sequence);
+        if (replication == nullptr) {
             return PresentationDisposition::Consumed;
         }
-        if (presentation.actorStateEpoch != actor->stateEpoch) {
-            logger->warn("Rejected queued {} presentation after the server-authored epoch changed: actor={} presentationSequence={} reportEpoch={} actorEpoch={}", PresentationName(presentation.payload), actorNetworkId, sequence, presentation.actorStateEpoch, actor->stateEpoch);
+        auto &world = replication->GetWorld();
+
+        // What the checks and the relays below read of the actor, copied out so that nothing is held
+        // while the relays ask for the actor's streaming peers and the door takes the actor itself.
+        std::uint8_t actorEpoch           = 0;
+        std::uint32_t actorIncarnation    = 0;
+        bool actorSoulValid               = false;
+        std::uint32_t actorCombatRevision = 0;
+        std::uint64_t actorUpdateAge      = 0;
+        MafiaNet::VirtualWorldId actorWorld {};
+        MafiaNet::PeerGuid actorOwner = MafiaNet::UNASSIGNED_PEER_GUID;
+        {
+            auto actor = replication->GetViewerId(sender.sender) == actorNetworkId ? world.Read<KCDC::Shared::Entities::HumanEntity>(actorNetworkId) : Framework::Networking::Replication::ConstRef<KCDC::Shared::Entities::HumanEntity>();
+            if (!actor) {
+                logger->warn("Rejected queued {} presentation because its sender Human disappeared: actor={} peer={} presentationSequence={}", PresentationName(presentation.payload), actorNetworkId, static_cast<std::uint64_t>(sender.sender), sequence);
+                return PresentationDisposition::Consumed;
+            }
+            actorEpoch          = actor->stateEpoch;
+            actorIncarnation    = actor->soul.incarnation;
+            actorSoulValid      = actor->soul.valid;
+            actorCombatRevision = actor->combatRevision;
+            actorUpdateAge      = actor->GetUpdateAge();
+            actorWorld          = actor->GetVirtualWorld();
+            actorOwner          = actor->ownerGUID;
+        }
+        if (presentation.actorStateEpoch != actorEpoch) {
+            logger->warn("Rejected queued {} presentation after the server-authored epoch changed: actor={} presentationSequence={} reportEpoch={} actorEpoch={}", PresentationName(presentation.payload), actorNetworkId, sequence, presentation.actorStateEpoch, actorEpoch);
             return PresentationDisposition::Consumed;
         }
 
         bool deferred              = false;
         const char *deferredReason = nullptr;
-        if (presentation.actorIncarnation != actor->soul.incarnation) {
-            if (KCDC::Shared::Game::HumanSoulState::IsNewer(presentation.actorIncarnation, actor->soul.incarnation)) {
+        if (presentation.actorIncarnation != actorIncarnation) {
+            if (KCDC::Shared::Game::HumanSoulState::IsNewer(presentation.actorIncarnation, actorIncarnation)) {
                 deferred       = true;
                 deferredReason = "actor incarnation";
             }
             else {
                 logger->warn("Rejected queued {} presentation after a newer actor incarnation arrived: actor={} presentationSequence={} reportIncarnation={} actorIncarnation={}", PresentationName(presentation.payload), actorNetworkId, sequence, presentation.actorIncarnation,
-                    actor->soul.incarnation);
+                    actorIncarnation);
                 return PresentationDisposition::Consumed;
             }
         }
-        else if (!actor->soul.valid) {
+        else if (!actorSoulValid) {
             deferred       = true;
             deferredReason = "valid actor soul";
         }
 
-        const bool exactCombatRevision = presentation.actorCombatRevision == actor->combatRevision;
-        if (!deferred && !exactCombatRevision && KCDC::Shared::Entities::HumanEntity::IsCombatRevisionNewer(presentation.actorCombatRevision, actor->combatRevision)) {
+        const bool exactCombatRevision = presentation.actorCombatRevision == actorCombatRevision;
+        if (!deferred && !exactCombatRevision && KCDC::Shared::Entities::HumanEntity::IsCombatRevisionNewer(presentation.actorCombatRevision, actorCombatRevision)) {
             deferred       = true;
             deferredReason = "combat revision";
         }
         if (deferred) {
             if (now >= presentation.receivedAt && now - presentation.receivedAt >= kMaxDeferralMs) {
-                logger->warn("Expired deferred {} presentation: actor={} presentationSequence={} reason={} waitedMs={} reportRevision={} actorRevision={} actorUpdateAgeMs={}", PresentationName(presentation.payload), actorNetworkId, sequence, deferredReason, now - presentation.receivedAt, presentation.actorCombatRevision, actor->combatRevision, actor->GetUpdateAge());
+                logger->warn("Expired deferred {} presentation: actor={} presentationSequence={} reason={} waitedMs={} reportRevision={} actorRevision={} actorUpdateAgeMs={}", PresentationName(presentation.payload), actorNetworkId, sequence, deferredReason, now - presentation.receivedAt, presentation.actorCombatRevision, actorCombatRevision, actorUpdateAge);
                 return PresentationDisposition::Consumed;
             }
             return PresentationDisposition::Deferred;
         }
 
         if (const auto *door = std::get_if<KCDC::Shared::RPC::DoorInteraction>(&presentation.payload)) {
-            _door->ProcessInteraction(*door, *actor);
+            _door->ProcessInteraction(*door, actorNetworkId);
         }
         else if (const auto *grab = std::get_if<KCDC::Shared::RPC::PlayerLedgeGrab>(&presentation.payload)) {
             // One edge, no lifecycle to accept and no durable state to fold:
             // the identity checks above are the whole of what the server has
             // to say about it.
-            KCDC::Features::Player::Ledge::Relay(*grab, *actor);
+            KCDC::Features::Player::Ledge::Relay(*grab, actorNetworkId, actorOwner);
         }
         else if (const auto *reaction = std::get_if<KCDC::Shared::RPC::CombatReaction>(&presentation.payload)) {
             if (_combat->WasCancelled(actorNetworkId, reaction->opponentNetworkId, presentation.receivedAt)) {
@@ -324,18 +350,20 @@ namespace KCDC::Core {
             // checked here, but the player it names can: the other side of
             // the exchange has to be someone else who is in the session.
             const auto namesOtherPlayer = [&](std::uint64_t networkId) {
-                auto *other = networkId != 0 ? replication->GetEntity<KCDC::Shared::Entities::HumanEntity>(networkId) : nullptr;
-                if (other != nullptr) {
-                    return other != actor && other->GetVirtualWorld() == actor->GetVirtualWorld();
+                if (networkId == 0) {
+                    return false;
                 }
-                auto *npc = replication->GetEntity<KCDC::Shared::Entities::NpcEntity>(networkId);
-                return npc != nullptr && npc->alive && npc->GetVirtualWorld() == actor->GetVirtualWorld();
+                if (auto other = world.Read<KCDC::Shared::Entities::HumanEntity>(networkId)) {
+                    return networkId != actorNetworkId && other->GetVirtualWorld() == actorWorld;
+                }
+                auto npc = world.Read<KCDC::Shared::Entities::NpcEntity>(networkId);
+                return npc && npc->alive && npc->GetVirtualWorld() == actorWorld;
             };
             if (!reaction->NamesOnlyOtherPlayers(namesOtherPlayer)) {
                 logger->warn("Rejected combat reaction naming no other player in the session: actor={} presentationSequence={} kind={} opponent={}", actorNetworkId, sequence, reaction->KindName(), reaction->opponentNetworkId);
                 return PresentationDisposition::Consumed;
             }
-            _combat->RelayReaction(*reaction, *actor);
+            _combat->RelayReaction(*reaction, actorNetworkId, actorOwner);
         }
         else {
             const KCDC::Shared::RPC::CombatAttack &attack = std::get<KCDC::Shared::RPC::CombatAttack>(presentation.payload);
@@ -357,7 +385,7 @@ namespace KCDC::Core {
             // Consume the terminal even after cancellation so the next Press
             // can open a fresh generation. A held pre-cancel Press cannot commit.
             if (!_combat->WasCancelled(actorNetworkId, sender.attackOpponent, sender.attackReceivedAt) && !_combat->WasCancelled(actorNetworkId, attack.opponentNetworkId, presentation.receivedAt)) {
-                _combat->Relay(attack, *actor);
+                _combat->Relay(attack, actorNetworkId, actorOwner);
             }
         }
         return PresentationDisposition::Consumed;

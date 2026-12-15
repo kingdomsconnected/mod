@@ -29,6 +29,7 @@
 #include "presentation.h"
 
 #include <integrations/server/instance.h>
+#include <networking/replication/world.h>
 
 #include <cstdint>
 #include <string>
@@ -46,13 +47,16 @@ namespace KCDC {
         void LoadWorldResources();
         void PreShutdown() override;
         void PostUpdate() override;
-        void OnPlayerConnect(const Framework::Integrations::Server::PlayerConnectionData &data) override;
-        void OnPlayerDisconnect(MafiaNet::PeerGuid guid) override;
+        // The five overrides below are called on the packet thread (Framework 42). Each runs its body on the
+        // script thread and waits for it: there the world is this thread's alone, as the tick's was, so the
+        // services are touched exactly as from PostUpdate, and the avatar is still alive while a disconnect runs.
+        void OnPlayerConnect(const Framework::Integrations::Server::PlayerConnectionData &data, Framework::Networking::Replication::World &world) override;
+        void OnPlayerDisconnect(MafiaNet::PeerGuid guid, Framework::Networking::Replication::World &world) override;
         // The spawn barrier opening is the body standing at its spawn.
-        void OnPlayerReady(MafiaNet::PeerGuid guid) override;
+        void OnPlayerReady(MafiaNet::PeerGuid guid, Framework::Networking::Replication::World &world) override;
 
-        void OnChatMessage(uint64_t senderNetworkId, const std::string &text) override;
-        void OnChatCommand(uint64_t senderNetworkId, const std::string &text, const std::string &command, const std::vector<std::string> &args) override;
+        void OnChatMessage(uint64_t senderNetworkId, const std::string &text, Framework::Networking::Replication::World &world) override;
+        void OnChatCommand(uint64_t senderNetworkId, const std::string &text, const std::string &command, const std::vector<std::string> &args, Framework::Networking::Replication::World &world) override;
 
         void ModuleRegister(Framework::Scripting::Engine *engine) override;
 

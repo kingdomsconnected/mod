@@ -4,6 +4,7 @@
 
 #include <core_modules.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 
 #include <mafianet/virtual_world.h>
 
@@ -26,32 +27,33 @@ namespace KCDC::Features::Siege {
         float seconds = 0.0F;
     };
 
-    /** Every replicated `Entity` in `virtualWorld`, or in every world for nothing. */
+    /** The network ids of every replicated `Entity` in `virtualWorld`, or in every world for nothing. Takes each one in turn: call with no handle held. */
     template <typename Entity>
-    std::vector<Entity *> CollectSiegeEntities(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
-        std::vector<Entity *> entities;
+    std::vector<std::uint64_t> CollectSiegeEntities(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
+        std::vector<std::uint64_t> entities;
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Entity>([&](Entity *entity) {
-                if (Shared::Entities::InWorld(entity, virtualWorld)) {
-                    entities.push_back(entity);
+            replication->GetWorld().ForEachRead<Entity>([&](Framework::Networking::Replication::ConstRef<Entity> &entity) {
+                if (Shared::Entities::InWorld(&*entity, virtualWorld)) {
+                    entities.push_back(entity.Id());
                 }
             });
         }
         return entities;
     }
 
-    /** The live `Entity` a network id names, or nullptr. */
+    /** `networkId` when it names a live `Entity`, or 0. Takes no lock. */
     template <typename Entity>
-    Entity *FindSiegeEntity(std::uint64_t networkId) {
+    std::uint64_t FindSiegeEntity(std::uint64_t networkId) {
         auto *replication = Framework::CoreModules::GetReplication();
-        return replication != nullptr && networkId != 0 ? replication->GetEntity<Entity>(networkId) : nullptr;
+        return replication != nullptr && networkId != 0 && replication->GetWorld().Is<Entity>(networkId) ? networkId : 0;
     }
 
     /**
      * Takes a blast's share off every live NPC within `radius` of `point`.
      * An NPC's health is the server's ledger; a player's is its own client's.
      * Measured first and applied after, each resolved again: a handler of the
-     * `npcDamage` this raises may despawn another of them.
+     * `npcDamage` this raises may despawn another of them. Call with no
+     * handle held.
      */
     void HarmNpcsInBlast(MafiaNet::VirtualWorldId virtualWorld, const glm::vec3 &point, float damage, float radius, std::uint64_t attackerNetworkId);
 } // namespace KCDC::Features::Siege

@@ -3,6 +3,7 @@
 #include "features/smart_object/smart_object_service.h"
 
 #include "core/server.h"
+#include "core/tick_rpc.h"
 #include "features/player/player_roster.h"
 #include "shared/features/crafting/alchemy_protocol.h"
 #include "shared/features/crafting/custom_recipe_message.h"
@@ -46,10 +47,13 @@ namespace KCDC::Features::Crafting {
 
         /** Base XP on one skill's track; the owner applies its own multipliers. */
         void AddSkillXp(std::uint64_t playerId, std::uint32_t skill, double xp) {
-            auto *human     = KCDC::Features::Player::Players::Find(playerId);
             const int track = KCDC::Shared::Game::FindProgressionTrack(KCDC::Shared::Game::ProgressionTrackKind::Skill, skill);
-            if (human != nullptr && track >= 0) {
-                Server::Get()->GetProgression().AddXp(human, static_cast<std::uint8_t>(track), xp, true);
+            if (track < 0) {
+                return;
+            }
+            // The modules call their hooks with no handle held; AddXp only sends an order to the owner.
+            if (auto human = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity>(KCDC::Features::Player::Players::Find(playerId))) {
+                Server::Get()->GetProgression().AddXp(&*human, static_cast<std::uint8_t>(track), xp, true);
             }
         }
     } // namespace
@@ -107,19 +111,19 @@ namespace KCDC::Features::Crafting {
     }
 
     void CraftingService::Install() {
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::AlchemyRequest>([this](const KCDC::Shared::RPC::AlchemyRequest &request, MafiaNet::Packet *packet) {
-            if (packet != nullptr && request.valid) {
-                Receive(MafiaNet::ToPeerGuid(packet->guid), request.body);
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::AlchemyRequest>([this](const KCDC::Shared::RPC::AlchemyRequest &request, Framework::Networking::Sender sender) {
+            if (request.valid) {
+                Receive(sender.Guid(), request.body);
             }
         });
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::SmithingBegin>([this](const KCDC::Shared::RPC::SmithingBegin &request, MafiaNet::Packet *packet) {
-            if (packet != nullptr && request.IsSane()) {
-                ReceiveSmithing({MafiaNet::ToPeerGuid(packet->guid), request, std::nullopt});
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::SmithingBegin>([this](const KCDC::Shared::RPC::SmithingBegin &request, Framework::Networking::Sender sender) {
+            if (request.IsSane()) {
+                ReceiveSmithing({sender.Guid(), request, std::nullopt});
             }
         });
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::SmithingFinish>([this](const KCDC::Shared::RPC::SmithingFinish &report, MafiaNet::Packet *packet) {
-            if (packet != nullptr && report.IsSane()) {
-                ReceiveSmithing({MafiaNet::ToPeerGuid(packet->guid), std::nullopt, report});
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::SmithingFinish>([this](const KCDC::Shared::RPC::SmithingFinish &report, Framework::Networking::Sender sender) {
+            if (report.IsSane()) {
+                ReceiveSmithing({sender.Guid(), std::nullopt, report});
             }
         });
     }
@@ -148,8 +152,8 @@ namespace KCDC::Features::Crafting {
     }
 
     std::optional<AlchemyActor> CraftingService::Actor(std::uint64_t playerId) const {
-        const auto *human = KCDC::Features::Player::Players::Find(playerId);
-        if (human == nullptr) {
+        const auto human = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity>(KCDC::Features::Player::Players::Find(playerId));
+        if (!human) {
             return std::nullopt;
         }
         AlchemyActor actor;
@@ -164,10 +168,15 @@ namespace KCDC::Features::Crafting {
     }
 
     bool CraftingService::Snapshot(std::uint64_t playerId, KCDC::Features::Player::SoulSnapshot &soul, std::string &error) const {
-        const auto *human = KCDC::Features::Player::Players::Find(playerId);
-        if (human == nullptr) {
-            error = "playerNotConnected";
-            return false;
+        // Only the health is read off the body; take it now and let go.
+        float health = 0.0F;
+        {
+            const auto human = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity>(KCDC::Features::Player::Players::Find(playerId));
+            if (!human) {
+                error = "playerNotConnected";
+                return false;
+            }
+            health = human->soul.valid ? human->soul.resources[KCDC::Shared::Game::HumanSoulState::kHealth].current : 0.0F;
         }
         // Skills and perks are the owner's, checked by the progression
         // module; nothing before the first accepted digest can stand in.
@@ -211,7 +220,7 @@ namespace KCDC::Features::Crafting {
                 soul.profile.effects.push_back({std::to_string(observed.buff.handle), guid, std::nullopt});
             }
         }
-        soul.profile.health = human->soul.valid ? human->soul.resources[KCDC::Shared::Game::HumanSoulState::kHealth].current : 0.0F;
+        soul.profile.health = health;
         return true;
     }
 
@@ -237,23 +246,26 @@ namespace KCDC::Features::Crafting {
     }
 
     void CraftingService::PushSmithingClosed(std::uint64_t playerId, std::uint32_t session, KCDC::Shared::RPC::SmithingCloseReason reason) const {
-        const auto *human = KCDC::Features::Player::Players::Find(playerId);
-        if (human == nullptr) {
+        MafiaNet::PeerGuid owner = MafiaNet::UNASSIGNED_PEER_GUID;
+        if (const auto human = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity>(KCDC::Features::Player::Players::Find(playerId))) {
+            owner = human->ownerGUID;
+        }
+        else {
             return;
         }
         KCDC::Shared::RPC::SmithingClosed message;
         message.session = session;
         message.reason  = static_cast<std::uint8_t>(reason);
-        Framework::CoreModules::GetNetworkPeer()->SendRPC(message, MafiaNet::ToGuid(human->ownerGUID), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        Framework::CoreModules::GetNetworkPeer()->SendRPC(message, MafiaNet::ToGuid(owner), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
     }
 
     void CraftingService::HandleSmithing(const IncomingSmithing &message) {
-        auto *human = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(message.peer);
-        if (human == nullptr) {
+        // Ids only: the modules raise synchronous script events, so no handle is held across them.
+        const std::uint64_t playerId = Framework::CoreModules::GetReplication()->GetViewerId(message.peer);
+        if (!KCDC::Core::EntityWorld().Is<KCDC::Shared::Entities::HumanEntity>(playerId)) {
             return;
         }
-        const auto playerId = human->GetNetworkID();
-        auto actor          = SmithingActorOf(playerId);
+        auto actor = SmithingActorOf(playerId);
         if (!actor) {
             return;
         }
@@ -274,10 +286,10 @@ namespace KCDC::Features::Crafting {
         else {
             Framework::Logging::GetLogger(kLogger)->debug("Player {} smithing character unavailable: {}", playerId, error);
         }
-        const auto *station = FindStation(message.begin->station, actor->level, KCDC::Shared::Game::CraftKind::Smithing, human->GetVirtualWorld());
+        const auto *station = FindStation(message.begin->station, actor->level, KCDC::Shared::Game::CraftKind::Smithing, actor->virtualWorld);
         const auto reply    = station == nullptr ? SmithingReply {KCDC::Shared::RPC::SmithingCode::UnknownStation, 0} : _smithing.Begin(*actor, std::string(station->id), message.begin->recipe);
         // A veto handler can disconnect the player; answer only a connection that is still theirs.
-        if (Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(message.peer) == human) {
+        if (Framework::CoreModules::GetReplication()->GetViewerId(message.peer) == playerId) {
             KCDC::Shared::RPC::SmithingVerdict verdict;
             verdict.request = message.begin->request;
             verdict.session = reply.session;
@@ -316,8 +328,11 @@ namespace KCDC::Features::Crafting {
     }
 
     void CraftingService::Push(std::uint64_t playerId, const std::string &op, const std::string &reason) {
-        const auto *human = KCDC::Features::Player::Players::Find(playerId);
-        if (human == nullptr) {
+        MafiaNet::PeerGuid owner = MafiaNet::UNASSIGNED_PEER_GUID;
+        if (const auto human = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity>(KCDC::Features::Player::Players::Find(playerId))) {
+            owner = human->ownerGUID;
+        }
+        else {
             return;
         }
         auto response = Response(playerId, "", op, _alchemy.Current(playerId));
@@ -334,16 +349,16 @@ namespace KCDC::Features::Crafting {
             }
             response["character"] = CharacterView(playerId, character);
         }
-        Send(human->ownerGUID, response);
+        Send(owner, response);
     }
 
     void CraftingService::Handle(MafiaNet::PeerGuid peer, const nlohmann::json &request) {
-        auto *human = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(peer);
-        if (human == nullptr) {
+        // Ids only: the module raises synchronous script events, so no handle is held across them.
+        const std::uint64_t playerId = Framework::CoreModules::GetReplication()->GetViewerId(peer);
+        if (!KCDC::Core::EntityWorld().Is<KCDC::Shared::Entities::HumanEntity>(playerId)) {
             return;
         }
-        const auto playerId = human->GetNetworkID();
-        auto actor          = Actor(playerId);
+        auto actor = Actor(playerId);
         if (!actor) {
             return;
         }
@@ -371,7 +386,7 @@ namespace KCDC::Features::Crafting {
         else if (op == "start") {
             std::uint64_t guid = 0;
             KCDC::Shared::Crafting::ReadIdentity(request, "station", guid);
-            const auto *station = FindStation(guid, actor->level, KCDC::Shared::Game::CraftKind::Alchemy, human->GetVirtualWorld());
+            const auto *station = FindStation(guid, actor->level, KCDC::Shared::Game::CraftKind::Alchemy, actor->virtualWorld);
             if (station == nullptr || _smithing.SessionOf(playerId)) {
                 // One craft at a time: a workpiece on the anvil holds the player.
                 reply      = _alchemy.Current(playerId);
@@ -405,7 +420,7 @@ namespace KCDC::Features::Crafting {
         }
 
         // A veto handler can disconnect the player; answer only a connection that is still theirs.
-        if (Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(peer) != human) {
+        if (Framework::CoreModules::GetReplication()->GetViewerId(peer) != playerId) {
             DispatchEvents();
             return;
         }
@@ -540,12 +555,12 @@ namespace KCDC::Features::Crafting {
                 return request.peer == peer;
             });
         }
-        auto *human = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(peer);
-        if (human == nullptr) {
+        const std::uint64_t playerId = Framework::CoreModules::GetReplication()->GetViewerId(peer);
+        if (!KCDC::Core::EntityWorld().Is<KCDC::Shared::Entities::HumanEntity>(playerId)) {
             return;
         }
-        _alchemy.End(human->GetNetworkID(), "disconnected");
-        _smithing.End(human->GetNetworkID(), "disconnected");
+        _alchemy.End(playerId, "disconnected");
+        _smithing.End(playerId, "disconnected");
         DispatchEvents();
     }
 
@@ -590,7 +605,7 @@ namespace KCDC::Features::Crafting {
     }
 
     bool CraftingService::SetKnowledge(std::uint64_t playerId, const std::string &recipe, std::uint32_t mask) {
-        if (KCDC::Features::Player::Players::Find(playerId) == nullptr || !_alchemy.SetKnowledge(playerId, recipe, mask)) {
+        if (KCDC::Features::Player::Players::Find(playerId) == 0 || !_alchemy.SetKnowledge(playerId, recipe, mask)) {
             return false;
         }
         Push(playerId, "character");

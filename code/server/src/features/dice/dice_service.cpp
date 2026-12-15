@@ -1,8 +1,10 @@
 #include "features/dice/dice_service.h"
 
+#include "core/tick_rpc.h"
 #include "features/dice/dice_scripting.h"
 #include "features/npc/npc_verbs.h"
 #include "features/player/player_roster.h"
+#include "shared/features/npc/npc_entity.h"
 #include "shared/features/player/player_entity.h"
 
 #include <core_modules.h>
@@ -72,11 +74,11 @@ namespace KCDC::Features::Dice {
         }
         _installed = true;
 
-        net->RegisterRPC<Shared::RPC::DiceMove>([this](const Shared::RPC::DiceMove &move, MafiaNet::Packet *packet) {
-            OnMove(move, packet);
+        KCDC::Core::RegisterTickRPC<Shared::RPC::DiceMove>([this](const Shared::RPC::DiceMove &move, Framework::Networking::Sender sender) {
+            OnMove(move, sender);
         });
-        net->RegisterRPC<Shared::RPC::DiceLeave>([this](const Shared::RPC::DiceLeave &leave, MafiaNet::Packet *packet) {
-            OnLeave(leave, packet);
+        KCDC::Core::RegisterTickRPC<Shared::RPC::DiceLeave>([this](const Shared::RPC::DiceLeave &leave, Framework::Networking::Sender sender) {
+            OnLeave(leave, sender);
         });
     }
 
@@ -85,34 +87,58 @@ namespace KCDC::Features::Dice {
             error = "names must contain at most 64 UTF-8 bytes and no control characters";
             return 0;
         }
-        Shared::Entities::HumanEntity *first  = Player::Players::Find(firstNetworkId);
-        Shared::Entities::HumanEntity *second = Player::Players::Find(secondNetworkId);
+        const std::uint64_t firstId  = Player::Players::Find(firstNetworkId);
+        const std::uint64_t secondId = Player::Players::Find(secondNetworkId);
         // An NPC takes the second seat only: the first seat's client is the
         // one that shows the table to everybody nearby.
-        Shared::Entities::NpcEntity *npc = second == nullptr ? Npc::Npcs::Find(secondNetworkId) : nullptr;
-        if (first == nullptr && Npc::Npcs::Find(firstNetworkId) != nullptr) {
+        const std::uint64_t npcId = secondId == 0 ? Npc::Npcs::Find(secondNetworkId) : 0;
+        if (firstId == 0 && Npc::Npcs::Find(firstNetworkId) != 0) {
             error = "an NPC can only take the second seat";
             return 0;
         }
-        if (first == nullptr || (second == nullptr && npc == nullptr)) {
+        if (firstId == 0 || (secondId == 0 && npcId == 0)) {
             error = "both players must be connected";
             return 0;
         }
-        if (first == second) {
+        if (firstId == secondId) {
             error = "a player cannot play against themselves";
             return 0;
         }
-        if (npc != nullptr && (!npc->alive || npc->IsAnimal())) {
-            error = "the NPC must be a living human";
-            return 0;
+
+        // What the seats need of both bodies, copied under one handle and let go before anything else runs.
+        MafiaNet::VirtualWorldId firstWorld  = {};
+        MafiaNet::VirtualWorldId secondWorld = {};
+        glm::vec3 firstPosition {};
+        glm::vec3 secondPosition {};
+        std::array<MafiaNet::PeerGuid, 2> owners {MafiaNet::UNASSIGNED_PEER_GUID, MafiaNet::UNASSIGNED_PEER_GUID};
+        std::string firstName;
+        std::string secondName;
+        {
+            auto [first, second, npc] = KCDC::Core::EntityWorld().Read<Shared::Entities::HumanEntity, Shared::Entities::HumanEntity, Shared::Entities::NpcEntity>(firstId, secondId, npcId);
+            if (!first || (!second && !npc)) {
+                error = "both players must be connected";
+                return 0;
+            }
+            if (npc && (!npc->alive || npc->IsAnimal())) {
+                error = "the NPC must be a living human";
+                return 0;
+            }
+            firstWorld     = first->GetVirtualWorld();
+            firstPosition  = first->position;
+            firstName      = first->nickname;
+            owners[0]      = first->ownerGUID;
+            secondWorld    = second ? second->GetVirtualWorld() : npc->GetVirtualWorld();
+            secondPosition = second ? second->position : npc->position;
+            secondName     = second ? second->nickname : npc->name;
+            if (second) {
+                owners[1] = second->ownerGUID;
+            }
         }
         if (MatchOf(firstNetworkId) != 0 || MatchOf(secondNetworkId) != 0) {
             error = "one of the players is already playing dice";
             return 0;
         }
-        const auto secondWorld         = second != nullptr ? second->GetVirtualWorld() : npc->GetVirtualWorld();
-        const glm::vec3 secondPosition = second != nullptr ? second->position : npc->position;
-        if (first->GetVirtualWorld() != secondWorld || glm::distance(first->position, secondPosition) > kMaxSeparation) {
+        if (firstWorld != secondWorld || glm::distance(firstPosition, secondPosition) > kMaxSeparation) {
             error = "the players must stand together at a dice table";
             return 0;
         }
@@ -132,7 +158,7 @@ namespace KCDC::Features::Dice {
         Match match(targetScore, firstSeat);
         match.matchId  = matchId;
         match.players  = {firstNetworkId, secondNetworkId};
-        if (npc != nullptr) {
+        if (npcId != 0) {
             match.scriptSeat = 1;
         }
         match.deadline = Now() + kTurnTimeoutMs;
@@ -144,10 +170,9 @@ namespace KCDC::Features::Dice {
         }
 
         // The anchor both clients search for the table around.
-        const glm::vec3 anchor = (first->position + secondPosition) * 0.5F;
+        const glm::vec3 anchor = (firstPosition + secondPosition) * 0.5F;
         for (std::uint8_t seat = 0; seat < 2; ++seat) {
-            Shared::Entities::HumanEntity *player = seat == 0 ? first : second;
-            if (player == nullptr) {
+            if (seat == 1 && secondId == 0) {
                 continue;
             }
             Shared::RPC::DiceMatchStart start;
@@ -162,11 +187,11 @@ namespace KCDC::Features::Dice {
             start.deals             = deals;
             start.names             = names;
             if (auto *net = Framework::CoreModules::GetNetworkPeer()) {
-                net->SendRPC(start, MafiaNet::ToGuid(player->ownerGUID), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+                net->SendRPC(start, MafiaNet::ToGuid(owners[seat]), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
             }
         }
 
-        Framework::Logging::GetLogger(kLogger)->info("Match {}: '{}' against '{}' to {}, seat {} throws first", matchId, first->nickname, second != nullptr ? second->nickname : npc->name, targetScore, firstSeat);
+        Framework::Logging::GetLogger(kLogger)->info("Match {}: '{}' against '{}' to {}, seat {} throws first", matchId, firstName, secondName, targetScore, firstSeat);
         _events.push_back([=] {
             Scripting::Events::DiceMatchStart(matchId, firstNetworkId, secondNetworkId, targetScore);
         });
@@ -228,8 +253,8 @@ namespace KCDC::Features::Dice {
         std::vector<std::pair<std::uint32_t, std::uint8_t>> deserted;
         for (const auto &[matchId, match] : _matches) {
             if (match.scriptSeat != Shared::Game::Dice::kNoSeat) {
-                const Shared::Entities::NpcEntity *npc = Npc::Npcs::Find(match.players[match.scriptSeat]);
-                if (npc == nullptr || !npc->alive) {
+                const Framework::Networking::Replication::ConstRef<Shared::Entities::NpcEntity> npc = KCDC::Core::EntityWorld().Read<Shared::Entities::NpcEntity>(match.players[match.scriptSeat]);
+                if (!npc || !npc->alive) {
                     deserted.emplace_back(matchId, static_cast<std::uint8_t>(match.scriptSeat ^ 1));
                     continue;
                 }
@@ -258,12 +283,12 @@ namespace KCDC::Features::Dice {
         End(matchId, Shared::Game::Dice::EndReason::Left, static_cast<std::uint8_t>(loser ^ 1));
     }
 
-    void DiceService::OnMove(const Shared::RPC::DiceMove &move, MafiaNet::Packet *packet) {
+    void DiceService::OnMove(const Shared::RPC::DiceMove &move, const Framework::Networking::Sender &sender) {
         if (!move.IsSane()) {
             return;
         }
         std::uint8_t seat = 0;
-        Match *match      = FindBySender(packet, move.matchId, seat);
+        Match *match      = FindBySender(sender, move.matchId, seat);
         if (match == nullptr) {
             return;
         }
@@ -274,12 +299,11 @@ namespace KCDC::Features::Dice {
         if (move.moveIndex != match->moves || !Commit(*match, seat, static_cast<Shared::Game::Dice::MoveKind>(move.kind), move.heldMask)) {
             Framework::Logging::GetLogger(kLogger)->warn("Match {}: refused move {} from seat {} (kind {}, held {:#04x})", matchId, move.moveIndex, seat, move.kind, move.heldMask);
             Shared::RPC::DiceRefuse refuse;
-            refuse.matchId                       = matchId;
-            refuse.moveIndex                     = move.moveIndex;
-            auto *net                            = Framework::CoreModules::GetNetworkPeer();
-            Shared::Entities::HumanEntity *mover = Player::Players::Find(moverId);
-            if (net != nullptr && mover != nullptr) {
-                net->SendRPC(refuse, MafiaNet::ToGuid(mover->ownerGUID), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+            refuse.matchId   = matchId;
+            refuse.moveIndex = move.moveIndex;
+            auto *net        = Framework::CoreModules::GetNetworkPeer();
+            if (net != nullptr) {
+                SendToPlayer(moverId, refuse);
             }
         }
     }
@@ -329,12 +353,12 @@ namespace KCDC::Features::Dice {
         return true;
     }
 
-    void DiceService::OnLeave(const Shared::RPC::DiceLeave &leave, MafiaNet::Packet *packet) {
+    void DiceService::OnLeave(const Shared::RPC::DiceLeave &leave, const Framework::Networking::Sender &sender) {
         if (!leave.IsSane()) {
             return;
         }
         std::uint8_t seat = 0;
-        Match *match      = FindBySender(packet, leave.matchId, seat);
+        Match *match      = FindBySender(sender, leave.matchId, seat);
         if (match == nullptr) {
             return;
         }
@@ -439,18 +463,18 @@ namespace KCDC::Features::Dice {
         _emitting = false;
     }
 
-    DiceService::Match *DiceService::FindBySender(MafiaNet::Packet *packet, std::uint32_t matchId, std::uint8_t &seat) {
-        Shared::Entities::HumanEntity *sender = packet != nullptr ? Player::Players::FromPacket(packet) : nullptr;
-        auto found                            = _matches.find(matchId);
-        if (sender == nullptr || found == _matches.end()) {
+    DiceService::Match *DiceService::FindBySender(const Framework::Networking::Sender &sender, std::uint32_t matchId, std::uint8_t &seat) {
+        const std::uint64_t senderId = Player::Players::Find(sender.Avatar());
+        auto found                   = _matches.find(matchId);
+        if (senderId == 0 || found == _matches.end()) {
             return nullptr;
         }
         Match &match = found->second;
-        if (match.players[0] == sender->GetNetworkID()) {
+        if (match.players[0] == senderId) {
             seat = 0;
             return &match;
         }
-        if (match.players[1] == sender->GetNetworkID()) {
+        if (match.players[1] == senderId) {
             seat = 1;
             return &match;
         }
@@ -464,9 +488,24 @@ namespace KCDC::Features::Dice {
             return;
         }
         for (const std::uint64_t playerId : match.players) {
-            if (Shared::Entities::HumanEntity *player = Player::Players::Find(playerId)) {
-                net->SendRPC(payload, MafiaNet::ToGuid(player->ownerGUID), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
-            }
+            SendToPlayer(playerId, payload);
         }
+    }
+
+    template <typename Payload>
+    void DiceService::SendToPlayer(std::uint64_t playerId, Payload &payload) {
+        auto *net = Framework::CoreModules::GetNetworkPeer();
+        if (net == nullptr) {
+            return;
+        }
+        MafiaNet::PeerGuid owner = MafiaNet::UNASSIGNED_PEER_GUID;
+        {
+            const Framework::Networking::Replication::ConstRef<Shared::Entities::HumanEntity> player = KCDC::Core::EntityWorld().Read<Shared::Entities::HumanEntity>(playerId);
+            if (!player) {
+                return;
+            }
+            owner = player->ownerGUID;
+        }
+        net->SendRPC(payload, MafiaNet::ToGuid(owner), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
     }
 } // namespace KCDC::Features::Dice

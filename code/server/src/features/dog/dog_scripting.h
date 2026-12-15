@@ -1,5 +1,6 @@
 #pragma once
 
+#include <networking/replication/world.h>
 #include <unordered_map>
 
 #include "shared/features/dog/dog_entity.h"
@@ -23,7 +24,7 @@ namespace KCDC::Scripting {
         Dog(std::uint64_t networkId): Framework::Scripting::Builtins::Entity(networkId) {}
 
         // The live dog, or nullptr once it has been despawned.
-        Shared::Entities::DogEntity *ResolveDog() const;
+        Framework::Networking::Replication::Ref<Shared::Entities::DogEntity> ResolveDog() const;
 
         // The soul GUID the body was spawned against.
         std::string GetSoul() const;

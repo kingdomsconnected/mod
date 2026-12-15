@@ -24,17 +24,14 @@ namespace KCDC::Features::Player {
     // Like Horses, no V8: the chat commands and the scripting bindings are two callers of it.
     class Players final {
       public:
-        // The body with this NetworkID, or nullptr for an id that names nobody.
-        static Shared::Entities::HumanEntity *Find(std::uint64_t networkId);
+        // The id of the body with this NetworkID, or 0 for an id that names no player. Take the body with `World::Write<HumanEntity>`; asks for no handle itself.
+        static std::uint64_t Find(std::uint64_t networkId);
 
-        // The player whose connection a packet came in on, or nullptr. A report's sender is always read from here, never from the message.
-        static Shared::Entities::HumanEntity *FromPacket(MafiaNet::Packet *packet);
+        // The id of the player a name or a connection slot refers to, or 0. An exact name wins over a prefix, and a prefix matching more than one player sets `ambiguous` rather than guessing. A numeric query is tried as a slot too, so a player called "3" still answers to "3".
+        static std::uint64_t FindByName(std::string_view query, bool &ambiguous);
 
-        // The player a name or a connection slot refers to. An exact name wins over a prefix, and a prefix matching more than one player sets `ambiguous` rather than guessing. A numeric query is tried as a slot too, so a player called "3" still answers to "3".
-        static Shared::Entities::HumanEntity *FindByName(std::string_view query, bool &ambiguous);
-
-        // The player carrying this one on their shoulder, or nullptr. Read off the carriers' own `carriedNetworkId`, which is the one record of a carry.
-        static Shared::Entities::HumanEntity *CarrierOf(std::uint64_t carriedNetworkId);
+        // The id of the player carrying this one on their shoulder, or 0. Read off the carriers' own `carriedNetworkId`, which is the one record of a carry.
+        static std::uint64_t CarrierOf(std::uint64_t carriedNetworkId);
 
         // Asks a player's own client to put down whatever body is on their shoulder, with the game's own put-down unless `immediate`; a client carrying nothing ignores it. The carry ends when that client reports the put-down, which raises `playerPutDown` like any other -- unless the server already ended it. False when there is no connection to ask.
         static bool PutDown(Shared::Entities::HumanEntity *carrier, bool immediate);
@@ -68,9 +65,13 @@ namespace KCDC::Features::Player {
 
         // Grants items into a player's inventory, which the server holds; their game shows them a tick later. False for a player with no inventory, an unknown class, or an amount outside 1..10000.
         static bool GiveItem(Shared::Entities::HumanEntity *player, const Shared::Game::ItemClassEntry &item, std::uint32_t amount);
+        // The same by the body's id, 0 for none. The inventory reads the body itself: call with no handle held, which is why the bindings use this form.
+        static bool GiveItem(std::uint64_t playerNetworkId, const Shared::Game::ItemClassEntry &item, std::uint32_t amount);
 
         // Takes items of a class out of a player's inventory, across its rows, all or none, and calls `handler` at once with the outcome. False only without a player or server, and then `handler` never runs.
         static bool TakeItem(Shared::Entities::HumanEntity *player, const Shared::Game::ItemClassEntry &item, std::uint32_t amount, ItemRequests::OutcomeHandler handler);
+        // The same by the body's id, 0 for none; call with no handle held, as GiveItem.
+        static bool TakeItem(std::uint64_t playerNetworkId, const Shared::Game::ItemClassEntry &item, std::uint32_t amount, ItemRequests::OutcomeHandler handler);
 
         // The buff definition a GUID or an exact name refers to, or nullptr.
         static const Shared::Game::BuffEntry *ResolveBuff(std::string_view query);

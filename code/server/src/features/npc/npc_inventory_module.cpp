@@ -3,6 +3,7 @@
 #include "core/scripting/script_context.h"
 #include "core/scripting/wrap.h"
 #include "core/server.h"
+#include "core/tick_rpc.h"
 #include "features/inventory/inventory_gameplay.h"
 #include "features/inventory/inventory_scripting.h"
 #include "features/inventory/inventory_service.h"
@@ -16,6 +17,8 @@
 #include <mafianet/virtual_world.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
+#include <networking/sender.h>
 
 #include <algorithm>
 
@@ -26,9 +29,9 @@ namespace KCDC::Features::Npc {
     }
 
     void NpcInventoryModule::Install() {
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::NpcInventoryRequest>([](const auto &message, MafiaNet::Packet *packet) {
-            if (packet != nullptr && message.valid) {
-                Get().Receive(MafiaNet::ToPeerGuid(packet->guid), message);
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::NpcInventoryRequest>([](const KCDC::Shared::RPC::NpcInventoryRequest &message, Framework::Networking::Sender sender) {
+            if (message.valid) {
+                Get().Receive(sender.Guid(), message);
             }
         });
     }
@@ -68,7 +71,8 @@ namespace KCDC::Features::Npc {
 
     NpcInventory *NpcInventoryModule::Find(std::uint64_t npc) {
         const auto found = _records.find(npc);
-        if (found != _records.end() && Framework::CoreModules::GetReplication()->GetEntity<KCDC::Shared::Entities::NpcEntity>(npc) == nullptr) {
+        // A type check, which takes no lock: callable with the NPC held.
+        if (found != _records.end() && !KCDC::Core::EntityWorld().Is<KCDC::Shared::Entities::NpcEntity>(npc)) {
             _records.erase(found);
             return nullptr;
         }
@@ -111,7 +115,11 @@ namespace KCDC::Features::Npc {
         else if (!stock->Dress(classes)) {
             return false;
         }
-        Changed(npc.GetNetworkID());
+        // Published on the NPC the caller holds, rather than through
+        // `Changed`, which would take it again.
+        if (const auto found = _records.find(npc.GetNetworkID()); found != _records.end()) {
+            Publish(npc, *found->second);
+        }
         return true;
     }
 
@@ -142,15 +150,17 @@ namespace KCDC::Features::Npc {
 
     void NpcInventoryModule::Changed(std::uint64_t npc) {
         const auto found = _records.find(npc);
-        auto *entity     = Framework::CoreModules::GetReplication()->GetEntity<KCDC::Shared::Entities::NpcEntity>(npc);
-        if (found != _records.end() && entity != nullptr) {
+        if (found == _records.end()) {
+            return;
+        }
+        if (Framework::Networking::Replication::Ref<KCDC::Shared::Entities::NpcEntity> entity = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::NpcEntity>(npc)) {
             Publish(*entity, *found->second);
         }
     }
 
     nlohmann::json NpcInventoryModule::AnimalLoot(std::uint64_t npc) const {
         const auto found = _records.find(npc);
-        if (found == _records.end() || found->second->animal == nullptr || Framework::CoreModules::GetReplication()->GetEntity<KCDC::Shared::Entities::NpcEntity>(npc) == nullptr) {
+        if (found == _records.end() || found->second->animal == nullptr || !KCDC::Core::EntityWorld().Is<KCDC::Shared::Entities::NpcEntity>(npc)) {
             return nullptr;
         }
         nlohmann::json items = nlohmann::json::array();
@@ -214,11 +224,9 @@ namespace KCDC::Features::Npc {
         return result;
     }
 
-    bool NpcInventoryModule::CanAccess(std::uint64_t player, const KCDC::Shared::Entities::NpcEntity &npc) {
-        const auto *human = KCDC::Features::Player::Players::Find(player);
-        return human != nullptr
-               && NpcInventory::CanAccess(Server::Get()->GetInventory().IsInitialized(player), human->soul.CanAct(), npc.alive, KCDC::Shared::Game::HasFlag(npc.flags, KCDC::Shared::Game::NpcFlags::Lootable),
-                   MafiaNet::VirtualWorldsCanSee(human->GetVirtualWorld(), npc.GetVirtualWorld()), glm::distance(human->position, npc.position));
+    bool NpcInventoryModule::CanAccess(std::uint64_t player, const KCDC::Shared::Entities::HumanEntity &human, const KCDC::Shared::Entities::NpcEntity &npc) {
+        return NpcInventory::CanAccess(Server::Get()->GetInventory().IsInitialized(player), human.soul.CanAct(), npc.alive, KCDC::Shared::Game::HasFlag(npc.flags, KCDC::Shared::Game::NpcFlags::Lootable), MafiaNet::VirtualWorldsCanSee(human.GetVirtualWorld(), npc.GetVirtualWorld()),
+            glm::distance(human.position, npc.position));
     }
 
     void NpcInventoryModule::Process(const Incoming &incoming) {
@@ -229,103 +237,117 @@ namespace KCDC::Features::Npc {
         if (!KCDC::Shared::NpcInventory::ReadRequest(body, id, epoch, request, action, token)) {
             return;
         }
-        auto *replication = Framework::CoreModules::GetReplication();
-        auto *human       = replication->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(incoming.peer);
-        if (human == nullptr) {
+        // The viewer table and the type check take no lock; the inventory
+        // service is asked before any entity is taken.
+        const std::uint64_t player = Framework::CoreModules::GetReplication()->GetViewerId(incoming.peer);
+        if (player == 0 || !KCDC::Core::EntityWorld().Is<KCDC::Shared::Entities::HumanEntity>(player)) {
             return;
         }
-        const auto player = human->GetNetworkID();
-        auto *npc         = replication->GetEntity<KCDC::Shared::Entities::NpcEntity>(id);
-        const auto found  = _records.find(id);
-        auto *stock       = found != _records.end() ? &found->second->inventory : nullptr;
-        const auto now    = MafiaNet::GetTimeUS() / 1000;
-        bool ok           = false;
-        std::string code  = "unavailable";
-        if (Server::Get()->GetInventory().Admit(player) && npc != nullptr && stock != nullptr && npc->spawnEpoch == epoch) {
-            if (action == KCDC::Shared::NpcInventory::Action::Seed) {
-                const bool simulator  = npc->ownerGUID == incoming.peer;
-                const bool identified = found->second->nativeKnown || (body.contains("nativeSoul") && body.at("nativeSoul").is_string() && !body.at("nativeSoul").get_ref<const std::string &>().empty() && body.at("nativeSoul").get_ref<const std::string &>().size() <= 256);
-                if (simulator && identified && !stock->Ready() && body.contains("rows") && body.at("rows").is_array() && body.at("rows").size() <= KCDC::Shared::NpcInventory::kMaximumRows) {
-                    std::vector<KCDC::Features::Inventory::InventoryRow> rows;
-                    std::vector<std::uint32_t> worn;
-                    bool valid = true;
-                    for (const auto &row : body.at("rows")) {
-                        std::uint64_t amount = 0, equipped = 0;
-                        if (!row.is_object() || !row.contains("item") || !row.at("item").is_string() || !row.contains("metadata") || !row.at("metadata").is_object() || !KCDC::Shared::NpcInventory::Unsigned(row, "amount", amount, KCDC::Shared::NpcInventory::kMaximumAmount)
-                            || amount == 0 || !KCDC::Shared::NpcInventory::Unsigned(row, "equipped", equipped, amount)) {
-                            valid = false;
-                            break;
+        const bool admitted = Server::Get()->GetInventory().Admit(player);
+        const auto found    = _records.find(id);
+        auto *stock         = found != _records.end() ? &found->second->inventory : nullptr;
+        const auto now      = MafiaNet::GetTimeUS() / 1000;
+        bool ok             = false;
+        std::string code    = "unavailable";
+        std::string stockState;
+        bool npcFound = false;
+        // Both are taken in one call; an NPC that does not resolve is
+        // answered as unavailable without taking the player at all.
+        if (KCDC::Core::EntityWorld().Is<KCDC::Shared::Entities::NpcEntity>(id)) {
+            auto [human, npc] = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::NpcEntity>(player, id);
+            if (!human) {
+                return;
+            }
+            npcFound = static_cast<bool>(npc);
+            if (admitted && npc && stock != nullptr && npc->spawnEpoch == epoch) {
+                if (action == KCDC::Shared::NpcInventory::Action::Seed) {
+                    const bool simulator  = npc->ownerGUID == incoming.peer;
+                    const bool identified = found->second->nativeKnown || (body.contains("nativeSoul") && body.at("nativeSoul").is_string() && !body.at("nativeSoul").get_ref<const std::string &>().empty() && body.at("nativeSoul").get_ref<const std::string &>().size() <= 256);
+                    if (simulator && identified && !stock->Ready() && body.contains("rows") && body.at("rows").is_array() && body.at("rows").size() <= KCDC::Shared::NpcInventory::kMaximumRows) {
+                        std::vector<KCDC::Features::Inventory::InventoryRow> rows;
+                        std::vector<std::uint32_t> worn;
+                        bool valid = true;
+                        for (const auto &row : body.at("rows")) {
+                            std::uint64_t amount = 0, equipped = 0;
+                            if (!row.is_object() || !row.contains("item") || !row.at("item").is_string() || !row.contains("metadata") || !row.at("metadata").is_object() || !KCDC::Shared::NpcInventory::Unsigned(row, "amount", amount, KCDC::Shared::NpcInventory::kMaximumAmount)
+                                || amount == 0 || !KCDC::Shared::NpcInventory::Unsigned(row, "equipped", equipped, amount)) {
+                                valid = false;
+                                break;
+                            }
+                            rows.push_back({{}, row.at("item").get<std::string>(), static_cast<std::uint32_t>(amount), row.at("metadata")});
+                            worn.push_back(static_cast<std::uint32_t>(equipped));
                         }
-                        rows.push_back({{}, row.at("item").get<std::string>(), static_cast<std::uint32_t>(amount), row.at("metadata")});
-                        worn.push_back(static_cast<std::uint32_t>(equipped));
-                    }
-                    ok = valid && stock->Seed(rows, worn);
-                }
-                else {
-                    ok = simulator && identified && stock->Ready();
-                }
-                if (ok && !found->second->nativeKnown) {
-                    const auto *animalSoul     = KCDC::Shared::Game::FindAnimalSoulByName(body.at("nativeSoul").get_ref<const std::string &>());
-                    found->second->animal      = animalSoul != nullptr && animalSoul->lootable ? KCDC::Shared::Game::FindAnimalLoot(animalSoul->actorClass) : nullptr;
-                    found->second->nativeKnown = true;
-                }
-            }
-            else if (action == KCDC::Shared::NpcInventory::Action::Close || action == KCDC::Shared::NpcInventory::Action::Cancel) {
-                ok = stock->Close(player, token);
-            }
-            else if (CanAccess(player, *npc)) {
-                switch (action) {
-                case KCDC::Shared::NpcInventory::Action::Open:
-                case KCDC::Shared::NpcInventory::Action::Harvest:
-                    if (action == KCDC::Shared::NpcInventory::Action::Open && stock->Holds(player, token, epoch, now)) {
-                        ok = stock->Renew(player, token, epoch, now);
+                        ok = valid && stock->Seed(rows, worn);
                     }
                     else {
-                        // One player's screen/action owns at most one corpse.
-                        Forget(player);
-                        token = _nextToken++;
-                        if (_nextToken == 0) {
-                            _nextToken = 1;
-                        }
-                        ok = stock->Open(player, token, epoch, now, action == KCDC::Shared::NpcInventory::Action::Harvest, found->second->animal != nullptr && !found->second->animal->items.empty());
+                        ok = simulator && identified && stock->Ready();
                     }
-                    break;
-                case KCDC::Shared::NpcInventory::Action::Renew: ok = stock->Renew(player, token, epoch, now); break;
-                case KCDC::Shared::NpcInventory::Action::Complete: {
-                    const bool wasHarvested = stock->Harvested();
-                    ok                      = stock->Complete(player, token, epoch, now);
-                    if (ok && !wasHarvested) {
-                        _harvests.emplace_back(id, player);
+                    if (ok && !found->second->nativeKnown) {
+                        const auto *animalSoul     = KCDC::Shared::Game::FindAnimalSoulByName(body.at("nativeSoul").get_ref<const std::string &>());
+                        found->second->animal      = animalSoul != nullptr && animalSoul->lootable ? KCDC::Shared::Game::FindAnimalLoot(animalSoul->actorClass) : nullptr;
+                        found->second->nativeKnown = true;
                     }
-                    break;
                 }
-                case KCDC::Shared::NpcInventory::Action::Transfer: {
-                    std::uint64_t npcRevision = 0, playerRevision = 0;
-                    const auto *units = body.contains("units") ? &body.at("units") : nullptr;
-                    if (!stock->Holds(player, token, epoch, now) || !Server::Get()->GetInventory().IsReady(player) || !KCDC::Shared::NpcInventory::Unsigned(body, "npcRevision", npcRevision) || !KCDC::Shared::NpcInventory::Unsigned(body, "playerRevision", playerRevision)
-                        || !body.contains("deposit") || !body.at("deposit").is_boolean() || units == nullptr || !KCDC::Shared::NpcInventory::ValidUnits(*units)) {
+                else if (action == KCDC::Shared::NpcInventory::Action::Close || action == KCDC::Shared::NpcInventory::Action::Cancel) {
+                    ok = stock->Close(player, token);
+                }
+                else if (CanAccess(player, *human, *npc)) {
+                    switch (action) {
+                    case KCDC::Shared::NpcInventory::Action::Open:
+                    case KCDC::Shared::NpcInventory::Action::Harvest:
+                        if (action == KCDC::Shared::NpcInventory::Action::Open && stock->Holds(player, token, epoch, now)) {
+                            ok = stock->Renew(player, token, epoch, now);
+                        }
+                        else {
+                            // One player's screen/action owns at most one corpse.
+                            Forget(player);
+                            token = _nextToken++;
+                            if (_nextToken == 0) {
+                                _nextToken = 1;
+                            }
+                            ok = stock->Open(player, token, epoch, now, action == KCDC::Shared::NpcInventory::Action::Harvest, found->second->animal != nullptr && !found->second->animal->items.empty());
+                        }
+                        break;
+                    case KCDC::Shared::NpcInventory::Action::Renew: ok = stock->Renew(player, token, epoch, now); break;
+                    case KCDC::Shared::NpcInventory::Action::Complete: {
+                        const bool wasHarvested = stock->Harvested();
+                        ok                      = stock->Complete(player, token, epoch, now);
+                        if (ok && !wasHarvested) {
+                            _harvests.emplace_back(id, player);
+                        }
                         break;
                     }
-                    std::vector<KCDC::Features::Inventory::InventoryUnit> selected;
-                    for (const auto &unit : *units) {
-                        selected.push_back({unit.at("id").get<std::string>(), unit.at("amount").get<std::uint32_t>()});
+                    case KCDC::Shared::NpcInventory::Action::Transfer: {
+                        std::uint64_t npcRevision = 0, playerRevision = 0;
+                        const auto *units = body.contains("units") ? &body.at("units") : nullptr;
+                        if (!stock->Holds(player, token, epoch, now) || !Server::Get()->GetInventory().IsReady(player) || !KCDC::Shared::NpcInventory::Unsigned(body, "npcRevision", npcRevision) || !KCDC::Shared::NpcInventory::Unsigned(body, "playerRevision", playerRevision)
+                            || !body.contains("deposit") || !body.at("deposit").is_boolean() || units == nullptr || !KCDC::Shared::NpcInventory::ValidUnits(*units)) {
+                            break;
+                        }
+                        std::vector<KCDC::Features::Inventory::InventoryUnit> selected;
+                        for (const auto &unit : *units) {
+                            selected.push_back({unit.at("id").get<std::string>(), unit.at("amount").get<std::uint32_t>()});
+                        }
+                        auto *inventory    = Server::Get()->GetInventory().Find(player);
+                        const bool deposit = body.at("deposit").get<bool>();
+                        const auto result  = stock->Transfer(*inventory, player, token, epoch, now, selected, deposit, npcRevision, playerRevision);
+                        ok                 = result.ok;
+                        code               = result.code;
+                        break;
                     }
-                    auto *inventory    = Server::Get()->GetInventory().Find(player);
-                    const bool deposit = body.at("deposit").get<bool>();
-                    const auto result  = stock->Transfer(*inventory, player, token, epoch, now, selected, deposit, npcRevision, playerRevision);
-                    ok                 = result.ok;
-                    code               = result.code;
-                    break;
+                    default: break;
+                    }
                 }
-                default: break;
-                }
+                Publish(*npc, *found->second);
             }
-            Publish(*npc, *found->second);
+            if (npc) {
+                stockState = npc->inventoryState;
+            }
         }
         KCDC::Shared::RPC::NpcInventoryReply reply;
         nlohmann::json answer {{"npc", id}, {"epoch", epoch}, {"request", request}, {"action", static_cast<std::uint8_t>(action)}, {"token", ok ? token : 0U}, {"ok", ok}, {"code", ok ? "" : code}};
-        if (npc != nullptr && stock != nullptr) {
-            answer["stock"] = nlohmann::json::parse(npc->inventoryState);
+        if (npcFound && stock != nullptr) {
+            answer["stock"] = nlohmann::json::parse(stockState);
         }
         if (const auto *inventory = Server::Get()->GetInventory().Find(player)) {
             answer["playerRevision"] = inventory->Revision();
@@ -337,7 +359,7 @@ namespace KCDC::Features::Npc {
     void NpcInventoryModule::Update() {
         // Resource teardown destroys replicas without going through Npcs.
         std::erase_if(_records, [](const auto &entry) {
-            return Framework::CoreModules::GetReplication()->GetEntity<KCDC::Shared::Entities::NpcEntity>(entry.first) == nullptr;
+            return !KCDC::Core::EntityWorld().Is<KCDC::Shared::Entities::NpcEntity>(entry.first);
         });
         std::vector<Incoming> incoming;
         {
@@ -351,12 +373,21 @@ namespace KCDC::Features::Npc {
         std::vector<std::pair<std::uint64_t, nlohmann::json>> changes;
         std::vector<std::uint64_t> ready;
         for (auto &[id, record] : _records) {
-            auto *npc = Framework::CoreModules::GetReplication()->GetEntity<KCDC::Shared::Entities::NpcEntity>(id);
-            if (npc == nullptr) {
-                continue;
+            // The holder is checked with the NPC, both taken in one call and
+            // let go before the NPC is taken alone to publish.
+            const std::uint64_t holder = record->inventory.Holder();
+            if (holder != 0 && KCDC::Core::EntityWorld().Is<KCDC::Shared::Entities::HumanEntity>(holder)) {
+                auto [human, npc] = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::NpcEntity>(holder, id);
+                if (npc && (!human || !CanAccess(holder, *human, *npc) || !record->inventory.Holds(holder, record->inventory.Token(), npc->spawnEpoch, now))) {
+                    record->inventory.Release();
+                }
             }
-            if (record->inventory.Holder() != 0 && (!CanAccess(record->inventory.Holder(), *npc) || !record->inventory.Holds(record->inventory.Holder(), record->inventory.Token(), npc->spawnEpoch, now))) {
+            else if (holder != 0) {
                 record->inventory.Release();
+            }
+            Framework::Networking::Replication::Ref<KCDC::Shared::Entities::NpcEntity> npc = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::NpcEntity>(id);
+            if (!npc) {
+                continue;
             }
             Publish(*npc, *record);
             // NPCs have no received/lost toast consumer.
@@ -372,7 +403,7 @@ namespace KCDC::Features::Npc {
         auto harvests = std::move(_harvests);
         _harvests.clear();
         for (const auto &[id, player] : harvests) {
-            if (Find(id) == nullptr || KCDC::Features::Player::Players::Find(player) == nullptr) {
+            if (Find(id) == nullptr || KCDC::Features::Player::Players::Find(player) == 0) {
                 continue;
             }
             KCDC::EmitReservedEvent("npcHarvested", [id, player](v8::Isolate *isolate) {
@@ -383,7 +414,7 @@ namespace KCDC::Features::Npc {
             if (Find(id) == nullptr) {
                 continue;
             }
-            KCDC::EmitReservedEvent("npcInventoryChanged", [id, &change](v8::Isolate *isolate) {
+            KCDC::EmitReservedEvent("npcInventoryChanged", [id, change](v8::Isolate *isolate) {
                 return std::vector<v8::Local<v8::Value>> {KCDC::Scripting::WrapNpc(isolate, id), KCDC::Scripting::InventoryValue(isolate, change)};
             });
         }

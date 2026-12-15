@@ -49,7 +49,9 @@ namespace KCDC::Scripting {
         // JS: blip.remove()
         void JS_Remove(const v8::FunctionCallbackInfo<v8::Value> &info) {
             if (auto *self = Self(info)) {
-                KCDC::Features::Blip::Blips::Destroy(self->ResolveBlip());
+                if (Framework::Networking::Replication::Ref<Shared::Entities::BlipEntity> blip = self->ResolveBlip()) {
+                    KCDC::Features::Blip::Blips::Destroy(&*blip);
+                }
             }
         }
 
@@ -109,21 +111,26 @@ namespace KCDC::Scripting {
             const v8::Local<v8::Value> player = OptionField(isolate, options, "player");
             if (!player.IsEmpty() && !player->IsNullOrUndefined()) {
                 auto *handle = v8pp::class_<Framework::Scripting::Builtins::Entity>::unwrap_object(isolate, player);
-                auto *entity = handle != nullptr ? handle->GetHandle() : nullptr;
-                if (entity == nullptr || entity->ownerGUID == MafiaNet::UNASSIGNED_PEER_GUID) {
+                // Read and let go before anything else is asked of the world.
+                if (handle != nullptr) {
+                    Framework::Scripting::Builtins::Entity::Held entity = handle->GetHandle();
+                    if (entity) {
+                        viewer = entity->ownerGUID;
+                    }
+                }
+                if (viewer == MafiaNet::UNASSIGNED_PEER_GUID) {
                     isolate->ThrowError(v8pp::to_v8(isolate, "Blip.create: player must be a connected Player"));
                     return;
                 }
-                viewer = entity->ownerGUID;
             }
 
-            auto *blip = KCDC::Features::Blip::Blips::Place(v8pp::convert<glm::vec3>::from_v8(isolate, position), look, virtualWorld, viewer);
-            if (blip == nullptr) {
+            const std::uint64_t blip = KCDC::Features::Blip::Blips::Place(v8pp::convert<glm::vec3>::from_v8(isolate, position), look, virtualWorld, viewer);
+            if (blip == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Blip.create: failed to create entity"));
                 return;
             }
 
-            info.GetReturnValue().Set(WrapBlip(isolate, blip->GetNetworkID()));
+            info.GetReturnValue().Set(WrapBlip(isolate, blip));
         }
 
         // JS: Blip.all(virtualWorld?) -> Blip[]
@@ -134,8 +141,8 @@ namespace KCDC::Scripting {
             v8::Local<v8::Array> blips     = v8::Array::New(isolate);
 
             std::uint32_t index = 0;
-            for (auto *blip : KCDC::Features::Blip::Blips::Collect(WorldArg(info, 0))) {
-                blips->Set(context, index++, WrapBlip(isolate, blip->GetNetworkID())).Check();
+            for (const std::uint64_t blipNetworkId : KCDC::Features::Blip::Blips::Collect(WorldArg(info, 0))) {
+                blips->Set(context, index++, WrapBlip(isolate, blipNetworkId)).Check();
             }
             info.GetReturnValue().Set(blips);
         }
@@ -174,76 +181,76 @@ namespace KCDC::Scripting {
         }
     } // namespace
 
-    Shared::Entities::BlipEntity *Blip::ResolveBlip() const {
-        return dynamic_cast<Shared::Entities::BlipEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::BlipEntity> Blip::ResolveBlip() const {
+        return ResolveAs<Shared::Entities::BlipEntity>();
     }
 
     std::string Blip::GetType() const {
-        const auto *blip                   = ResolveBlip();
-        const Shared::Game::BlipIcon *icon = blip != nullptr ? Shared::Game::BlipIconOf(blip->icon) : nullptr;
+        const Framework::Networking::Replication::Ref<Shared::Entities::BlipEntity> blip = ResolveBlip();
+        const Shared::Game::BlipIcon *icon = blip ? Shared::Game::BlipIconOf(blip->icon) : nullptr;
         return icon != nullptr ? std::string(icon->name) : std::string();
     }
 
     void Blip::SetType(std::string type) {
         // An unknown name leaves the blip as it was; Blip.create is the path that throws.
-        auto *blip                         = ResolveBlip();
+        Framework::Networking::Replication::Ref<Shared::Entities::BlipEntity> blip                           = ResolveBlip();
         const Shared::Game::BlipIcon *icon = Shared::Game::FindBlipIcon(type);
-        if (blip != nullptr && icon != nullptr) {
+        if (blip && icon != nullptr) {
             KCDC::Features::Blip::BlipLook look = LookOf(*blip);
             look.icon                           = icon->type;
-            KCDC::Features::Blip::Blips::SetLook(blip, look);
+            KCDC::Features::Blip::Blips::SetLook(&*blip, look);
         }
     }
 
     double Blip::GetMarkState() const {
-        const auto *blip = ResolveBlip();
-        return blip != nullptr ? static_cast<double>(blip->state) : 0.0;
+        const Framework::Networking::Replication::Ref<Shared::Entities::BlipEntity> blip = ResolveBlip();
+        return blip ? static_cast<double>(blip->state) : 0.0;
     }
 
     void Blip::SetMarkState(double state) {
-        if (auto *blip = ResolveBlip()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::BlipEntity> blip = ResolveBlip()) {
             KCDC::Features::Blip::BlipLook look = LookOf(*blip);
             look.state                          = static_cast<std::int32_t>(state);
-            KCDC::Features::Blip::Blips::SetLook(blip, look);
+            KCDC::Features::Blip::Blips::SetLook(&*blip, look);
         }
     }
 
     std::string Blip::GetLabel() const {
-        const auto *blip = ResolveBlip();
-        return blip != nullptr ? blip->label : std::string();
+        const Framework::Networking::Replication::Ref<Shared::Entities::BlipEntity> blip = ResolveBlip();
+        return blip ? blip->label : std::string();
     }
 
     void Blip::SetLabel(std::string label) {
-        if (auto *blip = ResolveBlip()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::BlipEntity> blip = ResolveBlip()) {
             KCDC::Features::Blip::BlipLook look = LookOf(*blip);
             look.label                          = std::move(label);
-            KCDC::Features::Blip::Blips::SetLook(blip, look);
+            KCDC::Features::Blip::Blips::SetLook(&*blip, look);
         }
     }
 
     bool Blip::GetCompass() const {
-        const auto *blip = ResolveBlip();
-        return blip != nullptr && blip->compass;
+        const Framework::Networking::Replication::Ref<Shared::Entities::BlipEntity> blip = ResolveBlip();
+        return blip && blip->compass;
     }
 
     void Blip::SetCompass(bool compass) {
-        if (auto *blip = ResolveBlip()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::BlipEntity> blip = ResolveBlip()) {
             KCDC::Features::Blip::BlipLook look = LookOf(*blip);
             look.compass                        = compass;
-            KCDC::Features::Blip::Blips::SetLook(blip, look);
+            KCDC::Features::Blip::Blips::SetLook(&*blip, look);
         }
     }
 
     bool Blip::GetMap() const {
-        const auto *blip = ResolveBlip();
-        return blip != nullptr && blip->map;
+        const Framework::Networking::Replication::Ref<Shared::Entities::BlipEntity> blip = ResolveBlip();
+        return blip && blip->map;
     }
 
     void Blip::SetMap(bool map) {
-        if (auto *blip = ResolveBlip()) {
+        if (Framework::Networking::Replication::Ref<Shared::Entities::BlipEntity> blip = ResolveBlip()) {
             KCDC::Features::Blip::BlipLook look = LookOf(*blip);
             look.map                            = map;
-            KCDC::Features::Blip::Blips::SetLook(blip, look);
+            KCDC::Features::Blip::Blips::SetLook(&*blip, look);
         }
     }
 

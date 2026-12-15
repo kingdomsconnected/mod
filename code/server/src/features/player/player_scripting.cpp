@@ -5,6 +5,7 @@
 #include "core/scripting/script_context.h"
 #include "core/scripting/wrap.h"
 #include "core/server.h"
+#include "core/tick_rpc.h"
 
 #include "features/animation/animation_scripting.h"
 #include "features/animation/animation_verbs.h"
@@ -79,6 +80,24 @@ namespace KCDC::Scripting {
             return v8pp::class_<Player>::unwrap_object(info.GetIsolate(), info.This());
         }
 
+        // The body behind a handle, held; empty for no handle or no body. Take it after every script argument is converted, and let it go before anything that raises an event or asks the world.
+        Framework::Networking::Replication::Ref<Shared::Entities::HumanEntity> HumanOf(const Player *self) {
+            if (self == nullptr) {
+                return {};
+            }
+            return self->ResolveHuman();
+        }
+
+        // What a verb that takes the body by pointer is handed: the held body, or nullptr.
+        Shared::Entities::HumanEntity *Raw(const Framework::Networking::Replication::Ref<Shared::Entities::HumanEntity> &human) {
+            return human ? &*human : nullptr;
+        }
+
+        // The id of the body behind a handle, or 0 once it is gone. Takes no handle.
+        std::uint64_t BodyIdOf(const Player *self) {
+            return self != nullptr ? KCDC::Features::Player::Players::Find(self->GetId()) : 0;
+        }
+
         // Both carry events have one shape: who carries, and whom.
         std::vector<v8::Local<v8::Value>> CarryArgs(v8::Isolate *isolate, std::uint64_t carrierNetworkId, std::uint64_t carriedNetworkId) {
             std::vector<v8::Local<v8::Value>> args;
@@ -103,8 +122,7 @@ namespace KCDC::Scripting {
         }
 
         // Throws when no body of this player's kind walks carrying the item; true when one does.
-        bool RequireCarryWalk(v8::Isolate *isolate, const Shared::Entities::HumanEntity *player, std::uint8_t bodies, const std::string &name) {
-            const bool female = player != nullptr && player->appearance.gender == Shared::Game::AppearanceGender::Female;
+        bool RequireCarryWalk(v8::Isolate *isolate, bool female, std::uint8_t bodies, const std::string &name) {
             if ((bodies & (female ? Shared::Game::kAnimationBodyFemale : Shared::Game::kAnimationBodyMale)) != 0) {
                 return true;
             }
@@ -116,21 +134,33 @@ namespace KCDC::Scripting {
         void JS_CarryItem(const v8::FunctionCallbackInfo<v8::Value> &info) {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
-            auto *self                            = Self(info);
-            Shared::Entities::HumanEntity *player = self != nullptr ? self->ResolveHuman() : nullptr;
+            auto *self = Self(info);
+
+            // Read off the body and let go: the order takes it again itself.
+            std::uint64_t playerId = 0;
+            bool female            = false;
+            if (const auto player = HumanOf(self)) {
+                playerId = player->GetNetworkID();
+                female   = player->appearance.gender == Shared::Game::AppearanceGender::Female;
+            }
 
             // A stack on the ground: taken up with the game's pick-up.
             if (info.Length() >= 1 && info[0]->IsObject() && !info[0]->IsString()) {
-                GroundItem *handle                             = v8pp::class_<GroundItem>::unwrap_object(isolate, info[0]);
-                Shared::Entities::GroundItemEntity *groundItem = handle != nullptr ? handle->ResolveGroundItem() : nullptr;
+                GroundItem *handle = v8pp::class_<GroundItem>::unwrap_object(isolate, info[0]);
                 if (handle == nullptr) {
                     isolate->ThrowError(v8pp::to_v8(isolate, "Player.carryItem: expected (item) or (groundItem)"));
                     return;
                 }
-                if (groundItem != nullptr && !RequireCarryWalk(isolate, player, Shared::Game::CarryWalkBodies(groundItem->item.itemClass), ItemClassName(groundItem->item.itemClass))) {
+                std::uint64_t groundItemId = 0;
+                Shared::RPC::ItemClassId itemClass;
+                if (const auto groundItem = handle->ResolveGroundItem()) {
+                    groundItemId = groundItem->GetNetworkID();
+                    itemClass    = groundItem->item.itemClass;
+                }
+                if (groundItemId != 0 && !RequireCarryWalk(isolate, female, Shared::Game::CarryWalkBodies(itemClass), ItemClassName(itemClass))) {
                     return;
                 }
-                info.GetReturnValue().Set(player != nullptr && groundItem != nullptr && KCDC::Server::Get()->GetPlayers().OrderItemCarry(player, groundItem->item.itemClass, groundItem));
+                info.GetReturnValue().Set(playerId != 0 && groundItemId != 0 && KCDC::Server::Get()->GetPlayers().OrderItemCarry(playerId, itemClass, groundItemId));
                 return;
             }
 
@@ -146,14 +176,14 @@ namespace KCDC::Scripting {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Player.carryItem: '" + name + "' is not something a body carries; see Animations.props() for one whose `hand` has a carrying walk"));
                 return;
             }
-            if (player == nullptr) {
+            if (playerId == 0) {
                 info.GetReturnValue().Set(false);
                 return;
             }
-            if (!RequireCarryWalk(isolate, player, bodies, name)) {
+            if (!RequireCarryWalk(isolate, female, bodies, name)) {
                 return;
             }
-            info.GetReturnValue().Set(KCDC::Server::Get()->GetPlayers().OrderItemCarry(player, Shared::Game::ItemClassIdFromGuid(itemClass->guid), nullptr));
+            info.GetReturnValue().Set(KCDC::Server::Get()->GetPlayers().OrderItemCarry(playerId, Shared::Game::ItemClassIdFromGuid(itemClass->guid), 0));
         }
 
         // JS: player.putDownItem(options?) -> boolean
@@ -167,9 +197,8 @@ namespace KCDC::Scripting {
                     immediate = value->BooleanValue(isolate);
                 }
             }
-            auto *self                             = Self(info);
-            Shared::Entities::HumanEntity *carrier = self != nullptr ? self->ResolveHuman() : nullptr;
-            info.GetReturnValue().Set(carrier != nullptr && carrier->carriedItemClass.IsValid() && KCDC::Features::Player::Players::PutDownItem(carrier, immediate, false));
+            const auto carrier = HumanOf(Self(info));
+            info.GetReturnValue().Set(carrier && carrier->carriedItemClass.IsValid() && KCDC::Features::Player::Players::PutDownItem(&*carrier, immediate, false));
         }
 
         // JS: player.dropInventory(options?) -> Stash | null
@@ -184,8 +213,8 @@ namespace KCDC::Scripting {
                     keepEquipped = keep->BooleanValue(isolate);
                 }
             }
-            auto *stash = self != nullptr ? Server::Get()->GetStashes().DropInventory(self->GetId(), keepEquipped) : nullptr;
-            info.GetReturnValue().Set(stash == nullptr ? v8::Local<v8::Value>(v8::Null(isolate)) : WrapStash(isolate, stash->GetNetworkID()));
+            const std::uint64_t stash = self != nullptr ? Server::Get()->GetStashes().DropInventory(self->GetId(), keepEquipped) : 0;
+            info.GetReturnValue().Set(stash == 0 ? v8::Local<v8::Value>(v8::Null(isolate)) : WrapStash(isolate, stash));
         }
 
         // JS: player.setOutfit(preset) -> boolean
@@ -196,9 +225,14 @@ namespace KCDC::Scripting {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Player.setOutfit: expected (preset)"));
                 return;
             }
-            auto *self                               = Self(info);
-            const Shared::Entities::HumanEntity *human = self != nullptr ? self->ResolveHuman() : nullptr;
-            if (human == nullptr) {
+            auto *self               = Self(info);
+            const std::string wanted = v8pp::from_v8<std::string>(isolate, info[0]);
+            // The gender is read and the body let go: the inventory takes it again to dress it.
+            std::optional<Shared::Game::AppearanceGender> gender;
+            if (const auto human = HumanOf(self)) {
+                gender = human->appearance.gender;
+            }
+            if (!gender) {
                 info.GetReturnValue().Set(false);
                 return;
             }
@@ -206,14 +240,13 @@ namespace KCDC::Scripting {
             // clothing on a woman's soul and the reverse
             // (S_ArmorItemClass::IsWearableBySoul), so the other gender's
             // preset would take the clothes off and put nothing on.
-            const std::string wanted                        = v8pp::from_v8<std::string>(isolate, info[0]);
             const Shared::Game::ClothingPresetEntry *preset = Shared::Game::FindClothingPreset(wanted);
             for (std::size_t i = 0; preset == nullptr && i < Shared::Game::g_ClothingPresets.size(); ++i) {
-                if (Shared::Game::g_ClothingPresets[i].name == wanted && Shared::Game::g_ClothingPresets[i].gender == human->appearance.gender) {
+                if (Shared::Game::g_ClothingPresets[i].name == wanted && Shared::Game::g_ClothingPresets[i].gender == *gender) {
                     preset = &Shared::Game::g_ClothingPresets[i];
                 }
             }
-            info.GetReturnValue().Set(preset != nullptr && preset->gender == human->appearance.gender && Server::Get()->GetInventory().ScriptWearOutfit(self->GetId(), *preset).at("ok").get<bool>());
+            info.GetReturnValue().Set(preset != nullptr && preset->gender == *gender && Server::Get()->GetInventory().ScriptWearOutfit(self->GetId(), *preset).at("ok").get<bool>());
         }
 
         // JS: Player.outfitPresets(gender?) -> string[]
@@ -239,9 +272,8 @@ namespace KCDC::Scripting {
 
         // JS: player.putDown() -> boolean
         void JS_PutDown(const v8::FunctionCallbackInfo<v8::Value> &info) {
-            auto *self = Self(info);
-            Shared::Entities::HumanEntity *carrier = self != nullptr ? self->ResolveHuman() : nullptr;
-            info.GetReturnValue().Set(carrier != nullptr && carrier->carriedNetworkId != 0 && KCDC::Features::Player::Players::PutDown(carrier, false));
+            const auto carrier = HumanOf(Self(info));
+            info.GetReturnValue().Set(carrier && carrier->carriedNetworkId != 0 && KCDC::Features::Player::Players::PutDown(&*carrier, false));
         }
 
         // JS: player.playAnimation(fragment, options?) -> boolean
@@ -251,14 +283,15 @@ namespace KCDC::Scripting {
             if (!Animations::ParseRequest(info, 0, "Player.playAnimation", request)) {
                 return;
             }
-            auto *self = Self(info);
-            info.GetReturnValue().Set(self != nullptr && KCDC::Features::Animation::Animations::Play(self->ResolveHuman(), std::move(request)));
+            const auto human = HumanOf(Self(info));
+            info.GetReturnValue().Set(human && KCDC::Features::Animation::Animations::Play(&*human, std::move(request)));
         }
 
         // JS: player.stopAnimation(options?) -> boolean
         void JS_StopAnimation(const v8::FunctionCallbackInfo<v8::Value> &info) {
-            auto *self = Self(info);
-            info.GetReturnValue().Set(self != nullptr && KCDC::Features::Animation::Animations::Stop(self->ResolveHuman(), Animations::ParseStandUp(info, 0)));
+            const bool standUp = Animations::ParseStandUp(info, 0);
+            const auto human   = HumanOf(Self(info));
+            info.GetReturnValue().Set(human && KCDC::Features::Animation::Animations::Stop(&*human, standUp));
         }
 
         // JS: player.setFacialExpression(fragment, options?) -> boolean
@@ -269,8 +302,8 @@ namespace KCDC::Scripting {
             if (!Animations::ParseExpression(info, 0, "Player.setFacialExpression", fragment, tags)) {
                 return;
             }
-            auto *self = Self(info);
-            info.GetReturnValue().Set(self != nullptr && KCDC::Features::Animation::Animations::SetExpression(self->ResolveHuman(), std::move(fragment), std::move(tags)));
+            const auto human = HumanOf(Self(info));
+            info.GetReturnValue().Set(human && KCDC::Features::Animation::Animations::SetExpression(&*human, std::move(fragment), std::move(tags)));
         }
 
         // JS: player.setTalking(talking, style?) -> boolean
@@ -279,8 +312,8 @@ namespace KCDC::Scripting {
             if (!Animations::ParseTalking(info, 0, "Player.setTalking", style)) {
                 return;
             }
-            auto *self = Self(info);
-            info.GetReturnValue().Set(self != nullptr && KCDC::Features::Animation::Animations::SetTalking(self->ResolveHuman(), style));
+            const auto human = HumanOf(Self(info));
+            info.GetReturnValue().Set(human && KCDC::Features::Animation::Animations::SetTalking(&*human, style));
         }
 
         // JS: player.teleport(position, label?) -> boolean
@@ -299,7 +332,8 @@ namespace KCDC::Scripting {
             const glm::vec3 position = v8pp::convert<glm::vec3>::from_v8(isolate, info[0]);
             const std::string label  = info.Length() >= 2 && info[1]->IsString() ? v8pp::from_v8<std::string>(isolate, info[1]) : std::string();
 
-            info.GetReturnValue().Set(KCDC::Features::Player::Players::Teleport(self->ResolveHuman(), position, label));
+            const auto human = self->ResolveHuman();
+            info.GetReturnValue().Set(KCDC::Features::Player::Players::Teleport(Raw(human), position, label));
         }
 
         // JS: player.spawn(position, rotation?) -> boolean
@@ -320,7 +354,8 @@ namespace KCDC::Scripting {
                 rotation = ParseRotationArg(isolate, info[1], rotation);
             }
 
-            info.GetReturnValue().Set(server->GetPlayers().Place(self->ResolveHuman(), position, rotation));
+            const auto human = self->ResolveHuman();
+            info.GetReturnValue().Set(server->GetPlayers().Place(Raw(human), position, rotation));
         }
 
         // JS: player.setAppearance(appearance) -> boolean
@@ -337,7 +372,8 @@ namespace KCDC::Scripting {
             // Absent keys keep what they are already wearing, so one part
             // can change without restating the rest.
             Shared::Game::CharacterAppearance appearance;
-            if (const Shared::Entities::HumanEntity *human = self->ResolveHuman()) {
+            // Copied and let go: converting the argument can run script.
+            if (const auto human = self->ResolveHuman()) {
                 appearance = human->appearance;
             }
             if (!AppearanceFromV8(isolate, info[0], appearance)) {
@@ -345,7 +381,8 @@ namespace KCDC::Scripting {
                 return;
             }
 
-            info.GetReturnValue().Set(KCDC::Features::Player::Players::SetAppearance(self->ResolveHuman(), appearance));
+            const auto human = self->ResolveHuman();
+            info.GetReturnValue().Set(KCDC::Features::Player::Players::SetAppearance(Raw(human), appearance));
         }
 
         // JS: player.setWorldBuilderEnabled(enabled) -> boolean
@@ -355,7 +392,9 @@ namespace KCDC::Scripting {
                 info.GetIsolate()->ThrowError(v8pp::to_v8(info.GetIsolate(), "Player.setWorldBuilderEnabled: expected (boolean)"));
                 return;
             }
-            info.GetReturnValue().Set(KCDC::Features::Player::Players::SetWorldBuilderEnabled(self->ResolveHuman(), info[0]->BooleanValue(info.GetIsolate())));
+            const bool enabled = info[0]->BooleanValue(info.GetIsolate());
+            const auto human   = self->ResolveHuman();
+            info.GetReturnValue().Set(KCDC::Features::Player::Players::SetWorldBuilderEnabled(Raw(human), enabled));
         }
 
         // JS: player.setMovementMode(mode) -> boolean
@@ -384,7 +423,8 @@ namespace KCDC::Scripting {
                 walkEnforced = value->BooleanValue(isolate);
             }
 
-            info.GetReturnValue().Set(KCDC::Features::Player::Players::SetMovementMode(self->ResolveHuman(), walkByDefault, walkEnforced));
+            const auto human = self->ResolveHuman();
+            info.GetReturnValue().Set(KCDC::Features::Player::Players::SetMovementMode(Raw(human), walkByDefault, walkEnforced));
         }
 
         // JS: player.giveItem(item, amount?) -> boolean
@@ -406,7 +446,8 @@ namespace KCDC::Scripting {
             }
 
             const std::uint32_t amount = info.Length() >= 2 && info[1]->IsNumber() ? static_cast<std::uint32_t>(info[1]->IntegerValue(isolate->GetCurrentContext()).FromMaybe(0)) : 1;
-            info.GetReturnValue().Set(KCDC::Features::Player::Players::GiveItem(self->ResolveHuman(), *item, amount));
+            // By id, with nothing held: the inventory reads the body itself.
+            info.GetReturnValue().Set(KCDC::Features::Player::Players::GiveItem(BodyIdOf(self), *item, amount));
         }
 
         /** What a `takeItem` promise settles with. */
@@ -442,8 +483,9 @@ namespace KCDC::Scripting {
             auto pending = std::make_shared<PendingPromise>(isolate, context, resolver);
 
             const auto *item = KCDC::Features::Player::Players::ResolveItemClass(query);
-            const bool asked = item != nullptr && KCDC::Features::Player::Players::TakeItem(self->ResolveHuman(), *item, amount, [pending](const KCDC::Features::Player::ItemRequests::Outcome &outcome) {
-                pending->Settle([&](v8::Isolate *iso, v8::Local<v8::Context>) {
+            // By id, with nothing held: the inventory reads the body itself. Settle may run its builder later, on the script thread, so it keeps its own copy of the outcome.
+            const bool asked = item != nullptr && KCDC::Features::Player::Players::TakeItem(BodyIdOf(self), *item, amount, [pending](const KCDC::Features::Player::ItemRequests::Outcome &outcome) {
+                pending->Settle([outcome](v8::Isolate *iso, v8::Local<v8::Context>) {
                     return RemovalToObject(iso, outcome);
                 });
             });
@@ -469,7 +511,8 @@ namespace KCDC::Scripting {
             }
 
             const auto *buff = KCDC::Features::Player::Players::ResolveBuff(v8pp::from_v8<std::string>(isolate, info[0]));
-            info.GetReturnValue().Set(buff != nullptr && KCDC::Features::Player::Players::AddBuff(self->ResolveHuman(), *buff));
+            const auto human = self->ResolveHuman();
+            info.GetReturnValue().Set(buff != nullptr && KCDC::Features::Player::Players::AddBuff(Raw(human), *buff));
         }
 
         // JS: player.removeBuff(buff) -> boolean
@@ -484,7 +527,8 @@ namespace KCDC::Scripting {
             }
 
             const auto *buff = KCDC::Features::Player::Players::ResolveBuff(v8pp::from_v8<std::string>(isolate, info[0]));
-            info.GetReturnValue().Set(buff != nullptr && KCDC::Features::Player::Players::RemoveBuff(self->ResolveHuman(), *buff));
+            const auto human = self->ResolveHuman();
+            info.GetReturnValue().Set(buff != nullptr && KCDC::Features::Player::Players::RemoveBuff(Raw(human), *buff));
         }
 
         // JS: player.clearBuffs(tag) -> boolean
@@ -498,7 +542,9 @@ namespace KCDC::Scripting {
                 return;
             }
 
-            info.GetReturnValue().Set(KCDC::Features::Player::Players::ClearBuffsByTag(self->ResolveHuman(), v8pp::from_v8<std::string>(isolate, info[0])));
+            const std::string tag = v8pp::from_v8<std::string>(isolate, info[0]);
+            const auto human      = self->ResolveHuman();
+            info.GetReturnValue().Set(KCDC::Features::Player::Players::ClearBuffsByTag(Raw(human), tag));
         }
 
         // JS: player.hasBuff(buff) -> boolean
@@ -513,13 +559,15 @@ namespace KCDC::Scripting {
             }
 
             const auto *buff = KCDC::Features::Player::Players::ResolveBuff(v8pp::from_v8<std::string>(isolate, info[0]));
-            info.GetReturnValue().Set(buff != nullptr && KCDC::Features::Player::Players::HasBuff(self->ResolveHuman(), *buff));
+            const auto human = self->ResolveHuman();
+            info.GetReturnValue().Set(buff != nullptr && KCDC::Features::Player::Players::HasBuff(Raw(human), *buff));
         }
 
         // JS: player.buffs -> BuffState[]
         v8::Local<v8::Value> BuffStates(const Player &self, v8::Isolate *isolate) {
             v8::EscapableHandleScope handleScope(isolate);
-            const std::vector<Shared::RPC::ObservedBuff> *reported = KCDC::Features::Player::Players::Buffs(self.ResolveHuman());
+            const auto human                                       = self.ResolveHuman();
+            const std::vector<Shared::RPC::ObservedBuff> *reported = KCDC::Features::Player::Players::Buffs(Raw(human));
             return handleScope.Escape(reported != nullptr ? BuffStatesToV8(isolate, *reported, MafiaNet::GetTime()) : v8::Array::New(isolate));
         }
 
@@ -555,7 +603,10 @@ namespace KCDC::Scripting {
             v8::Local<v8::Context> context = isolate->GetCurrentContext();
             v8::Local<v8::Object> injuries = v8::Object::New(isolate);
 
-            const std::uint32_t limbs = KCDC::Features::Player::Players::InjuredLimbs(self.ResolveHuman());
+            std::uint32_t limbs = 0;
+            if (const auto human = self.ResolveHuman()) {
+                limbs = KCDC::Features::Player::Players::InjuredLimbs(&*human);
+            }
             for (const Shared::Game::BodyPartEntry &part : Shared::Game::g_BodyParts) {
                 if (Shared::Game::IsHumanLimb(part)) {
                     injuries->Set(context, v8pp::to_v8(isolate, std::string(part.scriptName)), v8pp::to_v8(isolate, (limbs & (1U << part.id)) != 0)).Check();
@@ -580,7 +631,8 @@ namespace KCDC::Scripting {
             Shared::RPC::SetPlayerResource request;
             request.resource = resource;
             request.value    = static_cast<float>(value);
-            info.GetReturnValue().Set(KCDC::Features::Player::Players::SetResource(self->ResolveHuman(), request));
+            const auto human = self->ResolveHuman();
+            info.GetReturnValue().Set(KCDC::Features::Player::Players::SetResource(Raw(human), request));
         }
 
         void JS_SetStat(const v8::FunctionCallbackInfo<v8::Value> &info) {
@@ -649,7 +701,8 @@ namespace KCDC::Scripting {
                 }
             }
 
-            info.GetReturnValue().Set(KCDC::Features::Player::Players::Heal(self->ResolveHuman(), health, injuries, poisons, bleeding));
+            const auto human = self->ResolveHuman();
+            info.GetReturnValue().Set(KCDC::Features::Player::Players::Heal(Raw(human), health, injuries, poisons, bleeding));
         }
 
         // JS: player.setDisguise(model | null) -> boolean
@@ -680,7 +733,8 @@ namespace KCDC::Scripting {
                 }
             }
 
-            info.GetReturnValue().Set(KCDC::Features::Player::Players::SetDisguise(self->ResolveHuman(), disguise));
+            const auto human = self->ResolveHuman();
+            info.GetReturnValue().Set(KCDC::Features::Player::Players::SetDisguise(Raw(human), disguise));
         }
 
         // JS: player.setVisible(visible) -> boolean
@@ -694,7 +748,9 @@ namespace KCDC::Scripting {
                 return;
             }
 
-            info.GetReturnValue().Set(KCDC::Features::Player::Players::SetVisible(self->ResolveHuman(), info[0]->BooleanValue(isolate)));
+            const bool visible = info[0]->BooleanValue(isolate);
+            const auto human   = self->ResolveHuman();
+            info.GetReturnValue().Set(KCDC::Features::Player::Players::SetVisible(Raw(human), visible));
         }
 
         // JS: player.dismount() -> Horse | null
@@ -702,22 +758,24 @@ namespace KCDC::Scripting {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
 
-            auto *self  = Self(info);
-            auto *human = self != nullptr ? self->ResolveHuman() : nullptr;
-            if (human == nullptr) {
+            const std::uint64_t humanId = BodyIdOf(Self(info));
+            if (humanId == 0) {
                 info.GetReturnValue().SetNull();
                 return;
             }
 
             // Their own client is told to get off too: only it can move their body, and without the order it would keep riding a horse the server has already handed on.
-            auto *horse = KCDC::Features::Horse::Horses::RiddenBy(human->GetNetworkID());
-            if (horse == nullptr) {
+            // The horse is found with nothing held, then taken.
+            const std::uint64_t horseNetworkId = KCDC::Features::Horse::Horses::RiddenBy(humanId);
+            bool tookOff                       = false;
+            if (auto horse = KCDC::Core::EntityWorld().Write<Shared::Entities::HorseEntity>(horseNetworkId)) {
+                KCDC::Features::Horse::Horses::TakeRiderOff(&*horse, true);
+                tookOff = true;
+            }
+            if (!tookOff) {
                 info.GetReturnValue().SetNull();
                 return;
             }
-
-            const std::uint64_t horseNetworkId = horse->GetNetworkID();
-            KCDC::Features::Horse::Horses::TakeRiderOff(horse, true);
             info.GetReturnValue().Set(WrapHorse(isolate, horseNetworkId));
         }
 
@@ -742,7 +800,8 @@ namespace KCDC::Scripting {
                     instant = value->BooleanValue(isolate);
                 }
             }
-            info.GetReturnValue().Set(KCDC::Features::Horse::Horses::Mount(target->ResolveHorse(), self->GetId(), instant));
+            const auto horse = target->ResolveHorse();
+            info.GetReturnValue().Set(horse && KCDC::Features::Horse::Horses::Mount(&*horse, self->GetId(), instant));
         }
 
         // JS: Player.all() -> Player[]
@@ -753,10 +812,11 @@ namespace KCDC::Scripting {
             v8::Local<v8::Array> players   = v8::Array::New(isolate);
 
             std::uint32_t index = 0;
-            if (auto *replication = Framework::CoreModules::GetReplication()) {
-                replication->ForEach<Shared::Entities::HumanEntity>([&](Shared::Entities::HumanEntity *human) {
-                    players->Set(context, index++, WrapPlayer(isolate, human->GetNetworkID())).Check();
-                });
+            if (Framework::CoreModules::GetReplication() != nullptr) {
+                // The ids alone, which take no handle.
+                for (const std::uint64_t id : KCDC::Core::EntityWorld().IdsOf<Shared::Entities::HumanEntity>()) {
+                    players->Set(context, index++, WrapPlayer(isolate, id)).Check();
+                }
             }
 
             info.GetReturnValue().Set(players);
@@ -785,29 +845,29 @@ namespace KCDC::Scripting {
         return LiteralUnion(names);
     }
 
-    Shared::Entities::HumanEntity *Player::ResolveHuman() const {
-        return dynamic_cast<Shared::Entities::HumanEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::HumanEntity> Player::ResolveHuman() const {
+        return ResolveAs<Shared::Entities::HumanEntity>();
     }
 
     v8::Local<v8::Value> Player::GetHorseHandle(v8::Isolate *isolate) const {
         v8::EscapableHandleScope handleScope(isolate);
-        auto *horse = KCDC::Features::Horse::Horses::RiddenBy(GetId());
-        return handleScope.Escape(horse != nullptr ? WrapHorse(isolate, horse->GetNetworkID()) : v8::Local<v8::Value>(v8::Null(isolate)));
+        const std::uint64_t horse = KCDC::Features::Horse::Horses::RiddenBy(GetId());
+        return handleScope.Escape(horse != 0 ? WrapHorse(isolate, horse) : v8::Local<v8::Value>(v8::Null(isolate)));
     }
 
     v8::Local<v8::Value> Player::GetDogHandle(v8::Isolate *isolate) const {
         v8::EscapableHandleScope handleScope(isolate);
-        auto *dog = KCDC::Features::Dog::Dogs::OwnedBy(GetId());
-        return handleScope.Escape(dog != nullptr ? WrapDog(isolate, dog->GetNetworkID()) : v8::Local<v8::Value>(v8::Null(isolate)));
+        const std::uint64_t dog = KCDC::Features::Dog::Dogs::OwnedBy(GetId());
+        return handleScope.Escape(dog != 0 ? WrapDog(isolate, dog) : v8::Local<v8::Value>(v8::Null(isolate)));
     }
 
     bool Player::IsMounted() const {
-        return KCDC::Features::Horse::Horses::RiddenBy(GetId()) != nullptr;
+        return KCDC::Features::Horse::Horses::RiddenBy(GetId()) != 0;
     }
 
     bool Player::Revive() {
         auto *server = Server::Get();
-        return server != nullptr && server->GetPlayers().Revive(ResolveHuman());
+        return server != nullptr && server->GetPlayers().Revive(KCDC::Features::Player::Players::Find(GetId()));
     }
 
     bool Player::CancelCombat(Player *opponent) {
@@ -816,9 +876,12 @@ namespace KCDC::Scripting {
     }
 
     std::string Player::ToString() const {
-        const Shared::Entities::HumanEntity *human = ResolveHuman();
+        std::string nickname;
+        if (const auto human = ResolveHuman()) {
+            nickname = human->nickname;
+        }
         std::ostringstream ss;
-        ss << "Player{ id: " << GetId() << ", nickname: '" << (human != nullptr ? human->nickname : std::string()) << "' }";
+        ss << "Player{ id: " << GetId() << ", nickname: '" << nickname << "' }";
         return ss.str();
     }
 
@@ -894,11 +957,11 @@ namespace KCDC::Scripting {
                     "True when sent; false for disconnected players, the same player, or different virtual worlds."));
 
             _class->property("mounted", &Player::IsMounted, v8pp::metadata::property_docs("boolean", "Whether this player is in a saddle."));
-            _class->property("carrying", [](const Player &self, v8::Isolate *isolate) { const Shared::Entities::HumanEntity *human = self.ResolveHuman(); return WrapPlayer(isolate, human != nullptr ? human->carriedNetworkId : 0); },
+            _class->property("carrying", [](const Player &self, v8::Isolate *isolate) { std::uint64_t carried = 0; if (const auto human = self.ResolveHuman()) { carried = human->carriedNetworkId; } return WrapPlayer(isolate, carried); },
                 v8pp::metadata::property_docs("Player | null", "The player whose body this one carries on their shoulder, or null. Set once `playerCarry` has fired, cleared once `playerPutDown` has."));
-            _class->property("carriedBy", [](const Player &self, v8::Isolate *isolate) { Shared::Entities::HumanEntity *carrier = KCDC::Features::Player::Players::CarrierOf(self.GetId()); return WrapPlayer(isolate, carrier != nullptr ? carrier->GetNetworkID() : 0); },
+            _class->property("carriedBy", [](const Player &self, v8::Isolate *isolate) { return WrapPlayer(isolate, KCDC::Features::Player::Players::CarrierOf(self.GetId())); },
                 v8pp::metadata::property_docs("Player | null", "The player carrying this one's body, or null."));
-            _class->property("carriedItem", [](const Player &self, v8::Isolate *isolate) -> v8::Local<v8::Value> { const Shared::Entities::HumanEntity *human = self.ResolveHuman(); if (human == nullptr || !human->carriedItemClass.IsValid()) { return v8::Null(isolate); } return v8pp::to_v8(isolate, ItemClassName(human->carriedItemClass)); },
+            _class->property("carriedItem", [](const Player &self, v8::Isolate *isolate) -> v8::Local<v8::Value> { Shared::RPC::ItemClassId carried; if (const auto human = self.ResolveHuman()) { carried = human->carriedItemClass; } if (!carried.IsValid()) { return v8::Null(isolate); } return v8pp::to_v8(isolate, ItemClassName(carried)); },
                 v8pp::metadata::property_docs("string | null", "The item this player carries in their arms, by its item name, or null. Set once `playerCarryItem` has fired, cleared once `playerPutDownItem` has."));
             _class->property("horse", [](const Player &self, v8::Isolate *isolate) { return self.GetHorseHandle(isolate); },
                 v8pp::metadata::property_docs("Horse | null", "The horse this player is riding, or null when they are on foot."));

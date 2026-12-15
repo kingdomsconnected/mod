@@ -1,6 +1,7 @@
 #include "door_scripting.h"
 
 #include "core/scripting/script_context.h"
+#include "core/tick_rpc.h"
 #include "core/scripting/wrap.h"
 #include "core/server.h"
 #include "features/area/area_scripting.h"
@@ -64,8 +65,8 @@ namespace KCDC::Scripting {
             result->Set(context, v8pp::to_v8(isolate, "locked"), v8pp::to_v8(isolate, answer.locked)).Check();
 
             // Resolved before the answer settled, so there is always one by here.
-            Shared::Entities::DoorEntity *door = ResolveDoors().Find(answer.doorGuid, virtualWorld);
-            result->Set(context, v8pp::to_v8(isolate, "door"), door != nullptr ? WrapDoor(isolate, door->GetNetworkID()) : v8::Null(isolate)).Check();
+            const std::uint64_t door = ResolveDoors().Find(answer.doorGuid, virtualWorld);
+            result->Set(context, v8pp::to_v8(isolate, "door"), door != 0 ? WrapDoor(isolate, door) : v8::Null(isolate)).Check();
             return result;
         }
 
@@ -77,8 +78,8 @@ namespace KCDC::Scripting {
             v8::Local<v8::Array> doors     = v8::Array::New(isolate);
 
             std::uint32_t index = 0;
-            for (auto *door : ResolveDoors().Collect(std::nullopt)) {
-                doors->Set(context, index++, WrapDoor(isolate, door->GetNetworkID())).Check();
+            for (const std::uint64_t door : ResolveDoors().Collect(std::nullopt)) {
+                doors->Set(context, index++, WrapDoor(isolate, door)).Check();
             }
 
             info.GetReturnValue().Set(doors);
@@ -113,8 +114,8 @@ namespace KCDC::Scripting {
                 return;
             }
 
-            Shared::Entities::DoorEntity *door = ResolveDoors().Resolve(guid, WorldArg(info, 1));
-            info.GetReturnValue().Set(door != nullptr ? WrapDoor(isolate, door->GetNetworkID()) : v8::Local<v8::Value>(v8::Null(isolate)));
+            const std::uint64_t door = ResolveDoors().Resolve(guid, WorldArg(info, 1));
+            info.GetReturnValue().Set(door != 0 ? WrapDoor(isolate, door) : v8::Local<v8::Value>(v8::Null(isolate)));
         }
 
         // JS: Door.getForArea(areaId) -> AreaDoor[]
@@ -141,8 +142,7 @@ namespace KCDC::Scripting {
 
             auto *handle      = info.Length() >= 1 ? v8pp::class_<Framework::Scripting::Builtins::Entity>::unwrap_object(isolate, info[0]) : nullptr;
             auto *replication = Framework::CoreModules::GetReplication();
-            auto *caller      = handle != nullptr && replication != nullptr ? replication->GetEntity<Shared::Entities::HumanEntity>(handle->GetId()) : nullptr;
-            if (caller == nullptr) {
+            if (handle == nullptr || replication == nullptr || !KCDC::Core::EntityWorld().Is<Shared::Entities::HumanEntity>(handle->GetId())) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Door.queryNearest: expected (player)"));
                 return;
             }
@@ -150,15 +150,22 @@ namespace KCDC::Scripting {
             v8::Local<v8::Promise::Resolver> resolver = v8::Promise::Resolver::New(context).ToLocalChecked();
             info.GetReturnValue().Set(resolver->GetPromise());
 
-            auto pending                               = std::make_shared<PendingPromise>(isolate, context, resolver);
-            const MafiaNet::VirtualWorldId callerWorld = caller->GetVirtualWorld();
-
-            // The answer lands on the server tick, so the isolate is re-entered rather than held open.
-            const bool asked = ResolveDoors().QueryNearest(*caller, [pending, callerWorld](const KCDC::Features::Door::DoorService::NearestDoor &answer) {
-                pending->Settle([&](v8::Isolate *iso, v8::Local<v8::Context> ctx) {
-                    return NearestToObject(iso, ctx, answer, callerWorld);
-                });
-            });
+            auto pending                         = std::make_shared<PendingPromise>(isolate, context, resolver);
+            MafiaNet::VirtualWorldId callerWorld = MafiaNet::VIRTUAL_WORLD_GLOBAL;
+            bool asked                           = false;
+            {
+                // QueryNearest only sends: it asks the world for nothing while the caller is held.
+                Framework::Networking::Replication::Ref<Shared::Entities::HumanEntity> caller = KCDC::Core::EntityWorld().Write<Shared::Entities::HumanEntity>(handle->GetId());
+                if (caller) {
+                    callerWorld = caller->GetVirtualWorld();
+                    // The answer lands on the server tick, so the isolate is re-entered rather than held open.
+                    asked = ResolveDoors().QueryNearest(*caller, [pending, callerWorld](const KCDC::Features::Door::DoorService::NearestDoor &answer) {
+                        pending->Settle([answer, callerWorld](v8::Isolate *iso, v8::Local<v8::Context> ctx) {
+                            return NearestToObject(iso, ctx, answer, callerWorld);
+                        });
+                    });
+                }
+            }
 
             if (!asked) {
                 resolver->Resolve(context, NearestToObject(isolate, context, {false, "The server has no peer to ask.", 0, {}, 0.0F, false, false}, callerWorld)).Check();
@@ -183,12 +190,12 @@ namespace KCDC::Scripting {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Door.spawn: " + error));
                 return;
             }
-            Shared::Entities::DoorEntity *door = ResolveDoors().Spawn(definition, WorldArg(info, 1), error);
-            if (door == nullptr) {
+            const std::uint64_t door = ResolveDoors().Spawn(definition, WorldArg(info, 1), error);
+            if (door == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Door.spawn: " + error));
                 return;
             }
-            info.GetReturnValue().Set(WrapDoor(isolate, door->GetNetworkID()));
+            info.GetReturnValue().Set(WrapDoor(isolate, door));
         }
 
         // JS: Door.models() -> DoorModelInfo[]
@@ -249,8 +256,8 @@ namespace KCDC::Scripting {
                 info.GetReturnValue().SetNull();
                 return;
             }
-            Shared::Entities::DoorEntity *door = ResolveDoors().Resolve(guid, virtualWorld);
-            info.GetReturnValue().Set(door != nullptr ? WrapDoor(isolate, door->GetNetworkID()) : v8::Local<v8::Value>(v8::Null(isolate)));
+            const std::uint64_t door = ResolveDoors().Resolve(guid, virtualWorld);
+            info.GetReturnValue().Set(door != 0 ? WrapDoor(isolate, door) : v8::Local<v8::Value>(v8::Null(isolate)));
         }
 
         // JS: Door.removed(virtualWorld?) -> RemovedDoor[]
@@ -276,17 +283,28 @@ namespace KCDC::Scripting {
         void JS_Destroy(const v8::FunctionCallbackInfo<v8::Value> &info) {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
-            Door *self                         = Self(info);
-            Shared::Entities::DoorEntity *door = self != nullptr ? self->ResolveDoor() : nullptr;
-            if (door == nullptr) {
+            Door *self = Self(info);
+            if (self == nullptr) {
                 return;
             }
-            if (door->IsSpawned()) {
-                ResolveDoors().Despawn(*door);
-                return;
+            std::uint64_t doorGuid                = 0;
+            MafiaNet::VirtualWorldId virtualWorld = MafiaNet::VIRTUAL_WORLD_GLOBAL;
+            {
+                Framework::Networking::Replication::Ref<Shared::Entities::DoorEntity> door = self->ResolveDoor();
+                if (!door) {
+                    return;
+                }
+                // Destroying is allowed with the door held.
+                if (door->IsSpawned()) {
+                    ResolveDoors().Despawn(*door);
+                    return;
+                }
+                doorGuid     = door->doorGuid;
+                virtualWorld = door->GetVirtualWorld();
             }
+            // The removal is a level edit, which creates an entity: the door is let go first.
             std::string error;
-            if (!ResolveDoors().Remove(door->doorGuid, door->GetVirtualWorld(), error)) {
+            if (!ResolveDoors().Remove(doorGuid, virtualWorld, error)) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "door.destroy: " + error));
             }
         }
@@ -295,17 +313,22 @@ namespace KCDC::Scripting {
         void JS_ToJSON(const v8::FunctionCallbackInfo<v8::Value> &info) {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
-            Door *self                                           = Self(info);
-            Shared::Entities::DoorEntity *door                   = self != nullptr ? self->ResolveDoor() : nullptr;
-            const KCDC::Shared::Game::DoorDefinition *definition = door != nullptr ? ResolveDoors().DefinitionOf(*door) : nullptr;
-            if (definition == nullptr) {
+            Door *self = Self(info);
+            std::optional<KCDC::Shared::Game::DoorDefinition> saved;
+            if (self != nullptr) {
+                const Framework::Networking::Replication::Ref<Shared::Entities::DoorEntity> door = self->ResolveDoor();
+                const KCDC::Shared::Game::DoorDefinition *definition                             = door ? ResolveDoors().DefinitionOf(*door) : nullptr;
+                if (definition != nullptr) {
+                    // What it was hung as, and whether it is locked now: what a script saves to hang it again.
+                    saved         = *definition;
+                    saved->locked = door->locked;
+                }
+            }
+            if (!saved.has_value()) {
                 info.GetReturnValue().SetNull();
                 return;
             }
-            // What it was hung as, and whether it is locked now: what a script saves to hang it again.
-            KCDC::Shared::Game::DoorDefinition saved = *definition;
-            saved.locked                             = door->locked;
-            info.GetReturnValue().Set(ParseJsonValue(isolate, KCDC::Shared::Game::DoorDefinitionToJson(saved).dump(), v8::Null(isolate)));
+            info.GetReturnValue().Set(ParseJsonValue(isolate, KCDC::Shared::Game::DoorDefinitionToJson(*saved).dump(), v8::Null(isolate)));
         }
 
         // JS: door.setOpen(open, fromFront?) -> boolean
@@ -319,14 +342,16 @@ namespace KCDC::Scripting {
                 return;
             }
 
-            Shared::Entities::DoorEntity *door = self->ResolveDoor();
-            if (door == nullptr) {
-                info.GetReturnValue().Set(false);
-                return;
+            const bool open                = info[0]->IsTrue();
+            const std::optional<bool> side = info.Length() >= 2 && info[1]->IsBoolean() ? std::optional<bool>(info[1]->IsTrue()) : std::nullopt;
+            bool changed                   = false;
+            {
+                const Framework::Networking::Replication::Ref<Shared::Entities::DoorEntity> door = self->ResolveDoor();
+                if (door) {
+                    changed = ResolveDoors().SetOpen(*door, open, side.value_or(door->openedFromFront));
+                }
             }
-            const bool open      = info[0]->IsTrue();
-            const bool fromFront = info.Length() >= 2 && info[1]->IsBoolean() ? info[1]->IsTrue() : door->openedFromFront;
-            info.GetReturnValue().Set(ResolveDoors().SetOpen(*door, open, fromFront));
+            info.GetReturnValue().Set(changed);
         }
     } // namespace
 
@@ -341,96 +366,103 @@ namespace KCDC::Scripting {
         });
     }
 
-    Shared::Entities::DoorEntity *Door::ResolveDoor() const {
-        return dynamic_cast<Shared::Entities::DoorEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::DoorEntity> Door::ResolveDoor() const {
+        return ResolveAs<Shared::Entities::DoorEntity>();
     }
 
     std::string Door::GetGuid() const {
-        auto *door = ResolveDoor();
-        return FormatLevelGuid(door != nullptr ? door->doorGuid : 0);
+        std::uint64_t doorGuid = 0;
+        if (const auto door = ResolveDoor()) {
+            doorGuid = door->doorGuid;
+        }
+        return FormatLevelGuid(doorGuid);
     }
 
     std::uint32_t Door::GetStateToken() const {
-        auto *door = ResolveDoor();
-        return door != nullptr ? door->stateToken : 0;
+        const auto door = ResolveDoor();
+        return door ? door->stateToken : 0;
     }
 
     bool Door::IsOpen() const {
-        auto *door = ResolveDoor();
-        return door != nullptr && door->open;
+        const auto door = ResolveDoor();
+        return door && door->open;
     }
 
     bool Door::IsOpenedFromFront() const {
-        auto *door = ResolveDoor();
-        return door != nullptr && door->openedFromFront;
+        const auto door = ResolveDoor();
+        return door && door->openedFromFront;
     }
 
     bool Door::IsLocked() const {
-        auto *door = ResolveDoor();
-        return door != nullptr && door->locked;
+        const auto door = ResolveDoor();
+        return door && door->locked;
     }
 
     void Door::SetLocked(bool locked) {
-        if (auto *door = ResolveDoor()) {
+        if (const auto door = ResolveDoor()) {
             ResolveDoors().SetLock(*door, locked);
         }
     }
 
     bool Door::IsLockedByServer() const {
-        auto *door = ResolveDoor();
-        return door != nullptr && ResolveDoors().IsLockedByServer(*door);
+        const auto door = ResolveDoor();
+        return door && ResolveDoors().IsLockedByServer(*door);
     }
 
     bool Door::IsUsable() const {
-        auto *door = ResolveDoor();
-        return door != nullptr && door->usable;
+        const auto door = ResolveDoor();
+        return door && door->usable;
     }
 
     void Door::SetUsable(bool usable) {
-        if (auto *door = ResolveDoor()) {
+        if (const auto door = ResolveDoor()) {
             ResolveDoors().SetUsable(*door, usable);
         }
     }
 
     std::string Door::GetName() const {
-        auto *door                                         = ResolveDoor();
-        const KCDC::Shared::Game::DoorPlacement *placement = door != nullptr ? ResolveDoors().PlacementOf(*door) : nullptr;
+        const auto door                                    = ResolveDoor();
+        const KCDC::Shared::Game::DoorPlacement *placement = door ? ResolveDoors().PlacementOf(*door) : nullptr;
         return placement != nullptr ? placement->name : std::string {};
     }
 
     std::string Door::GetKeyItem() const {
-        auto *door                                         = ResolveDoor();
-        const KCDC::Shared::Game::DoorPlacement *placement = door != nullptr ? ResolveDoors().PlacementOf(*door) : nullptr;
+        const auto door                                    = ResolveDoor();
+        const KCDC::Shared::Game::DoorPlacement *placement = door ? ResolveDoors().PlacementOf(*door) : nullptr;
         return placement != nullptr ? placement->keyItemClass : std::string {};
     }
 
     bool Door::IsLockpickable() const {
-        auto *door                                         = ResolveDoor();
-        const KCDC::Shared::Game::DoorPlacement *placement = door != nullptr ? ResolveDoors().PlacementOf(*door) : nullptr;
+        const auto door                                    = ResolveDoor();
+        const KCDC::Shared::Game::DoorPlacement *placement = door ? ResolveDoors().PlacementOf(*door) : nullptr;
         return placement != nullptr && placement->lockpickable;
     }
 
     bool Door::StartsLocked() const {
-        auto *door                                         = ResolveDoor();
-        const KCDC::Shared::Game::DoorPlacement *placement = door != nullptr ? ResolveDoors().PlacementOf(*door) : nullptr;
+        const auto door                                    = ResolveDoor();
+        const KCDC::Shared::Game::DoorPlacement *placement = door ? ResolveDoors().PlacementOf(*door) : nullptr;
         return placement != nullptr && placement->startsLocked;
     }
 
     bool Door::IsSpawned() const {
-        auto *door = ResolveDoor();
-        return door != nullptr && door->IsSpawned();
+        const auto door = ResolveDoor();
+        return door && door->IsSpawned();
     }
 
     std::string Door::GetModel() const {
-        auto *door                                         = ResolveDoor();
-        const KCDC::Shared::Game::DoorPlacement *placement = door != nullptr ? ResolveDoors().PlacementOf(*door) : nullptr;
+        const auto door                                    = ResolveDoor();
+        const KCDC::Shared::Game::DoorPlacement *placement = door ? ResolveDoors().PlacementOf(*door) : nullptr;
         const KCDC::Shared::Game::DoorModel *model         = placement != nullptr ? KCDC::Shared::Game::DoorModelAt(placement->model) : nullptr;
         return model != nullptr ? model->path : std::string {};
     }
 
     v8::Local<v8::Value> Door::GetAreas(v8::Isolate *isolate) const {
-        auto *door = ResolveDoor();
-        return AreasToArray(isolate, door != nullptr ? Server::Get()->GetAreas().AreasForDoor(door->doorGuid) : std::vector<KCDC::Features::Area::AreaRecord *> {});
+        std::optional<std::uint64_t> doorGuid;
+        if (const auto door = ResolveDoor()) {
+            doorGuid = door->doorGuid;
+        }
+        // The door is let go before the area service and the script are reached.
+        return AreasToArray(isolate, doorGuid.has_value() ? Server::Get()->GetAreas().AreasForDoor(*doorGuid) : std::vector<KCDC::Features::Area::AreaRecord *> {});
     }
 
     std::string Door::ToString() const {

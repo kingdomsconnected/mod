@@ -4,6 +4,7 @@
 #include "shared/game/item_classes.h"
 
 #include <mafianet/types.h>
+#include <networking/sender.h>
 
 #include <cstdint>
 #include <optional>
@@ -132,8 +133,8 @@ namespace KCDC::Features::Vendor {
 
         struct Settlement;
 
-        void OnBasket(const Shared::RPC::VendorBasket &basket, MafiaNet::Packet *packet);
-        void OnClose(const Shared::RPC::VendorClose &message, MafiaNet::Packet *packet);
+        void OnBasket(const Shared::RPC::VendorBasket &basket, const Framework::Networking::Sender &sender);
+        void OnClose(const Shared::RPC::VendorClose &message, const Framework::Networking::Sender &sender);
 
         /** Re-prices a basket against the vendor's own lists into `settlement`; anything but Accepted refuses it. */
         Shared::RPC::VendorOutcome Price(const Vendor &vendor, const Shared::RPC::VendorBasket &basket, Settlement &settlement) const;

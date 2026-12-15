@@ -1,5 +1,6 @@
 #pragma once
 
+#include <networking/replication/world.h>
 #include <unordered_map>
 
 #include "shared/features/player/player_combat_pricing.h"
@@ -27,8 +28,8 @@ namespace KCDC::Scripting {
       public:
         Player(std::uint64_t networkId): Framework::Scripting::Builtins::Player(networkId) {}
 
-        // The live body, or nullptr once the player is gone.
-        Shared::Entities::HumanEntity *ResolveHuman() const;
+        // The live body, held for as long as the handle lives, or an empty handle once the player is gone.
+        Framework::Networking::Replication::Ref<Shared::Entities::HumanEntity> ResolveHuman() const;
 
         // The horse this player is in the saddle of, as a handle, or JS null.
         v8::Local<v8::Value> GetHorseHandle(v8::Isolate *isolate) const;

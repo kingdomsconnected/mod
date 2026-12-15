@@ -1,6 +1,7 @@
 #include "horse_scripting.h"
 
 #include "core/scripting/script_context.h"
+#include "core/tick_rpc.h"
 #include "core/scripting/wrap.h"
 #include "features/player/player_scripting.h"
 #include "shared/scripting/rotation_arg.h"
@@ -19,6 +20,7 @@
 
 #include <core_modules.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 #include <scripting/v8pp_types.h>
 
 #include <v8pp/convert.hpp>
@@ -31,22 +33,26 @@
 namespace KCDC::Scripting {
 
     namespace {
-        // The shape the spawn and destroy events have: one subject, nothing else.
+        // The shape the spawn and destroy events have: one subject, nothing else. Every horse event is raised by a verb that holds the horse; on the script thread an emit dispatches at once and its handlers may take the horse, so each waits for the thread to let go (at once when it holds nothing).
         void EmitHorseEvent(const char *eventName, std::uint64_t horseNetworkId) {
-            EmitReservedEvent(eventName, [horseNetworkId](v8::Isolate *isolate) {
-                std::vector<v8::Local<v8::Value>> args;
-                args.push_back(WrapHorse(isolate, horseNetworkId));
-                return args;
+            Framework::Networking::Replication::World::WhenNoneHeld([eventName, horseNetworkId] {
+                EmitReservedEvent(eventName, [horseNetworkId](v8::Isolate *isolate) {
+                    std::vector<v8::Local<v8::Value>> args;
+                    args.push_back(WrapHorse(isolate, horseNetworkId));
+                    return args;
+                });
             });
         }
 
         // Both saddle events: the animal, then whoever got on or off it.
         void EmitHorseRiderEvent(const char *eventName, std::uint64_t horseNetworkId, std::uint64_t playerNetworkId) {
-            EmitReservedEvent(eventName, [horseNetworkId, playerNetworkId](v8::Isolate *isolate) {
-                std::vector<v8::Local<v8::Value>> args;
-                args.push_back(WrapHorse(isolate, horseNetworkId));
-                args.push_back(WrapPlayer(isolate, playerNetworkId));
-                return args;
+            Framework::Networking::Replication::World::WhenNoneHeld([eventName, horseNetworkId, playerNetworkId] {
+                EmitReservedEvent(eventName, [horseNetworkId, playerNetworkId](v8::Isolate *isolate) {
+                    std::vector<v8::Local<v8::Value>> args;
+                    args.push_back(WrapHorse(isolate, horseNetworkId));
+                    args.push_back(WrapPlayer(isolate, playerNetworkId));
+                    return args;
+                });
             });
         }
 
@@ -180,7 +186,8 @@ namespace KCDC::Scripting {
                 }
                 const auto point   = v8pp::convert<glm::vec3>::from_v8(info.GetIsolate(), info[0]);
                 const auto options = ReadNavigationOptions(info);
-                info.GetReturnValue().Set(KCDC::Features::Horse::HorseNavigation::Get().MoveTo(self->ResolveHorse(), point, options.speed, options.radius));
+                auto horse = self->ResolveHorse();
+                info.GetReturnValue().Set(KCDC::Features::Horse::HorseNavigation::Get().MoveTo(horse ? &*horse : nullptr, point, options.speed, options.radius));
             }
             catch (const std::exception &error) {
                 info.GetIsolate()->ThrowError(v8pp::to_v8(info.GetIsolate(), error.what()));
@@ -209,7 +216,8 @@ namespace KCDC::Scripting {
                     points.push_back(v8pp::convert<glm::vec3>::from_v8(info.GetIsolate(), point));
                 }
                 const auto options = ReadNavigationOptions(info);
-                info.GetReturnValue().Set(KCDC::Features::Horse::HorseNavigation::Get().Patrol(self->ResolveHorse(), points, options.loop, options.speed, options.waitSeconds));
+                auto horse = self->ResolveHorse();
+                info.GetReturnValue().Set(KCDC::Features::Horse::HorseNavigation::Get().Patrol(horse ? &*horse : nullptr, points, options.loop, options.speed, options.waitSeconds));
             }
             catch (const std::exception &error) {
                 info.GetIsolate()->ThrowError(v8pp::to_v8(info.GetIsolate(), error.what()));
@@ -218,14 +226,16 @@ namespace KCDC::Scripting {
 
         void JS_Hold(const v8::FunctionCallbackInfo<v8::Value> &info) {
             if (auto *self = Self(info)) {
-                KCDC::Features::Horse::HorseNavigation::Get().Hold(self->ResolveHorse());
+                auto horse = self->ResolveHorse();
+                KCDC::Features::Horse::HorseNavigation::Get().Hold(horse ? &*horse : nullptr);
             }
         }
 
         // JS: horse.destroy()
         void JS_Destroy(const v8::FunctionCallbackInfo<v8::Value> &info) {
             if (auto *self = Self(info)) {
-                KCDC::Features::Horse::Horses::Destroy(self->ResolveHorse());
+                auto horse = self->ResolveHorse();
+                KCDC::Features::Horse::Horses::Destroy(horse ? &*horse : nullptr);
             }
         }
 
@@ -243,7 +253,8 @@ namespace KCDC::Scripting {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Horse.giveTo: expected (player | null)"));
                 return;
             }
-            if (!KCDC::Features::Horse::Horses::SetOwner(self->ResolveHorse(), player != nullptr ? player->GetId() : 0)) {
+            auto horse = self->ResolveHorse();
+            if (!KCDC::Features::Horse::Horses::SetOwner(horse ? &*horse : nullptr, player != nullptr ? player->GetId() : 0)) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Horse.giveTo: not a connected player"));
             }
         }
@@ -251,7 +262,8 @@ namespace KCDC::Scripting {
         // JS: horse.rearAndThrowDown() -> boolean
         void JS_RearAndThrowDown(const v8::FunctionCallbackInfo<v8::Value> &info) {
             auto *self = Self(info);
-            info.GetReturnValue().Set(self != nullptr && KCDC::Features::Horse::Horses::RearAndThrowDown(self->ResolveHorse()));
+            Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> horse = self != nullptr ? self->ResolveHorse() : Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity>();
+            info.GetReturnValue().Set(self != nullptr && KCDC::Features::Horse::Horses::RearAndThrowDown(horse ? &*horse : nullptr));
         }
 
         // JS: horse.pullDownRider(attacker) -> boolean
@@ -266,7 +278,8 @@ namespace KCDC::Scripting {
                 return;
             }
 
-            info.GetReturnValue().Set(KCDC::Features::Horse::Horses::PullDownRider(self->ResolveHorse(), attacker->GetId()));
+            auto horse = self->ResolveHorse();
+            info.GetReturnValue().Set(KCDC::Features::Horse::Horses::PullDownRider(horse ? &*horse : nullptr, attacker->GetId()));
         }
 
         // JS: horse.dismountRider() -> Player | null
@@ -275,7 +288,9 @@ namespace KCDC::Scripting {
             v8::HandleScope handleScope(isolate);
 
             auto *self                         = Self(info);
-            const std::uint64_t riderNetworkId = self != nullptr ? KCDC::Features::Horse::Horses::TakeRiderOff(self->ResolveHorse(), true) : 0;
+            Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> horse = self != nullptr ? self->ResolveHorse() : Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity>();
+            const std::uint64_t riderNetworkId = self != nullptr ? KCDC::Features::Horse::Horses::TakeRiderOff(horse ? &*horse : nullptr, true) : 0;
+            horse.Reset();
             if (riderNetworkId == 0) {
                 info.GetReturnValue().SetNull();
                 return;
@@ -286,19 +301,22 @@ namespace KCDC::Scripting {
         // JS: horse.kill() -> boolean
         void JS_Kill(const v8::FunctionCallbackInfo<v8::Value> &info) {
             auto *self = Self(info);
-            info.GetReturnValue().Set(self != nullptr && KCDC::Features::Horse::Horses::Kill(self->ResolveHorse()));
+            Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> horse = self != nullptr ? self->ResolveHorse() : Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity>();
+            info.GetReturnValue().Set(self != nullptr && KCDC::Features::Horse::Horses::Kill(horse ? &*horse : nullptr));
         }
 
         // JS: horse.revive() -> boolean
         void JS_Revive(const v8::FunctionCallbackInfo<v8::Value> &info) {
             auto *self = Self(info);
-            info.GetReturnValue().Set(self != nullptr && KCDC::Features::Horse::Horses::Revive(self->ResolveHorse()));
+            Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> horse = self != nullptr ? self->ResolveHorse() : Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity>();
+            info.GetReturnValue().Set(self != nullptr && KCDC::Features::Horse::Horses::Revive(horse ? &*horse : nullptr));
         }
 
         // JS: horse.wake() -> boolean
         void JS_Wake(const v8::FunctionCallbackInfo<v8::Value> &info) {
             auto *self = Self(info);
-            info.GetReturnValue().Set(self != nullptr && KCDC::Features::Horse::Horses::Wake(self->ResolveHorse()));
+            Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> horse = self != nullptr ? self->ResolveHorse() : Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity>();
+            info.GetReturnValue().Set(self != nullptr && KCDC::Features::Horse::Horses::Wake(horse ? &*horse : nullptr));
         }
 
         const Shared::Game::BuffEntry *BuffArgument(const v8::FunctionCallbackInfo<v8::Value> &info, const char *verb) {
@@ -321,7 +339,8 @@ namespace KCDC::Scripting {
             v8::HandleScope handleScope(info.GetIsolate());
             auto *self       = Self(info);
             const auto *buff = BuffArgument(info, "addBuff");
-            info.GetReturnValue().Set(self != nullptr && buff != nullptr && KCDC::Features::Horse::Horses::AddBuff(self->ResolveHorse(), *buff));
+            Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> horse = self != nullptr ? self->ResolveHorse() : Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity>();
+            info.GetReturnValue().Set(self != nullptr && buff != nullptr && KCDC::Features::Horse::Horses::AddBuff(horse ? &*horse : nullptr, *buff));
         }
 
         // JS: horse.removeBuff(buff) -> boolean
@@ -329,7 +348,8 @@ namespace KCDC::Scripting {
             v8::HandleScope handleScope(info.GetIsolate());
             auto *self       = Self(info);
             const auto *buff = BuffArgument(info, "removeBuff");
-            info.GetReturnValue().Set(self != nullptr && buff != nullptr && KCDC::Features::Horse::Horses::RemoveBuff(self->ResolveHorse(), *buff));
+            Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> horse = self != nullptr ? self->ResolveHorse() : Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity>();
+            info.GetReturnValue().Set(self != nullptr && buff != nullptr && KCDC::Features::Horse::Horses::RemoveBuff(horse ? &*horse : nullptr, *buff));
         }
 
         // JS: horse.hasBuff(buff) -> boolean
@@ -337,14 +357,16 @@ namespace KCDC::Scripting {
             v8::HandleScope handleScope(info.GetIsolate());
             auto *self       = Self(info);
             const auto *buff = BuffArgument(info, "hasBuff");
-            info.GetReturnValue().Set(self != nullptr && buff != nullptr && KCDC::Features::Horse::Horses::HasBuff(self->ResolveHorse(), *buff));
+            Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> horse = self != nullptr ? self->ResolveHorse() : Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity>();
+            info.GetReturnValue().Set(self != nullptr && buff != nullptr && KCDC::Features::Horse::Horses::HasBuff(horse ? &*horse : nullptr, *buff));
         }
 
         // JS: horse.clearBuffs() -> boolean
         void JS_ClearBuffs(const v8::FunctionCallbackInfo<v8::Value> &info) {
             v8::HandleScope handleScope(info.GetIsolate());
             auto *self = Self(info);
-            info.GetReturnValue().Set(self != nullptr && KCDC::Features::Horse::Horses::ClearBuffs(self->ResolveHorse()));
+            Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> horse = self != nullptr ? self->ResolveHorse() : Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity>();
+            info.GetReturnValue().Set(self != nullptr && KCDC::Features::Horse::Horses::ClearBuffs(horse ? &*horse : nullptr));
         }
 
         // JS: horse.setGear(gear) -> boolean
@@ -359,7 +381,8 @@ namespace KCDC::Scripting {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Horse.setGear: " + (error.empty() ? std::string("expected (gear)") : error)));
                 return;
             }
-            info.GetReturnValue().Set(KCDC::Features::Horse::Horses::SetGear(self->ResolveHorse(), gear));
+            auto horse = self->ResolveHorse();
+            info.GetReturnValue().Set(KCDC::Features::Horse::Horses::SetGear(horse ? &*horse : nullptr, gear));
         }
 
         // JS: horse.equipGear(item) -> boolean
@@ -373,16 +396,16 @@ namespace KCDC::Scripting {
                 return;
             }
 
-            const Shared::Game::HorseGearEntry *entry = Shared::Game::FindHorseGear(v8pp::from_v8<std::string>(isolate, info[0]));
-            auto *horse                               = self->ResolveHorse();
-            if (entry == nullptr || horse == nullptr) {
+            const Shared::Game::HorseGearEntry *entry                                    = Shared::Game::FindHorseGear(v8pp::from_v8<std::string>(isolate, info[0]));
+            Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> horse = self->ResolveHorse();
+            if (entry == nullptr || !horse) {
                 info.GetReturnValue().Set(false);
                 return;
             }
 
-            Shared::Game::HorseGear gear = KCDC::Features::Horse::Horses::GearOf(horse);
+            Shared::Game::HorseGear gear = KCDC::Features::Horse::Horses::GearOf(&*horse);
             gear.At(entry->slot)         = entry;
-            info.GetReturnValue().Set(KCDC::Features::Horse::Horses::SetGear(horse, gear));
+            info.GetReturnValue().Set(KCDC::Features::Horse::Horses::SetGear(&*horse, gear));
         }
 
         // JS: horse.removeGear(slot) -> boolean
@@ -397,9 +420,9 @@ namespace KCDC::Scripting {
                 return;
             }
 
-            auto *horse                  = self->ResolveHorse();
-            Shared::Game::HorseGear gear = KCDC::Features::Horse::Horses::GearOf(horse);
-            if (horse == nullptr || gear.At(slot) == nullptr) {
+            Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> horse = self->ResolveHorse();
+            Shared::Game::HorseGear gear                                                 = KCDC::Features::Horse::Horses::GearOf(horse ? &*horse : nullptr);
+            if (!horse || gear.At(slot) == nullptr) {
                 info.GetReturnValue().Set(false);
                 return;
             }
@@ -409,7 +432,7 @@ namespace KCDC::Scripting {
             if (slot == Shared::Game::HorseGearSlot::Saddle) {
                 gear.At(Shared::Game::HorseGearSlot::Torso) = nullptr;
             }
-            info.GetReturnValue().Set(KCDC::Features::Horse::Horses::SetGear(horse, gear));
+            info.GetReturnValue().Set(KCDC::Features::Horse::Horses::SetGear(&*horse, gear));
         }
 
         // JS: Horse.gearItems(slot?) -> string[]
@@ -500,13 +523,13 @@ namespace KCDC::Scripting {
                 withGear = true;
             }
 
-            auto *horse = KCDC::Features::Horse::Horses::Spawn(soulGuid, position, rotation, name, withGear ? &gear : nullptr);
-            if (horse == nullptr) {
+            const std::uint64_t horseNetworkId = KCDC::Features::Horse::Horses::Spawn(soulGuid, position, rotation, name, withGear ? &gear : nullptr);
+            if (horseNetworkId == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Horse.spawn: failed to create entity"));
                 return;
             }
 
-            info.GetReturnValue().Set(WrapHorse(isolate, horse->GetNetworkID()));
+            info.GetReturnValue().Set(WrapHorse(isolate, horseNetworkId));
         }
 
         // JS: Horse.all() -> Horse[]
@@ -517,10 +540,11 @@ namespace KCDC::Scripting {
             v8::Local<v8::Array> horses    = v8::Array::New(isolate);
 
             std::uint32_t index = 0;
-            if (auto *replication = Framework::CoreModules::GetReplication()) {
-                replication->ForEach<Shared::Entities::HorseEntity>([&](Shared::Entities::HorseEntity *horse) {
-                    horses->Set(context, index++, WrapHorse(isolate, horse->GetNetworkID())).Check();
-                });
+            if (Framework::CoreModules::GetReplication() != nullptr) {
+                // The ids alone: no horse is held while the handles are made.
+                for (const std::uint64_t horseNetworkId : KCDC::Core::EntityWorld().IdsOf<Shared::Entities::HorseEntity>()) {
+                    horses->Set(context, index++, WrapHorse(isolate, horseNetworkId)).Check();
+                }
             }
 
             info.GetReturnValue().Set(horses);
@@ -541,37 +565,38 @@ namespace KCDC::Scripting {
         }
     } // namespace
 
-    Shared::Entities::HorseEntity *Horse::ResolveHorse() const {
-        return dynamic_cast<Shared::Entities::HorseEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> Horse::ResolveHorse() const {
+        return ResolveAs<Shared::Entities::HorseEntity>();
     }
 
     std::string Horse::GetSoul() const {
-        auto *horse = ResolveHorse();
-        return horse != nullptr ? horse->soulGuid : std::string();
+        auto horse = ResolveHorse();
+        return horse ? horse->soulGuid : std::string();
     }
 
     std::string Horse::GetName() const {
-        auto *horse = ResolveHorse();
-        return horse != nullptr ? horse->name : std::string();
+        auto horse = ResolveHorse();
+        return horse ? horse->name : std::string();
     }
 
     void Horse::SetName(const std::string &name) {
-        KCDC::Features::Horse::Horses::Rename(ResolveHorse(), name);
+        auto horse = ResolveHorse();
+        KCDC::Features::Horse::Horses::Rename(horse ? &*horse : nullptr, name);
     }
 
     float Horse::GetInventoryCapacity() const {
-        auto *horse = ResolveHorse();
-        return horse != nullptr ? horse->inventoryCapacity : 0.0F;
+        auto horse = ResolveHorse();
+        return horse ? horse->inventoryCapacity : 0.0F;
     }
 
     std::uint64_t Horse::GetRiderId() const {
-        auto *horse = ResolveHorse();
-        return horse != nullptr ? horse->riderNetworkId : 0;
+        auto horse = ResolveHorse();
+        return horse ? horse->riderNetworkId : 0;
     }
 
     std::uint64_t Horse::GetOwnerId() const {
-        auto *horse = ResolveHorse();
-        return horse != nullptr ? horse->ownerNetworkId : 0;
+        auto horse = ResolveHorse();
+        return horse ? horse->ownerNetworkId : 0;
     }
 
     v8::Local<v8::Value> Horse::GetOwnerHandle(v8::Isolate *isolate) const {
@@ -580,53 +605,58 @@ namespace KCDC::Scripting {
     }
 
     bool Horse::GetDestroyWithOwner() const {
-        auto *horse = ResolveHorse();
-        return horse == nullptr || horse->destroyWithOwner;
+        auto horse = ResolveHorse();
+        return !horse || horse->destroyWithOwner;
     }
 
     void Horse::SetDestroyWithOwner(bool destroy) {
-        if (auto *horse = ResolveHorse()) {
+        if (auto horse = ResolveHorse()) {
             horse->destroyWithOwner = destroy;
         }
     }
 
     float Horse::GetHealth() const {
-        auto *horse = ResolveHorse();
-        return horse != nullptr ? horse->health : 0.0F;
+        auto horse = ResolveHorse();
+        return horse ? horse->health : 0.0F;
     }
 
     void Horse::SetHealth(float value) {
-        KCDC::Features::Horse::Horses::SetHealth(ResolveHorse(), value);
+        auto horse = ResolveHorse();
+        KCDC::Features::Horse::Horses::SetHealth(horse ? &*horse : nullptr, value);
     }
 
     float Horse::GetMaxHealth() const {
-        auto *horse = ResolveHorse();
-        return horse != nullptr ? horse->maxHealth : 0.0F;
+        auto horse = ResolveHorse();
+        return horse ? horse->maxHealth : 0.0F;
     }
 
     float Horse::GetStamina() const {
-        auto *horse = ResolveHorse();
-        return horse != nullptr ? horse->stamina : 0.0F;
+        auto horse = ResolveHorse();
+        return horse ? horse->stamina : 0.0F;
     }
 
     float Horse::GetMaxStamina() const {
-        auto *horse = ResolveHorse();
-        return horse != nullptr ? horse->maxStamina : 0.0F;
+        auto horse = ResolveHorse();
+        return horse ? horse->maxStamina : 0.0F;
     }
 
     bool Horse::IsAlive() const {
-        auto *horse = ResolveHorse();
-        return horse != nullptr && horse->alive;
+        auto horse = ResolveHorse();
+        return horse && horse->alive;
     }
 
     bool Horse::IsUnconscious() const {
-        auto *horse = ResolveHorse();
-        return horse != nullptr && horse->alive && horse->unconscious;
+        auto horse = ResolveHorse();
+        return horse && horse->alive && horse->unconscious;
     }
 
     v8::Local<v8::Value> Horse::GetGearHandle(v8::Isolate *isolate) const {
         v8::EscapableHandleScope handleScope(isolate);
-        return handleScope.Escape(GearToObject(isolate, KCDC::Features::Horse::Horses::GearOf(ResolveHorse())));
+        Shared::Game::HorseGear gear;
+        if (auto horse = ResolveHorse()) {
+            gear = KCDC::Features::Horse::Horses::GearOf(&*horse);
+        }
+        return handleScope.Escape(GearToObject(isolate, gear));
     }
 
     v8::Local<v8::Value> Horse::GetBuffsHandle(v8::Isolate *isolate) const {
@@ -634,7 +664,11 @@ namespace KCDC::Scripting {
         v8::Local<v8::Context> context = isolate->GetCurrentContext();
         v8::Local<v8::Array> out       = v8::Array::New(isolate);
         std::uint32_t written          = 0;
-        for (const Shared::RPC::BuffId &buff : KCDC::Features::Horse::Horses::BuffsOf(ResolveHorse())) {
+        std::vector<Shared::RPC::BuffId> buffs;
+        if (auto horse = ResolveHorse()) {
+            buffs = KCDC::Features::Horse::Horses::BuffsOf(&*horse);
+        }
+        for (const Shared::RPC::BuffId &buff : buffs) {
             std::string name;
             if (const auto *entry = Shared::Game::FindBuffById(buff)) {
                 name = std::string(entry->name);
@@ -651,12 +685,12 @@ namespace KCDC::Scripting {
     }
 
     bool Horse::IsGearLocked() const {
-        auto *horse = ResolveHorse();
-        return horse != nullptr && horse->gearLocked;
+        auto horse = ResolveHorse();
+        return horse && horse->gearLocked;
     }
 
     void Horse::SetGearLocked(bool locked) {
-        if (auto *horse = ResolveHorse()) {
+        if (auto horse = ResolveHorse()) {
             horse->gearLocked = locked;
         }
     }
@@ -673,7 +707,8 @@ namespace KCDC::Scripting {
     }
 
     std::string Horse::GetNavigationStatus() const {
-        return KCDC::Features::Horse::HorseNavigation::Get().Status(ResolveHorse());
+        auto horse = ResolveHorse();
+        return KCDC::Features::Horse::HorseNavigation::Get().Status(horse ? &*horse : nullptr);
     }
 
     v8pp::class_<Horse> &Horse::GetClass(v8::Isolate *isolate) {
@@ -839,8 +874,10 @@ namespace KCDC::Scripting {
 
     void Events::HorseIntentFinished(std::uint64_t horseNetworkId, const char *status) {
         const std::string result(status);
-        EmitReservedEvent("horseIntentDone", [horseNetworkId, result](v8::Isolate *isolate) {
-            return std::vector<v8::Local<v8::Value>> {WrapHorse(isolate, horseNetworkId), v8pp::to_v8(isolate, result)};
+        Framework::Networking::Replication::World::WhenNoneHeld([horseNetworkId, result] {
+            EmitReservedEvent("horseIntentDone", [horseNetworkId, result](v8::Isolate *isolate) {
+                return std::vector<v8::Local<v8::Value>> {WrapHorse(isolate, horseNetworkId), v8pp::to_v8(isolate, result)};
+            });
         });
     }
 
@@ -864,6 +901,7 @@ namespace KCDC::Scripting {
         EmitHorseRiderEvent("horseOwnerChanged", horseNetworkId, playerNetworkId);
     }
 
+    // Synchronous: never with a handle held.
     bool Events::HorseMounting(std::uint64_t horseNetworkId, std::uint64_t playerNetworkId) {
         return EmitReservedEventSync("horseMounting", [horseNetworkId, playerNetworkId](v8::Isolate *isolate) {
             std::vector<v8::Local<v8::Value>> args;
@@ -874,16 +912,19 @@ namespace KCDC::Scripting {
     }
 
     void Events::HorseDamaged(std::uint64_t horseNetworkId, std::uint64_t attackerNetworkId, float amount, Shared::Game::DamageReason reason) {
-        EmitReservedEvent("horseDamage", [horseNetworkId, attackerNetworkId, amount, reason](v8::Isolate *isolate) {
-            std::vector<v8::Local<v8::Value>> args;
-            args.push_back(WrapHorse(isolate, horseNetworkId));
-            args.push_back(WrapPlayer(isolate, attackerNetworkId));
-            args.push_back(v8pp::to_v8(isolate, amount));
-            args.push_back(v8pp::to_v8(isolate, std::string(Shared::Game::DamageReasonName(reason))));
-            return args;
+        Framework::Networking::Replication::World::WhenNoneHeld([horseNetworkId, attackerNetworkId, amount, reason] {
+            EmitReservedEvent("horseDamage", [horseNetworkId, attackerNetworkId, amount, reason](v8::Isolate *isolate) {
+                std::vector<v8::Local<v8::Value>> args;
+                args.push_back(WrapHorse(isolate, horseNetworkId));
+                args.push_back(WrapPlayer(isolate, attackerNetworkId));
+                args.push_back(v8pp::to_v8(isolate, amount));
+                args.push_back(v8pp::to_v8(isolate, std::string(Shared::Game::DamageReasonName(reason))));
+                return args;
+            });
         });
     }
 
+    // Synchronous: never with a handle held.
     bool Events::HorseGearChanging(std::uint64_t horseNetworkId, std::uint64_t playerNetworkId, const Shared::Game::HorseGear &gear) {
         return EmitReservedEventSync("horseGearChanging", [horseNetworkId, playerNetworkId, gear](v8::Isolate *isolate) {
             std::vector<v8::Local<v8::Value>> args;
@@ -895,24 +936,33 @@ namespace KCDC::Scripting {
     }
 
     void Events::HorseGearChanged(std::uint64_t horseNetworkId, std::uint64_t playerNetworkId) {
-        auto *replication                  = Framework::CoreModules::GetReplication();
-        const Shared::Game::HorseGear gear = KCDC::Features::Horse::Horses::GearOf(replication != nullptr ? replication->GetEntity<Shared::Entities::HorseEntity>(horseNetworkId) : nullptr);
-        EmitReservedEvent("horseGearChanged", [horseNetworkId, playerNetworkId, gear](v8::Isolate *isolate) {
-            std::vector<v8::Local<v8::Value>> args;
-            args.push_back(WrapHorse(isolate, horseNetworkId));
-            args.push_back(WrapPlayer(isolate, playerNetworkId));
-            args.push_back(GearToObject(isolate, gear));
-            return args;
+        // The writer holds the horse: the gear is read once it has let go.
+        Framework::Networking::Replication::World::WhenNoneHeld([horseNetworkId, playerNetworkId] {
+            Shared::Game::HorseGear gear;
+            if (Framework::CoreModules::GetReplication() != nullptr) {
+                if (Framework::Networking::Replication::ConstRef<Shared::Entities::HorseEntity> horse = KCDC::Core::EntityWorld().Read<Shared::Entities::HorseEntity>(horseNetworkId)) {
+                    gear = KCDC::Features::Horse::Horses::GearOf(&*horse);
+                }
+            }
+            EmitReservedEvent("horseGearChanged", [horseNetworkId, playerNetworkId, gear](v8::Isolate *isolate) {
+                std::vector<v8::Local<v8::Value>> args;
+                args.push_back(WrapHorse(isolate, horseNetworkId));
+                args.push_back(WrapPlayer(isolate, playerNetworkId));
+                args.push_back(GearToObject(isolate, gear));
+                return args;
+            });
         });
     }
 
     void Events::HorseDied(std::uint64_t horseNetworkId, std::uint64_t killerNetworkId, Shared::Game::DamageReason reason) {
-        EmitReservedEvent("horseDeath", [horseNetworkId, killerNetworkId, reason](v8::Isolate *isolate) {
-            std::vector<v8::Local<v8::Value>> args;
-            args.push_back(WrapHorse(isolate, horseNetworkId));
-            args.push_back(WrapPlayer(isolate, killerNetworkId));
-            args.push_back(v8pp::to_v8(isolate, std::string(Shared::Game::DamageReasonName(reason))));
-            return args;
+        Framework::Networking::Replication::World::WhenNoneHeld([horseNetworkId, killerNetworkId, reason] {
+            EmitReservedEvent("horseDeath", [horseNetworkId, killerNetworkId, reason](v8::Isolate *isolate) {
+                std::vector<v8::Local<v8::Value>> args;
+                args.push_back(WrapHorse(isolate, horseNetworkId));
+                args.push_back(WrapPlayer(isolate, killerNetworkId));
+                args.push_back(v8pp::to_v8(isolate, std::string(Shared::Game::DamageReasonName(reason))));
+                return args;
+            });
         });
     }
 } // namespace KCDC::Scripting

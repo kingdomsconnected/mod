@@ -3,6 +3,8 @@
 #include "shared/features/stash/stash_inventory_message.h"
 #include "shared/features/stash/stash_rpc.h"
 #include "shared/features/world/world_entity.h"
+#include "test_world.h"
+#include <utils/task_scheduler.h>
 
 #include <core_modules.h>
 #include <networking/network_client.h>
@@ -143,7 +145,7 @@ namespace {
             });
             Network().SetOnClientAuthenticatedCallback([](MafiaNet::RakNetGUID) {});
             // Provide the world normally created by the gamemode.
-            Require(Framework::CoreModules::GetReplication()->CreateEntity<KCDC::Shared::Entities::WorldEntity>() != nullptr, "world is created before players");
+            Require(KCDC::Tests::TestWorld::Make<KCDC::Shared::Entities::WorldEntity>(Framework::CoreModules::GetReplication()) != nullptr, "world is created before players");
             holder.Init();
             other.Init();
             Require(static_cast<bool>(holder.peer.Connect("127.0.0.1", kPort)), "holder connects");
@@ -175,6 +177,8 @@ namespace {
 
         void Pump() {
             Network().Update();
+            // RPC handlers run on the tick thread: the packet thread posts them here.
+            Framework::CoreModules::GetTaskScheduler()->Drain();
             server.GetInventory().Update();
             holder.peer.Update();
             other.peer.Update();
@@ -256,13 +260,13 @@ namespace {
             if (!result.value("ok", false)) {
                 throw std::runtime_error("secret stock is created: " + result.dump());
             }
-            server.GetStashes().ContentsChanged(stash);
+            server.GetStashes().ContentsChanged(stash.GetNetworkID());
         }
 
       private:
         void AddPlayer(StashRPCClient &client) {
             auto *replication = Framework::CoreModules::GetReplication();
-            client.player     = replication->CreateEntity<KCDC::Shared::Entities::HumanEntity>();
+            client.player     = KCDC::Tests::TestWorld::Make<KCDC::Shared::Entities::HumanEntity>(replication);
             Require(client.player != nullptr, "player is created");
             Require(client.player->GetNetworkID() != 0, "player has a nonzero identity");
             // This fixture supplies avatar state directly. Its transport-only
@@ -273,7 +277,7 @@ namespace {
             client.player->soul.valid                                                          = true;
             client.player->soul.resources[KCDC::Shared::Game::HumanSoulState::kHealth]         = {100.0F, 100.0F};
             client.player->soul.conditions[KCDC::Shared::Game::HumanSoulState::kConsciousness] = 1.0F;
-            replication->SetViewer(client.player->ownerGUID, client.player);
+            replication->SetViewer(client.player->ownerGUID, client.player->GetNetworkID());
             server.GetInventory().OnPlayerConnect(client.player->ownerGUID, client.player->GetNetworkID());
             server.GetInventory().OnPlayerReady(client.player->ownerGUID);
         }
@@ -323,13 +327,13 @@ namespace {
 
     void VirtualRowsArePrivate(StashRPCFixture &fixture) {
         auto &service = fixture.server.GetStashes();
-        auto *stash   = service.CreateVirtual(MafiaNet::VIRTUAL_WORLD_GLOBAL);
+        auto *stash   = KCDC::Tests::TestWorld::Find<KCDC::Shared::Entities::StashEntity>(Framework::CoreModules::GetReplication(), service.CreateVirtual(MafiaNet::VIRTUAL_WORLD_GLOBAL));
         fixture.Fill(*stash);
         const auto original = KCDC::Features::Inventory::InventoryService::EncodeInventory(*service.ContentsOf(*stash));
         fixture.RejectTransfer(fixture.other, *stash);
         fixture.Snapshot(fixture.other, *stash);
         Require(fixture.other.snapshots.empty(), "closed virtual stock cannot be read at the snapshot boundary");
-        Require(service.OpenVirtual(*stash, fixture.holder.player->GetNetworkID()), "virtual stock opens for the holder");
+        Require(service.OpenVirtual(stash->GetNetworkID(), fixture.holder.player->GetNetworkID()), "virtual stock opens for the holder");
         fixture.Wait([&] {
             return !fixture.holder.virtualOpens.empty();
         });
@@ -339,7 +343,7 @@ namespace {
         inventory.OnPlayerReady(fixture.holder.player->ownerGUID);
         inventory.Update(); // Publish revision zero without pumping the client acknowledgement.
         Require(!inventory.IsReady(fixture.holder.player->GetNetworkID()) && !inventory.IsInitialized(fixture.holder.player->GetNetworkID()), "revision zero cannot mark an inventory ready before its first projection acknowledgement");
-        Require(!service.OpenVirtual(*stash, fixture.holder.player->GetNetworkID()), "virtual opening waits for the first projection acknowledgement");
+        Require(!service.OpenVirtual(stash->GetNetworkID(), fixture.holder.player->GetNetworkID()), "virtual opening waits for the first projection acknowledgement");
         fixture.Snapshot(fixture.holder, *stash);
         Require(fixture.holder.snapshots.empty(), "an uninitialized holder receives no snapshot");
         fixture.Wait([&] {
@@ -359,7 +363,7 @@ namespace {
         fixture.RejectTransfer(fixture.holder, *stash);
         Require(service.HolderOf(stash->GetNetworkID()) == 0 && KCDC::Features::Inventory::InventoryService::EncodeInventory(*service.ContentsOf(*stash)) == original, "lost access releases the view without moving stock");
         fixture.holder.player->SetVirtualWorld(MafiaNet::VIRTUAL_WORLD_GLOBAL);
-        Require(service.OpenVirtual(*stash, fixture.holder.player->GetNetworkID()), "virtual stock reopens");
+        Require(service.OpenVirtual(stash->GetNetworkID(), fixture.holder.player->GetNetworkID()), "virtual stock reopens");
         fixture.Transfer(fixture.holder, *stash, true);
         fixture.Wait([&] {
             return !fixture.holder.snapshots.empty();
@@ -379,15 +383,15 @@ namespace {
         fixture.RejectTransfer(fixture.holder, *stash);
         fixture.Snapshot(fixture.holder, *stash);
         Require(fixture.holder.snapshots.empty(), "a former holder cannot read a closed stash");
-        service.Despawn(stash);
+        service.Despawn(stash->GetNetworkID());
         fixture.holder.Clear();
         fixture.other.Clear();
     }
 
     void PhysicalGrantsDoNotAuthorizeTransfers(StashRPCFixture &fixture) {
         auto &service            = fixture.server.GetStashes();
-        auto *master             = service.Spawn({100.0F, 0.0F, 0.0F}, {1.0F, 0.0F, 0.0F, 0.0F}, MafiaNet::VIRTUAL_WORLD_GLOBAL);
-        auto *child              = service.Spawn({}, {1.0F, 0.0F, 0.0F, 0.0F}, MafiaNet::VIRTUAL_WORLD_GLOBAL);
+        auto *master             = KCDC::Tests::TestWorld::Find<KCDC::Shared::Entities::StashEntity>(Framework::CoreModules::GetReplication(), service.Spawn({100.0F, 0.0F, 0.0F}, {1.0F, 0.0F, 0.0F, 0.0F}, MafiaNet::VIRTUAL_WORLD_GLOBAL));
+        auto *child              = KCDC::Tests::TestWorld::Find<KCDC::Shared::Entities::StashEntity>(Framework::CoreModules::GetReplication(), service.Spawn({}, {1.0F, 0.0F, 0.0F, 0.0F}, MafiaNet::VIRTUAL_WORLD_GLOBAL));
         child->contentsNetworkId = master->GetNetworkID();
         fixture.Fill(*master);
         fixture.RejectTransfer(fixture.other, *master);
@@ -458,15 +462,15 @@ namespace {
         const auto superseded = fixture.holder.snapshots.size();
         fixture.Snapshot(fixture.holder, *child, true);
         Require(fixture.holder.snapshots.size() == superseded, "a still-valid pre-open grant cannot read another holder's stock");
-        service.Despawn(child);
-        service.Despawn(master);
+        service.Despawn(child->GetNetworkID());
+        service.Despawn(master->GetNetworkID());
     }
 
     void PeriodicAccessChecksRevokeViews(StashRPCFixture &fixture) {
         auto &service = fixture.server.GetStashes();
-        auto *stash   = service.CreateVirtual(MafiaNet::VIRTUAL_WORLD_GLOBAL);
+        auto *stash   = KCDC::Tests::TestWorld::Find<KCDC::Shared::Entities::StashEntity>(Framework::CoreModules::GetReplication(), service.CreateVirtual(MafiaNet::VIRTUAL_WORLD_GLOBAL));
         fixture.Fill(*stash);
-        Require(service.OpenVirtual(*stash, fixture.holder.player->GetNetworkID()), "periodic check starts with a virtual view");
+        Require(service.OpenVirtual(stash->GetNetworkID(), fixture.holder.player->GetNetworkID()), "periodic check starts with a virtual view");
         fixture.Barrier(fixture.holder);
         fixture.holder.Clear();
         fixture.holder.player->position = {500.0F, 0.0F, 0.0F};
@@ -480,10 +484,10 @@ namespace {
         Require(service.ContentsOf(*stash)->Rows().size() == 1, "periodic revocation preserves virtual stock");
         fixture.holder.player->SetVirtualWorld(MafiaNet::VIRTUAL_WORLD_GLOBAL);
         fixture.holder.player->position = {};
-        service.Despawn(stash);
+        service.Despawn(stash->GetNetworkID());
 
-        auto *master             = service.Spawn({100.0F, 0.0F, 0.0F}, {1.0F, 0.0F, 0.0F, 0.0F}, MafiaNet::VIRTUAL_WORLD_GLOBAL);
-        auto *child              = service.Spawn({}, {1.0F, 0.0F, 0.0F, 0.0F}, MafiaNet::VIRTUAL_WORLD_GLOBAL);
+        auto *master             = KCDC::Tests::TestWorld::Find<KCDC::Shared::Entities::StashEntity>(Framework::CoreModules::GetReplication(), service.Spawn({100.0F, 0.0F, 0.0F}, {1.0F, 0.0F, 0.0F, 0.0F}, MafiaNet::VIRTUAL_WORLD_GLOBAL));
+        auto *child              = KCDC::Tests::TestWorld::Find<KCDC::Shared::Entities::StashEntity>(Framework::CoreModules::GetReplication(), service.Spawn({}, {1.0F, 0.0F, 0.0F, 0.0F}, MafiaNet::VIRTUAL_WORLD_GLOBAL));
         child->contentsNetworkId = master->GetNetworkID();
         fixture.Fill(*master);
         KCDC::Shared::RPC::StashOpened opened;
@@ -513,8 +517,8 @@ namespace {
         fixture.Barrier(fixture.holder);
         Require(fixture.holder.closes.size() == 2 && fixture.holder.closes.front() == child->GetNetworkID() && fixture.holder.snapshots.empty(), "periodic incapacity revocation sends a close without stock rows");
         fixture.holder.player->soul.conditions[KCDC::Shared::Game::HumanSoulState::kConsciousness] = 1.0F;
-        service.Despawn(child);
-        service.Despawn(master);
+        service.Despawn(child->GetNetworkID());
+        service.Despawn(master->GetNetworkID());
     }
 } // namespace
 

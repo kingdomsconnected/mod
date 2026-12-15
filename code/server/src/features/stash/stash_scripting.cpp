@@ -53,28 +53,38 @@ namespace KCDC::Scripting {
         // JS: stash.destroy()
         void JS_Destroy(const v8::FunctionCallbackInfo<v8::Value> &info) {
             if (auto *self = Self(info)) {
-                ResolveStashes().Despawn(self->ResolveStash());
+                ResolveStashes().Despawn(self->GetId());
             }
         }
 
         // JS: stash.getInventory() -> InventoryContents | null
         void JS_GetInventory(const v8::FunctionCallbackInfo<v8::Value> &info) {
-            auto *self  = Self(info);
-            auto *stash = self != nullptr ? self->ResolveStash() : nullptr;
-            auto *stock = stash != nullptr ? ResolveStashes().ContentsOf(*stash) : nullptr;
-            info.GetReturnValue().Set(stock != nullptr ? InventoryValue(info.GetIsolate(), KCDC::Features::Inventory::InventoryService::EncodeInventory(*stock)) : v8::Local<v8::Value>(v8::Null(info.GetIsolate())));
+            auto *self = Self(info);
+            std::optional<nlohmann::json> encoded;
+            if (const auto stash = self != nullptr ? self->ResolveStash() : Framework::Networking::Replication::Ref<Shared::Entities::StashEntity> {}) {
+                if (auto *stock = ResolveStashes().ContentsOf(*stash)) {
+                    encoded = KCDC::Features::Inventory::InventoryService::EncodeInventory(*stock);
+                }
+            }
+            info.GetReturnValue().Set(encoded ? InventoryValue(info.GetIsolate(), *encoded) : v8::Local<v8::Value>(v8::Null(info.GetIsolate())));
         }
 
         // The stock a call names, changed through `change`, then told to its holder and the scripts.
         template <typename Change>
         void ChangeInventory(const v8::FunctionCallbackInfo<v8::Value> &info, Change &&change) {
+            // Converted before the container is taken; it is let go before ContentsChanged, which takes it again.
             const auto request = InventoryRequestArgument(info, 0);
             auto *self         = Self(info);
-            auto *stash        = self != nullptr ? self->ResolveStash() : nullptr;
-            auto *stock        = stash != nullptr ? ResolveStashes().ContentsOf(*stash) : nullptr;
-            const auto result  = change(stock, request);
-            if (stash != nullptr && result.value("ok", false)) {
-                ResolveStashes().ContentsChanged(*stash);
+            bool resolved      = false;
+            nlohmann::json result;
+            {
+                auto stash  = self != nullptr ? self->ResolveStash() : Framework::Networking::Replication::Ref<Shared::Entities::StashEntity> {};
+                auto *stock = stash ? ResolveStashes().ContentsOf(*stash) : nullptr;
+                resolved    = static_cast<bool>(stash);
+                result      = change(stock, request);
+            }
+            if (resolved && result.value("ok", false)) {
+                ResolveStashes().ContentsChanged(self->GetId());
             }
             info.GetReturnValue().Set(InventoryValue(info.GetIsolate(), result));
         }
@@ -132,13 +142,13 @@ namespace KCDC::Scripting {
                 }
             }
 
-            auto *stash = ResolveStashes().Spawn(position, rotation, virtualWorld, model);
-            if (stash == nullptr) {
+            const std::uint64_t stash = ResolveStashes().Spawn(position, rotation, virtualWorld, model);
+            if (stash == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Stash.spawn: failed to create entity"));
                 return;
             }
 
-            info.GetReturnValue().Set(WrapStash(isolate, stash->GetNetworkID()));
+            info.GetReturnValue().Set(WrapStash(isolate, stash));
         }
 
         void JS_CreateVirtual(const v8::FunctionCallbackInfo<v8::Value> &info) {
@@ -148,19 +158,19 @@ namespace KCDC::Scripting {
                 info.GetIsolate()->ThrowError(v8pp::to_v8(info.GetIsolate(), "Stash.createVirtual: virtualWorld must be a uint32 number"));
                 return;
             }
-            auto *stash = ResolveStashes().CreateVirtual(world.value_or(MafiaNet::VIRTUAL_WORLD_GLOBAL));
-            if (stash == nullptr) {
+            const std::uint64_t stash = ResolveStashes().CreateVirtual(world.value_or(MafiaNet::VIRTUAL_WORLD_GLOBAL));
+            if (stash == 0) {
                 info.GetIsolate()->ThrowError(v8pp::to_v8(info.GetIsolate(), "Stash.createVirtual: failed to create stock"));
                 return;
             }
-            info.GetReturnValue().Set(WrapStash(info.GetIsolate(), stash->GetNetworkID()));
+            info.GetReturnValue().Set(WrapStash(info.GetIsolate(), stash));
         }
 
         void JS_Open(const v8::FunctionCallbackInfo<v8::Value> &info) {
+            // OpenVirtual raises stashInteract synchronously, so it is given ids and takes the handles itself.
             auto *self   = Self(info);
-            auto *stash  = self != nullptr ? self->ResolveStash() : nullptr;
             auto *player = info.Length() > 0 && info[0]->IsObject() ? v8pp::class_<Player>::unwrap_object(info.GetIsolate(), info[0]) : nullptr;
-            info.GetReturnValue().Set(stash != nullptr && player != nullptr && ResolveStashes().OpenVirtual(*stash, player->GetId()));
+            info.GetReturnValue().Set(self != nullptr && player != nullptr && ResolveStashes().OpenVirtual(self->GetId(), player->GetId()));
         }
 
         // JS: Stash.all() -> Stash[]
@@ -171,8 +181,8 @@ namespace KCDC::Scripting {
             v8::Local<v8::Array> stashes   = v8::Array::New(isolate);
 
             std::uint32_t index = 0;
-            for (auto *stash : ResolveStashes().Collect(std::nullopt)) {
-                stashes->Set(context, index++, WrapStash(isolate, stash->GetNetworkID())).Check();
+            for (const std::uint64_t stash : ResolveStashes().Collect(std::nullopt)) {
+                stashes->Set(context, index++, WrapStash(isolate, stash)).Check();
             }
 
             info.GetReturnValue().Set(stashes);
@@ -207,8 +217,8 @@ namespace KCDC::Scripting {
                 return;
             }
 
-            Shared::Entities::StashEntity *stash = ResolveStashes().Resolve(guid, WorldArg(info, 1).value_or(MafiaNet::VIRTUAL_WORLD_GLOBAL));
-            info.GetReturnValue().Set(stash != nullptr ? WrapStash(isolate, stash->GetNetworkID()) : v8::Local<v8::Value>(v8::Null(isolate)));
+            const std::uint64_t stash = ResolveStashes().Resolve(guid, WorldArg(info, 1).value_or(MafiaNet::VIRTUAL_WORLD_GLOBAL));
+            info.GetReturnValue().Set(stash != 0 ? WrapStash(isolate, stash) : v8::Local<v8::Value>(v8::Null(isolate)));
         }
 
         // JS: Stash.nearest(position, maxDistance, virtualWorld) -> Stash | null
@@ -228,8 +238,8 @@ namespace KCDC::Scripting {
                 return;
             }
 
-            Shared::Entities::StashEntity *stash = ResolveStashes().Nearest(position, WorldArg(info, 2).value_or(MafiaNet::VIRTUAL_WORLD_GLOBAL), maxDistance);
-            info.GetReturnValue().Set(stash != nullptr ? WrapStash(isolate, stash->GetNetworkID()) : v8::Local<v8::Value>(v8::Null(isolate)));
+            const std::uint64_t stash = ResolveStashes().Nearest(position, WorldArg(info, 2).value_or(MafiaNet::VIRTUAL_WORLD_GLOBAL), maxDistance);
+            info.GetReturnValue().Set(stash != 0 ? WrapStash(isolate, stash) : v8::Local<v8::Value>(v8::Null(isolate)));
         }
 
         // JS: Stash.destroyAll(virtualWorld) -> number
@@ -273,97 +283,100 @@ namespace KCDC::Scripting {
         });
     }
 
-    Shared::Entities::StashEntity *Stash::ResolveStash() const {
-        return dynamic_cast<Shared::Entities::StashEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::StashEntity> Stash::ResolveStash() const {
+        return ResolveAs<Shared::Entities::StashEntity>();
     }
 
     std::uint32_t Stash::GetStashId() const {
-        auto *stash = ResolveStash();
-        return stash != nullptr ? static_cast<std::uint32_t>(stash->stashId) : 0;
+        const auto stash = ResolveStash();
+        return stash ? static_cast<std::uint32_t>(stash->stashId) : 0;
     }
 
     std::string Stash::GetGuid() const {
-        auto *stash = ResolveStash();
-        return stash != nullptr && !stash->isVirtual ? FormatLevelGuid(stash->GetEntityGuid()) : std::string {};
+        const auto stash = ResolveStash();
+        return stash && !stash->isVirtual ? FormatLevelGuid(stash->GetEntityGuid()) : std::string {};
     }
 
     std::string Stash::GetLevelGuid() const {
-        auto *stash = ResolveStash();
-        return stash != nullptr && stash->levelGuid != 0 ? FormatLevelGuid(stash->levelGuid) : std::string {};
+        const auto stash = ResolveStash();
+        return stash && stash->levelGuid != 0 ? FormatLevelGuid(stash->levelGuid) : std::string {};
     }
 
     std::string Stash::GetName() const {
-        auto *stash                                         = ResolveStash();
-        const KCDC::Shared::Game::StashPlacement *placement = stash != nullptr ? ResolveStashes().PlacementOf(*stash) : nullptr;
+        const auto stash                                    = ResolveStash();
+        const KCDC::Shared::Game::StashPlacement *placement = stash ? ResolveStashes().PlacementOf(*stash) : nullptr;
         return placement != nullptr ? placement->name : std::string {};
     }
 
     std::uint32_t Stash::GetItemCount() const {
-        auto *stash = ResolveStash();
-        return stash != nullptr ? static_cast<std::uint32_t>(ResolveStashes().ContentCount(stash->GetNetworkID())) : 0;
+        // The service takes the container itself; 0 for one that is gone.
+        return static_cast<std::uint32_t>(ResolveStashes().ContentCount(GetId()));
     }
 
     bool Stash::IsOpen() const {
-        auto *stash = ResolveStash();
-        return stash != nullptr && stash->isOpen;
+        const auto stash = ResolveStash();
+        return stash && stash->isOpen;
     }
 
     bool Stash::IsVirtual() const {
-        auto *stash = ResolveStash();
-        return stash != nullptr && stash->isVirtual;
+        const auto stash = ResolveStash();
+        return stash && stash->isVirtual;
     }
 
     std::uint64_t Stash::GetHolderId() const {
-        auto *stash = ResolveStash();
-        return stash != nullptr ? ResolveStashes().HolderOf(stash->GetNetworkID()) : 0;
+        // The service takes the container itself; 0 for one that is gone.
+        return ResolveStashes().HolderOf(GetId());
     }
 
     bool Stash::IsLocked() const {
-        auto *stash = ResolveStash();
-        return stash != nullptr && stash->locked;
+        const auto stash = ResolveStash();
+        return stash && stash->locked;
     }
 
     void Stash::SetLocked(bool locked) {
-        if (auto *stash = ResolveStash()) {
+        if (auto stash = ResolveStash()) {
             ResolveStashes().SetLock(*stash, locked);
         }
     }
 
     bool Stash::IsLockedByServer() const {
-        auto *stash = ResolveStash();
-        return stash != nullptr && stash->lockedByServer;
+        const auto stash = ResolveStash();
+        return stash && stash->lockedByServer;
     }
 
     bool Stash::IsLockpickable() const {
-        auto *stash = ResolveStash();
-        return stash != nullptr && stash->lockpickable;
+        const auto stash = ResolveStash();
+        return stash && stash->lockpickable;
     }
 
     void Stash::SetLockpickable(bool lockpickable) {
-        if (auto *stash = ResolveStash()) {
+        if (auto stash = ResolveStash()) {
             ResolveStashes().SetLockpickable(*stash, lockpickable);
         }
     }
 
     v8::Local<v8::Value> Stash::GetLockDifficulty(v8::Isolate *isolate) const {
-        auto *stash = ResolveStash();
-        if (stash == nullptr || stash->lockDifficulty < 0.0F) {
+        const auto stash = ResolveStash();
+        if (!stash || stash->lockDifficulty < 0.0F) {
             return v8::Null(isolate);
         }
         return v8pp::to_v8(isolate, static_cast<double>(stash->lockDifficulty));
     }
 
     void Stash::SetLockDifficulty(v8::Isolate *isolate, v8::Local<v8::Value> value) {
-        auto *stash = ResolveStash();
-        if (stash == nullptr) {
+        // The value is read before the container is taken.
+        const bool native       = value->IsNullOrUndefined();
+        const double difficulty = !native && value->IsNumber() ? v8pp::from_v8<double>(isolate, value) : -1.0;
+        auto stash              = ResolveStash();
+        if (!stash) {
             return;
         }
-        if (value->IsNullOrUndefined()) {
+        if (native) {
             ResolveStashes().SetLockDifficulty(*stash, KCDC::Shared::Entities::StashEntity::kNativeLockDifficulty);
             return;
         }
-        const double difficulty = value->IsNumber() ? v8pp::from_v8<double>(isolate, value) : -1.0;
         if (!(difficulty >= 0.0 && difficulty <= 1.0)) {
+            stash.Reset();
             isolate->ThrowError(v8pp::to_v8(isolate, "stash.lockDifficulty must be null or a number from 0 to 1"));
             return;
         }
@@ -371,40 +384,41 @@ namespace KCDC::Scripting {
     }
 
     v8::Local<v8::Value> Stash::GetLockFanciness(v8::Isolate *isolate) const {
-        auto *stash         = ResolveStash();
-        using LockFanciness = KCDC::Shared::Entities::StashEntity::LockFanciness;
-        if (stash == nullptr || stash->lockFanciness == LockFanciness::Native) {
+        const auto stash = ResolveStash();
+        if (!stash || stash->lockFanciness == KCDC::Shared::Entities::StashEntity::LockFanciness::Native) {
             return v8::Null(isolate);
         }
-        return v8pp::to_v8(isolate, stash->lockFanciness == LockFanciness::Fancy ? "fancy" : "common");
+        return v8pp::to_v8(isolate, stash->lockFanciness == KCDC::Shared::Entities::StashEntity::LockFanciness::Fancy ? "fancy" : "common");
     }
 
     void Stash::SetLockFanciness(v8::Isolate *isolate, v8::Local<v8::Value> value) {
-        auto *stash = ResolveStash();
-        if (stash == nullptr) {
+        // The value is read before the container is taken.
+        const bool native           = value->IsNullOrUndefined();
+        const std::string fanciness = !native && value->IsString() ? v8pp::from_v8<std::string>(isolate, value) : std::string {};
+        auto stash                  = ResolveStash();
+        if (!stash) {
             return;
         }
-        using LockFanciness = KCDC::Shared::Entities::StashEntity::LockFanciness;
-        if (value->IsNullOrUndefined()) {
-            ResolveStashes().SetLockFanciness(*stash, LockFanciness::Native);
+        if (native) {
+            ResolveStashes().SetLockFanciness(*stash, KCDC::Shared::Entities::StashEntity::LockFanciness::Native);
             return;
         }
-        const std::string fanciness = value->IsString() ? v8pp::from_v8<std::string>(isolate, value) : std::string {};
         if (fanciness != "common" && fanciness != "fancy") {
+            stash.Reset();
             isolate->ThrowError(v8pp::to_v8(isolate, "stash.lockFanciness must be null, 'common' or 'fancy'"));
             return;
         }
-        ResolveStashes().SetLockFanciness(*stash, fanciness == "fancy" ? LockFanciness::Fancy : LockFanciness::Common);
+        ResolveStashes().SetLockFanciness(*stash, fanciness == "fancy" ? KCDC::Shared::Entities::StashEntity::LockFanciness::Fancy : KCDC::Shared::Entities::StashEntity::LockFanciness::Common);
     }
 
     std::string Stash::GetModel() const {
-        auto *stash = ResolveStash();
-        return stash != nullptr ? stash->model : std::string {};
+        const auto stash = ResolveStash();
+        return stash ? stash->model : std::string {};
     }
 
     std::string Stash::GetKeyItem() const {
-        auto *stash = ResolveStash();
-        if (stash == nullptr) {
+        const auto stash = ResolveStash();
+        if (!stash) {
             return {};
         }
         if (stash->keyItemClass.IsValid()) {
@@ -416,8 +430,8 @@ namespace KCDC::Scripting {
     }
 
     void Stash::SetKeyItem(std::string keyItem) {
-        auto *stash = ResolveStash();
-        if (stash == nullptr) {
+        auto stash = ResolveStash();
+        if (!stash) {
             return;
         }
         if (keyItem.empty()) {
@@ -436,14 +450,14 @@ namespace KCDC::Scripting {
     }
 
     bool Stash::StartsLocked() const {
-        auto *stash                                         = ResolveStash();
-        const KCDC::Shared::Game::StashPlacement *placement = stash != nullptr ? ResolveStashes().PlacementOf(*stash) : nullptr;
+        const auto stash                                    = ResolveStash();
+        const KCDC::Shared::Game::StashPlacement *placement = stash ? ResolveStashes().PlacementOf(*stash) : nullptr;
         return placement != nullptr && placement->startsLocked;
     }
 
     glm::vec3 Stash::GetUseDirection() const {
-        auto *stash                                         = ResolveStash();
-        const KCDC::Shared::Game::StashPlacement *placement = stash != nullptr ? ResolveStashes().PlacementOf(*stash) : nullptr;
+        const auto stash                                    = ResolveStash();
+        const KCDC::Shared::Game::StashPlacement *placement = stash ? ResolveStashes().PlacementOf(*stash) : nullptr;
         return placement != nullptr ? glm::vec3(placement->forwardX, placement->forwardY, 0.0F) : glm::vec3(0.0F, 1.0F, 0.0F);
     }
 

@@ -1,5 +1,7 @@
 #include "features/player/player_buff_module.h"
 
+#include "core/tick_rpc.h"
+
 #include "features/player/player_buff_scripting.h"
 #include "features/player/player_roster.h"
 #include "features/player/player_scripting.h"
@@ -46,20 +48,21 @@ namespace KCDC::Features::Player {
             return;
         }
 
-        net->RegisterRPC<Shared::RPC::BuffReport>([this](const Shared::RPC::BuffReport &report, MafiaNet::Packet *packet) {
-            auto *human = report.IsSane() ? Players::FromPacket(packet) : nullptr;
-            if (human == nullptr) {
+        KCDC::Core::RegisterTickRPC<Shared::RPC::BuffReport>([this](const Shared::RPC::BuffReport &report, Framework::Networking::Sender sender) {
+            const std::uint64_t playerNetworkId = report.IsSane() ? Players::Find(sender.Avatar()) : 0;
+            if (playerNetworkId == 0) {
                 return;
             }
-            AcceptReport(human->GetNetworkID(), human->ownerGUID, report);
+            // The avatar's owner is the connection the report came in on.
+            AcceptReport(playerNetworkId, sender.Guid(), report);
         });
 
-        net->RegisterRPC<Shared::RPC::BuffRefused>([](const Shared::RPC::BuffRefused &refused, MafiaNet::Packet *packet) {
-            auto *human = refused.IsSane() ? Players::FromPacket(packet) : nullptr;
-            if (human == nullptr) {
+        KCDC::Core::RegisterTickRPC<Shared::RPC::BuffRefused>([](const Shared::RPC::BuffRefused &refused, Framework::Networking::Sender sender) {
+            const std::uint64_t playerNetworkId = refused.IsSane() ? Players::Find(sender.Avatar()) : 0;
+            if (playerNetworkId == 0) {
                 return;
             }
-            Scripting::Events::PlayerBuffBlocked(human->GetNetworkID(), NameOf(refused.buff));
+            Scripting::Events::PlayerBuffBlocked(playerNetworkId, NameOf(refused.buff));
         });
     }
 

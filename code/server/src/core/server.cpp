@@ -183,163 +183,186 @@ namespace KCDC {
         KCDC::Features::Npc::NpcInventoryModule::Get().Update();
     }
 
-    // Resolve the rider from the sending connection, not the message.
-    void Server::OnPlayerConnect(const Framework::Integrations::Server::PlayerConnectionData &data) {
-        auto *replication = Framework::CoreModules::GetReplication();
+    void Server::OnPlayerConnect(const Framework::Integrations::Server::PlayerConnectionData &data, Framework::Networking::Replication::World &) {
+        RunOnScriptThread([this, &data] {
+            auto *replication = Framework::CoreModules::GetReplication();
+            auto &world       = replication->GetWorld();
 
-        auto *human = replication->CreateEntity<Shared::Entities::HumanEntity>();
-        if (!human) {
-            Framework::Logging::GetLogger(kLogger)->error("Could not create a human entity for '{}'", data.nickname);
-            return;
-        }
+            std::uint64_t humanNetworkId = 0;
+            {
+                auto human = world.Create<Shared::Entities::HumanEntity>();
+                if (!human) {
+                    Framework::Logging::GetLogger(kLogger)->error("Could not create a human entity for '{}'", data.nickname);
+                    return;
+                }
 
-        human->ownerGUID       = data.guid;
-        human->nickname        = data.nickname;
-        human->playerIndex     = data.playerIndex;
-        human->streaming.range = Shared::Entities::HumanEntity::kStreamRange;
-        // Visible to everyone until the owner reports where it is; the body
-        // promotes itself to range streaming from HumanEntity::OnDeserialized.
-        human->streaming.alwaysVisible = true;
-        human->SetVirtualWorld(MafiaNet::VIRTUAL_WORLD_GLOBAL);
-        replication->SetViewer(data.guid, human);
+                human->ownerGUID       = data.guid;
+                human->nickname        = data.nickname;
+                human->playerIndex     = data.playerIndex;
+                human->streaming.range = Shared::Entities::HumanEntity::kStreamRange;
+                // Visible to everyone until the owner reports where it is; the body
+                // promotes itself to range streaming from HumanEntity::OnDeserialized.
+                human->streaming.alwaysVisible = true;
+                human->SetVirtualWorld(MafiaNet::VIRTUAL_WORLD_GLOBAL);
+                replication->SetViewer(data.guid, human);
+                humanNetworkId = human.Id();
 
-        Framework::Logging::GetLogger(kLogger)->info("Player '{}' joined as human entity {} (slot {})", human->nickname, human->GetNetworkID(), human->playerIndex);
-
-        // Hands the arriving client the current buff claim before anything can
-        // put a buff on it, so its refusal gate is armed rather than learning
-        // the policy a frame late.
-        _buffs.OnPlayerConnect(data.guid);
-        _progression.OnPlayerConnect(data.guid);
-        _scoreboard.OnRosterChanged();
-
-        // Before the event, so a script can restore a saved inventory from it.
-        _inventory.OnPlayerConnect(data.guid, human->GetNetworkID());
-        _crafting.OnPlayerConnect(data.guid);
-
-        Scripting::Events::PlayerConnected(human->GetNetworkID());
-    }
-
-    void Server::OnPlayerReady(MafiaNet::PeerGuid guid) {
-        auto *human = Framework::CoreModules::GetReplication()->GetViewerAs<Shared::Entities::HumanEntity>(guid);
-        if (human == nullptr) {
-            return;
-        }
-        _inventory.OnPlayerReady(guid);
-        _players.OnPlayerSpawned(guid);
-        Scripting::Events::PlayerSpawned(human->GetNetworkID());
-    }
-
-    void Server::OnPlayerDisconnect(MafiaNet::PeerGuid guid) {
-        // Before anything else, so the refunds of an unfinished brew are in
-        // the inventory `playerDisconnect` saves.
-        _crafting.OnPlayerDisconnect(guid);
-        KCDC::Features::Cart::CartService::Get().Forget(guid);
-        _players.OnPlayerDisconnect(guid);
-        // The replication manager destroys the viewer right after this
-        // returns, which is what broadcasts the despawn.
-        auto *replication = Framework::CoreModules::GetReplication();
-        auto *human       = replication->GetViewerAs<Shared::Entities::HumanEntity>(guid);
-        if (human == nullptr) {
-            _inventory.OnPlayerDisconnect(guid);
-            return;
-        }
-        KCDC::Features::Player::StationService::Get().Forget(human->GetNetworkID());
-
-        _groundItems.OnPlayerDisconnect(guid);
-        _gathering.OnPlayerDisconnect(guid);
-        _cookPots.OnPlayerDisconnect(guid);
-        _presentations.OnPlayerDisconnect(guid, human->GetNetworkID());
-        _doors.OnPlayerDisconnect(guid);
-        _stashes.OnPlayerDisconnect(guid);
-        KCDC::Features::Npc::NpcInventoryModule::Get().Forget(human->GetNetworkID());
-        _missiles.OnPlayerDisconnect(guid);
-        _combat.OnPlayerDisconnect(human->GetNetworkID());
-        _worldQueries.OnPlayerDisconnect(guid);
-        _itemRequests.OnPlayerDisconnect(guid);
-        _emotes.OnPlayerDisconnect(guid);
-        _scoreboard.OnPlayerDisconnect(guid);
-        _buffs.OnPlayerDisconnect(guid, human->GetNetworkID());
-        _progression.OnPlayerDisconnect(guid, human->GetNetworkID());
-        KCDC::Features::Siege::SiegeService::Get().OnPlayerDisconnect(human->GetNetworkID());
-        KCDC::Features::Siege::StonePileService::Get().OnPlayerDisconnect(human->GetNetworkID());
-
-        // A conversation belongs to one player, so it leaves with them. No
-        // close goes out: the only peer it would reach is the one that left.
-        KCDC::Features::Dialogue::DialogueService::Get().Forget(human->GetNetworkID());
-
-        // As is a trading session, for the same reason. A deal still settling
-        // is not cut short: its steps resolve the player themselves, and a
-        // player who is gone settles as one who ran out.
-        KCDC::Features::Vendor::VendorService::Get().Forget(human->GetNetworkID());
-
-        // An attempt either side of which has gone is over. A theft already
-        // settling is not: its takes resolve the players themselves, and what
-        // a departed thief was owed goes back to the victim.
-        KCDC::Features::Pickpocket::PickpocketService::Get().Forget(human->GetNetworkID());
-
-        // A player who leaves a dice match loses it; the other's table closes.
-        KCDC::Features::Dice::DiceService::Get().Forget(human->GetNetworkID());
-
-        // Nor does a dropped passenger climb down, and a cart whose driver has
-        // gone would stay pinned to a connection that no longer exists.
-        KCDC::Features::Cart::Carts::Unseat(human->GetNetworkID());
-
-        // A dropped rider never sends the dismount, and a horse still owned by
-        // a connection that is gone is a horse nobody can ever move again.
-        if (auto *horse = KCDC::Features::Horse::Horses::UnseatPlayer(human->GetNetworkID())) {
-            Scripting::Events::HorseDismounted(horse->GetNetworkID(), human->GetNetworkID());
-        }
-
-        // A dog goes with the player it belonged to. The framework would hand
-        // it back to the server instead, which is the wrong answer for this
-        // one type: a masterless dog is Forsaken in the game's own terms, and
-        // the world is authored to notice one. Horses go the same way, so a
-        // player's animals do not outlive them in a world they have left --
-        // unless a script cleared `destroyWithOwner` to keep them.
-        KCDC::Features::Dog::Dogs::OwnerLeft(human->GetNetworkID());
-        KCDC::Features::Horse::Horses::OwnerLeft(human->GetNetworkID());
-
-        Framework::Logging::GetLogger(kLogger)->info("Player '{}' left (human entity {})", human->nickname, human->GetNetworkID());
-
-        // Every inventory change is raised before the player is gone, and the
-        // inventory is still readable from playerDisconnect, so a script can
-        // save it there.
-        _inventory.DispatchChanges();
-        Scripting::Events::PlayerDisconnected(human->GetNetworkID());
-        _inventory.OnPlayerDisconnect(guid);
-        _crafting.OnPlayerLeft(human->GetNetworkID());
-    }
-
-    void Server::OnChatMessage(uint64_t senderNetworkId, const std::string &text) {
-        auto *replication = Framework::CoreModules::GetReplication();
-        auto *sender      = replication != nullptr ? replication->GetEntity<Shared::Entities::HumanEntity>(senderNetworkId) : nullptr;
-
-        if (_defaultChatRelay) {
-            // The sender is included: the client shows nothing of its own
-            // when it sends, so this is what puts the line in its own log.
-            if (auto *net = Framework::CoreModules::GetNetworkPeer()) {
-                Framework::Networking::RPC::ChatMessage payload;
-                payload.text   = text;
-                payload.author = sender != nullptr ? sender->nickname : "Player";
-
-                // Names the body that said it, so a client can speak the line
-                // over it. Left at zero when no body did.
-                payload.senderNetworkId = sender != nullptr ? sender->GetNetworkID() : 0;
-
-                net->BroadcastRPC(payload);
+                Framework::Logging::GetLogger(kLogger)->info("Player '{}' joined as human entity {} (slot {})", human->nickname, humanNetworkId, human->playerIndex);
             }
-        }
 
-        Framework::Logging::GetLogger(kLogger)->info("[chat] {}: {}", sender != nullptr ? sender->nickname : "?", text);
+            // Hands the arriving client the current buff claim before anything can
+            // put a buff on it, so its refusal gate is armed rather than learning
+            // the policy a frame late.
+            _buffs.OnPlayerConnect(data.guid);
+            _progression.OnPlayerConnect(data.guid);
+            _scoreboard.OnRosterChanged();
 
-        Scripting::Events::PlayerChat(senderNetworkId, text);
+            // Before the event, so a script can restore a saved inventory from it.
+            _inventory.OnPlayerConnect(data.guid, humanNetworkId);
+            _crafting.OnPlayerConnect(data.guid);
+
+            Scripting::Events::PlayerConnected(humanNetworkId);
+        });
     }
 
-    void Server::OnChatCommand(uint64_t senderNetworkId, const std::string &text, const std::string &command, const std::vector<std::string> &args) {
+    void Server::OnPlayerReady(MafiaNet::PeerGuid guid, Framework::Networking::Replication::World &) {
+        RunOnScriptThread([this, guid] {
+            auto *replication                  = Framework::CoreModules::GetReplication();
+            const std::uint64_t humanNetworkId = replication->GetViewerId(guid);
+            if (!replication->GetWorld().Is<Shared::Entities::HumanEntity>(humanNetworkId)) {
+                return;
+            }
+            _inventory.OnPlayerReady(guid);
+            _players.OnPlayerSpawned(guid);
+            Scripting::Events::PlayerSpawned(humanNetworkId);
+        });
+    }
+
+    void Server::OnPlayerDisconnect(MafiaNet::PeerGuid guid, Framework::Networking::Replication::World &) {
+        RunOnScriptThread([this, guid] {
+            // Before anything else, so the refunds of an unfinished brew are in
+            // the inventory `playerDisconnect` saves.
+            _crafting.OnPlayerDisconnect(guid);
+            KCDC::Features::Cart::CartService::Get().Forget(guid);
+            _players.OnPlayerDisconnect(guid);
+            // The replication manager destroys the viewer right after this
+            // returns, which is what broadcasts the despawn.
+            auto *replication                  = Framework::CoreModules::GetReplication();
+            const std::uint64_t humanNetworkId = replication->GetViewerId(guid);
+            std::string nickname;
+            if (auto human = replication->GetWorld().Read<Shared::Entities::HumanEntity>(humanNetworkId)) {
+                nickname = human->nickname;
+            }
+            else {
+                _inventory.OnPlayerDisconnect(guid);
+                return;
+            }
+            KCDC::Features::Player::StationService::Get().Forget(humanNetworkId);
+
+            _groundItems.OnPlayerDisconnect(guid);
+            _gathering.OnPlayerDisconnect(guid);
+            _cookPots.OnPlayerDisconnect(guid);
+            _presentations.OnPlayerDisconnect(guid, humanNetworkId);
+            _doors.OnPlayerDisconnect(guid);
+            _stashes.OnPlayerDisconnect(guid);
+            KCDC::Features::Npc::NpcInventoryModule::Get().Forget(humanNetworkId);
+            _missiles.OnPlayerDisconnect(guid);
+            _combat.OnPlayerDisconnect(humanNetworkId);
+            _worldQueries.OnPlayerDisconnect(guid);
+            _itemRequests.OnPlayerDisconnect(guid);
+            _emotes.OnPlayerDisconnect(guid);
+            _scoreboard.OnPlayerDisconnect(guid);
+            _buffs.OnPlayerDisconnect(guid, humanNetworkId);
+            _progression.OnPlayerDisconnect(guid, humanNetworkId);
+            KCDC::Features::Siege::SiegeService::Get().OnPlayerDisconnect(humanNetworkId);
+            KCDC::Features::Siege::StonePileService::Get().OnPlayerDisconnect(humanNetworkId);
+
+            // A conversation belongs to one player, so it leaves with them. No
+            // close goes out: the only peer it would reach is the one that left.
+            KCDC::Features::Dialogue::DialogueService::Get().Forget(humanNetworkId);
+
+            // As is a trading session, for the same reason. A deal still settling
+            // is not cut short: its steps resolve the player themselves, and a
+            // player who is gone settles as one who ran out.
+            KCDC::Features::Vendor::VendorService::Get().Forget(humanNetworkId);
+
+            // An attempt either side of which has gone is over. A theft already
+            // settling is not: its takes resolve the players themselves, and what
+            // a departed thief was owed goes back to the victim.
+            KCDC::Features::Pickpocket::PickpocketService::Get().Forget(humanNetworkId);
+
+            // A player who leaves a dice match loses it; the other's table closes.
+            KCDC::Features::Dice::DiceService::Get().Forget(humanNetworkId);
+
+            // Nor does a dropped passenger climb down, and a cart whose driver has
+            // gone would stay pinned to a connection that no longer exists.
+            KCDC::Features::Cart::Carts::Unseat(humanNetworkId);
+
+            // A dropped rider never sends the dismount, and a horse still owned by
+            // a connection that is gone is a horse nobody can ever move again.
+            if (const std::uint64_t horseNetworkId = KCDC::Features::Horse::Horses::UnseatPlayer(humanNetworkId); horseNetworkId != 0) {
+                Scripting::Events::HorseDismounted(horseNetworkId, humanNetworkId);
+            }
+
+            // A dog goes with the player it belonged to. The framework would hand
+            // it back to the server instead, which is the wrong answer for this
+            // one type: a masterless dog is Forsaken in the game's own terms, and
+            // the world is authored to notice one. Horses go the same way, so a
+            // player's animals do not outlive them in a world they have left --
+            // unless a script cleared `destroyWithOwner` to keep them.
+            KCDC::Features::Dog::Dogs::OwnerLeft(humanNetworkId);
+            KCDC::Features::Horse::Horses::OwnerLeft(humanNetworkId);
+
+            Framework::Logging::GetLogger(kLogger)->info("Player '{}' left (human entity {})", nickname, humanNetworkId);
+
+            // Every inventory change is raised before the player is gone, and the
+            // inventory is still readable from playerDisconnect, so a script can
+            // save it there.
+            _inventory.DispatchChanges();
+            Scripting::Events::PlayerDisconnected(humanNetworkId);
+            _inventory.OnPlayerDisconnect(guid);
+            _crafting.OnPlayerLeft(humanNetworkId);
+        });
+    }
+
+    void Server::OnChatMessage(uint64_t senderNetworkId, const std::string &text, Framework::Networking::Replication::World &) {
+        RunOnScriptThread([this, senderNetworkId, &text] {
+            bool known = false;
+            std::string nickname;
+            if (auto sender = Framework::CoreModules::GetReplication()->GetWorld().Read<Shared::Entities::HumanEntity>(senderNetworkId)) {
+                known    = true;
+                nickname = sender->nickname;
+            }
+
+            if (_defaultChatRelay) {
+                // The sender is included: the client shows nothing of its own
+                // when it sends, so this is what puts the line in its own log.
+                if (auto *net = Framework::CoreModules::GetNetworkPeer()) {
+                    Framework::Networking::RPC::ChatMessage payload;
+                    payload.text   = text;
+                    payload.author = known ? nickname : "Player";
+
+                    // Names the body that said it, so a client can speak the line
+                    // over it. Left at zero when no body did.
+                    payload.senderNetworkId = known ? senderNetworkId : 0;
+
+                    net->BroadcastRPC(payload);
+                }
+            }
+
+            Framework::Logging::GetLogger(kLogger)->info("[chat] {}: {}", known ? nickname : "?", text);
+
+            Scripting::Events::PlayerChat(senderNetworkId, text);
+        });
+    }
+
+    void Server::OnChatCommand(uint64_t senderNetworkId, const std::string &, const std::string &command, const std::vector<std::string> &args, Framework::Networking::Replication::World &) {
         // Every `/` command lives in a resource now -- `resources/kcdc-gamemode`
         // is the one that ships -- so the server claims none itself, and a `/`
         // line is never relayed to anyone else either way.
-        Scripting::Events::PlayerCommand(senderNetworkId, command, args);
+        RunOnScriptThread([senderNetworkId, &command, &args] {
+            Scripting::Events::PlayerCommand(senderNetworkId, command, args);
+        });
     }
 
     void Server::ModuleRegister(Framework::Scripting::Engine *engine) {

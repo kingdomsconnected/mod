@@ -3,6 +3,8 @@
 #include "shared/features/inventory/inventory_message.h"
 #include "shared/features/world/world_entity.h"
 #include "shared/game/buff_catalog.h"
+#include "test_world.h"
+#include <utils/task_scheduler.h>
 #include <chrono>
 #include <core_modules.h>
 #include <filesystem>
@@ -115,7 +117,7 @@ namespace {
                 Network().AcceptSession(id);
             });
             Network().SetOnClientAuthenticatedCallback([](MafiaNet::RakNetGUID) {});
-            Check(Framework::CoreModules::GetReplication()->CreateEntity<KCDC::Shared::Entities::WorldEntity>() != nullptr, "world created");
+            Check(KCDC::Tests::TestWorld::Make<KCDC::Shared::Entities::WorldEntity>(Framework::CoreModules::GetReplication()) != nullptr, "world created");
             for (const auto &placement : KCDC::Shared::Game::g_CookPotPlacements) {
                 if (std::string_view(placement.level) == "klaster") {
                     guid     = placement.guid;
@@ -152,6 +154,8 @@ namespace {
 
         void Pump() {
             Network().Update();
+            // RPC handlers run on the tick thread: the packet thread posts them here.
+            Framework::CoreModules::GetTaskScheduler()->Drain();
             server.GetInventory().Update();
             server.GetCookPots().Update();
             first.peer.Update();
@@ -239,7 +243,7 @@ namespace {
 
         void AddPlayer(PotClient &client) {
             auto *replication = Framework::CoreModules::GetReplication();
-            client.player     = replication->CreateEntity<KCDC::Shared::Entities::HumanEntity>();
+            client.player     = KCDC::Tests::TestWorld::Make<KCDC::Shared::Entities::HumanEntity>(replication);
             Check(client.player != nullptr, "player exists");
             client.player->streaming.visible = false;
             client.player->SetVirtualWorld(MafiaNet::VIRTUAL_WORLD_GLOBAL);
@@ -249,7 +253,7 @@ namespace {
             client.player->soul.incarnation                                                    = 1;
             client.player->soul.resources[KCDC::Shared::Game::HumanSoulState::kHealth]         = {100.0F, 100.0F};
             client.player->soul.conditions[KCDC::Shared::Game::HumanSoulState::kConsciousness] = 1.0F;
-            replication->SetViewer(client.player->ownerGUID, client.player);
+            replication->SetViewer(client.player->ownerGUID, client.player->GetNetworkID());
             server.GetInventory().OnPlayerConnect(client.player->ownerGUID, client.player->GetNetworkID());
             server.GetInventory().OnPlayerReady(client.player->ownerGUID);
         }
@@ -299,37 +303,37 @@ int RunCookPotRpcSuite() {
         fixture.Give(client, "breadroll", 2);
         fixture.Give(client, "breadroll", 1, 0.8);
         auto revision = inventory->Revision();
-        Check(pots.RefillFromInventory(client.player, guid, recipe).at("code") == "missing_ingredients" && inventory->Revision() == revision, "missing second ingredient spends nothing");
+        Check(pots.RefillFromInventory(client.player->GetNetworkID(), guid, recipe).at("code") == "missing_ingredients" && inventory->Revision() == revision, "missing second ingredient spends nothing");
         fixture.Give(client, "carrotCooked", 1, 0.0);
         revision = inventory->Revision();
-        Check(pots.RefillFromInventory(client.player, guid, recipe).at("code") == "missing_ingredients" && inventory->Revision() == revision, "spoiled ingredient is not charged");
+        Check(pots.RefillFromInventory(client.player->GetNetworkID(), guid, recipe).at("code") == "missing_ingredients" && inventory->Revision() == revision, "spoiled ingredient is not charged");
         fixture.Give(client, "carrotCooked", 1);
         revision            = inventory->Revision();
         auto invalid        = recipe;
         invalid["portions"] = 1.5;
-        Check(!pots.RefillFromInventory(client.player, guid, invalid).at("ok").get<bool>() && inventory->Revision() == revision, "fractional portions rejected before debit");
+        Check(!pots.RefillFromInventory(client.player->GetNetworkID(), guid, invalid).at("ok").get<bool>() && inventory->Revision() == revision, "fractional portions rejected before debit");
         client.player->position.x = std::numeric_limits<float>::quiet_NaN();
-        Check(pots.RefillFromInventory(client.player, guid, recipe).at("code") == "too_far", "nonfinite position refused");
+        Check(pots.RefillFromInventory(client.player->GetNetworkID(), guid, recipe).at("code") == "too_far", "nonfinite position refused");
         client.player->position = fixture.position;
-        Check(pots.RefillFromInventory(client.player, guid, recipe).at("ok"), "split inventory stacks fund one refill");
+        Check(pots.RefillFromInventory(client.player->GetNetworkID(), guid, recipe).at("ok"), "split inventory stacks fund one refill");
         Check(inventory->Rows().size() == 1 && inventory->Rows().begin()->second.metadata.value("health", 1.0) == 0.0 && inventory->Revision() == revision + 1, "all ingredients spent in one revision");
         Check(pots.Snapshot(guid, 0).at("food") == "soup" && pots.Snapshot(guid, 0).at("nutrition") == 15, "new meal and nutrition recorded");
         fixture.Ready(client);
-        Check(pots.RefillFromInventory(client.player, guid, recipe).at("code") == "not_empty", "cannot overwrite food through player refill");
+        Check(pots.RefillFromInventory(client.player->GetNetworkID(), guid, recipe).at("code") == "not_empty", "cannot overwrite food through player refill");
         const auto nonPoisonRow = inventory->Rows().begin()->first;
         const auto poisonRow    = fixture.Give(client, "banePoison", 2);
         revision                = inventory->Revision();
-        Check(pots.Poison(client.player, guid, "absent").at("code") == "unknown_item", "absent row refused on a clean pot");
-        Check(pots.Poison(client.player, guid, nonPoisonRow).at("code") == "not_poison", "food row refused on a clean pot");
+        Check(pots.Poison(client.player->GetNetworkID(), guid, "absent").at("code") == "unknown_item", "absent row refused on a clean pot");
+        Check(pots.Poison(client.player->GetNetworkID(), guid, nonPoisonRow).at("code") == "not_poison", "food row refused on a clean pot");
         Check(inventory->Revision() == revision, "invalid poison rows spend nothing on a clean pot");
-        Check(pots.Poison(client.player, guid, poisonRow).at("ok"), "one dose poisons the pot");
+        Check(pots.Poison(client.player->GetNetworkID(), guid, poisonRow).at("ok"), "one dose poisons the pot");
         Check(inventory->Rows().at(poisonRow).amount == 1, "exactly one poison consumed");
         fixture.Ready(client);
         revision = inventory->Revision();
-        Check(pots.Poison(client.player, guid, "absent").at("code") == "unknown_item", "absent row cannot detect a poisoned pot");
-        Check(pots.Poison(client.player, guid, nonPoisonRow).at("code") == "not_poison", "food row cannot detect a poisoned pot");
+        Check(pots.Poison(client.player->GetNetworkID(), guid, "absent").at("code") == "unknown_item", "absent row cannot detect a poisoned pot");
+        Check(pots.Poison(client.player->GetNetworkID(), guid, nonPoisonRow).at("code") == "not_poison", "food row cannot detect a poisoned pot");
         Check(inventory->Revision() == revision, "invalid poison rows spend nothing on a poisoned pot");
-        Check(pots.Poison(client.player, guid, poisonRow).at("code") == "already_poisoned" && inventory->Revision() == revision, "second dose refused without loss");
+        Check(pots.Poison(client.player->GetNetworkID(), guid, poisonRow).at("code") == "already_poisoned" && inventory->Revision() == revision, "second dose refused without loss");
         Check(pots.SetState(guid, 0, KCDC::Shared::CookPot::State::Half), "half filled");
         Check(pots.Snapshot(guid, 0).at("poison") == "58138b68-0c86-4d5e-8823-417106d08d3c", "fill-level change preserves ingested poison");
 
@@ -362,10 +366,10 @@ int RunCookPotRpcSuite() {
         Check(pots.Snapshot(guid, 0).at("food") == "soup" && pots.Snapshot(guid, 7).at("food") == "lentil", "worlds have independent food");
         pots.SetEnabled(guid, 0, false);
         revision = inventory->Revision();
-        Check(pots.Poison(client.player, guid, poisonRow).at("code") == "disabled" && inventory->Revision() == revision, "disabled pot cannot consume poison");
+        Check(pots.Poison(client.player->GetNetworkID(), guid, poisonRow).at("code") == "disabled" && inventory->Revision() == revision, "disabled pot cannot consume poison");
         pots.SetEnabled(guid, 0, true);
         client.player->position.x += 10;
-        Check(pots.Poison(client.player, guid, poisonRow).at("code") == "too_far", "distant poison rejected");
+        Check(pots.Poison(client.player->GetNetworkID(), guid, poisonRow).at("code") == "too_far", "distant poison rejected");
         client.player->position = fixture.position;
         revision                = inventory->Revision();
         client.player->SetVirtualWorld(7);
@@ -374,7 +378,7 @@ int RunCookPotRpcSuite() {
             return client.context.revision != oldContext && client.inventoryWorld == 7;
         });
         Check(inventory->Revision() == revision && client.inventoryRevision == revision, "world context publishes without an inventory row revision");
-        Check(pots.Poison(client.player, guid, poisonRow).at("ok"), "poison affects current world");
+        Check(pots.Poison(client.player->GetNetworkID(), guid, poisonRow).at("ok"), "poison affects current world");
         Check(pots.Snapshot(guid, 0).at("poison").is_null() && !pots.Snapshot(guid, 7).at("poison").is_null(), "poison isolated between worlds");
         fixture.Complete(client, meal, true);
         Check(client.effects.size() == 1, "old-world receipt refused");
@@ -485,7 +489,7 @@ int RunCookPotRpcSuite() {
         Check(pots.Snapshot(guid, 0).at("portions") == 4, "explicit native refusal after inventory restore refunds pot stock once");
 
         const auto restoredPoison = fixture.Give(fixture.second, "banePoison", 1);
-        Check(pots.Poison(fixture.second.player, guid, restoredPoison).at("ok"), "poison pending restore test serving");
+        Check(pots.Poison(fixture.second.player->GetNetworkID(), guid, restoredPoison).at("ok"), "poison pending restore test serving");
         fixture.Ready(fixture.second);
         const auto restoredMeal = fixture.Reserve(fixture.second);
         Check(fixture.second.replies.back().granted, "reserve poisoned serving before inventory restore");

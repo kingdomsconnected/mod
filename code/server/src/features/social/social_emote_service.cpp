@@ -1,5 +1,7 @@
 #include "social_emote_service.h"
 
+#include "core/tick_rpc.h"
+
 #include "shared/features/player/player_entity.h"
 #include <core_modules.h>
 #include <mafianet/get_time.h>
@@ -8,24 +10,22 @@
 
 namespace KCDC::Features::Social {
     void EmoteService::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
-        if (net == nullptr) {
+        if (KCDC::Core::GetNetworkServer() == nullptr) {
             return;
         }
-        net->RegisterRPC<Shared::RPC::Emote>([this](const Shared::RPC::Emote &event, MafiaNet::Packet *packet) {
-            auto *replication = Framework::CoreModules::GetReplication();
-            auto *peer        = Framework::CoreModules::GetNetworkPeer();
-            if (!event.IsSane() || packet == nullptr || replication == nullptr || peer == nullptr) {
+        KCDC::Core::RegisterTickRPC<Shared::RPC::Emote>([this](const Shared::RPC::Emote &event, Framework::Networking::Sender sender) {
+            auto *peer = KCDC::Core::GetNetworkServer();
+            if (!event.IsSane() || peer == nullptr) {
                 return;
             }
-            const auto guid = MafiaNet::ToPeerGuid(packet->guid);
-            auto *actor     = replication->GetViewerAs<Shared::Entities::HumanEntity>(guid);
-            if (actor == nullptr || !_senders[guid].Accept(event, MafiaNet::GetTime(), true)) {
+            const MafiaNet::PeerGuid guid = sender.Guid();
+            const std::uint64_t actorId   = sender.Avatar();
+            if (actorId == 0 || !KCDC::Core::EntityWorld().Is<Shared::Entities::HumanEntity>(actorId) || !_senders[guid].Accept(event, MafiaNet::GetTime(), true)) {
                 return;
             }
             // Resolve sender identity from the connection.
             auto relay           = event;
-            relay.actorNetworkId = actor->GetNetworkID();
+            relay.actorNetworkId = actorId;
             peer->BroadcastRPC(relay);
         });
     }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <networking/replication/world.h>
 #include <unordered_map>
 
 #include "shared/features/vfx/vfx_entity.h"
@@ -21,8 +22,8 @@ namespace KCDC::Scripting {
       public:
         Vfx(std::uint64_t networkId): Framework::Scripting::Builtins::Entity(networkId) {}
 
-        // The live effect, or nullptr once it has been stopped.
-        Shared::Entities::VfxEntity *ResolveVfx() const;
+        // A write handle on the live effect, empty once it has been stopped.
+        Framework::Networking::Replication::Ref<Shared::Entities::VfxEntity> ResolveVfx() const;
 
         // Empty when this build's catalog does not have the effect's row.
         std::string GetEffect() const;

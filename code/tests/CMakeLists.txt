@@ -86,7 +86,10 @@ target_link_libraries(KCDCTests PRIVATE KCDCServerRuntime Framework::Client imgu
 fw_stage_runtime(KCDCTests CLIENT)
 
 find_program(KCDC_TEST_NODE NAMES node REQUIRED)
+# FW_TESTING opens the replication manager's test door (test_world.h); it
+# changes no layout, so these units still match the prebuilt Framework.
 target_compile_definitions(KCDCTests PRIVATE
+    FW_TESTING
     KCDC_TEST_NODE="${KCDC_TEST_NODE}"
     KCDC_ANIMAL_POLICY_TEST="${CMAKE_CURRENT_SOURCE_DIR}/animal_gamemode_ut.cjs"
     KCDC_ANIMAL_POLICY_MODULE="${CMAKE_CURRENT_SOURCE_DIR}/../../resources/kcdc-gamemode/dist/server/npc-spawn.js"

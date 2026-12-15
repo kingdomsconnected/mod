@@ -1,5 +1,6 @@
 #pragma once
 
+#include <networking/replication/world.h>
 #include <unordered_map>
 
 #include "features/siege/siege_common.h"
@@ -25,8 +26,8 @@ namespace KCDC::Scripting {
       public:
         SiegeEngine(std::uint64_t networkId): Framework::Scripting::Builtins::Entity(networkId) {}
 
-        // The live engine, or nullptr once it has been destroyed.
-        Shared::Entities::SiegeEngineEntity *ResolveEngine() const;
+        // A write handle on the live engine, empty once it has been destroyed.
+        Framework::Networking::Replication::Ref<Shared::Entities::SiegeEngineEntity> ResolveEngine() const;
 
         // `trebuchet` or `cannon`.
         std::string GetKind() const;

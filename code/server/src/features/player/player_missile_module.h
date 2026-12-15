@@ -3,6 +3,7 @@
 #include "shared/features/player/player_missile.h"
 #include "shared/features/player/player_missile_shot_record.h"
 #include <mafianet/types.h>
+#include <networking/sender.h>
 
 #include <cstdint>
 #include <map>
@@ -36,10 +37,10 @@ namespace KCDC::Features::Player {
             std::unordered_map<std::uint64_t, Shared::Game::MissileShotRecord> shots;
         };
 
-        void OnLaunched(const Shared::RPC::MissileLaunched &message, MafiaNet::Packet *packet);
-        void OnEnded(const Shared::RPC::MissileEnded &message, MafiaNet::Packet *packet);
-        void OnImpact(const Shared::RPC::MissileImpact &message, MafiaNet::Packet *packet);
-        void OnRetained(const Shared::RPC::MissileRetained &message, MafiaNet::Packet *packet);
+        void OnLaunched(const Shared::RPC::MissileLaunched &message, const Framework::Networking::Sender &sender);
+        void OnEnded(const Shared::RPC::MissileEnded &message, const Framework::Networking::Sender &sender);
+        void OnImpact(const Shared::RPC::MissileImpact &message, const Framework::Networking::Sender &sender);
+        void OnRetained(const Shared::RPC::MissileRetained &message, const Framework::Networking::Sender &sender);
 
         std::unordered_map<std::uint64_t, PlayerShots> _players;
 

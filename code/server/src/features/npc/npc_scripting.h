@@ -1,5 +1,6 @@
 #pragma once
 
+#include <networking/replication/world.h>
 #include <unordered_map>
 
 #include "shared/features/npc/npc_entity.h"
@@ -28,8 +29,8 @@ namespace KCDC::Scripting {
       public:
         Npc(std::uint64_t networkId): Framework::Scripting::Builtins::Entity(networkId) {}
 
-        /** The live NPC, or nullptr once it has been despawned. */
-        Shared::Entities::NpcEntity *ResolveNpc() const;
+        /** The live NPC, held for as long as the handle lives; empty once it has been despawned. */
+        Framework::Networking::Replication::Ref<Shared::Entities::NpcEntity> ResolveNpc() const;
 
         std::string GetSoul() const;
         std::string GetActorClass() const;

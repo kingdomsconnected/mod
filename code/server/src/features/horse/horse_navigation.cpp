@@ -1,11 +1,13 @@
 #include "horse_navigation.h"
 
 #include "core/server.h"
+#include "core/tick_rpc.h"
 #include "horse_scripting.h"
 
 #include <cmath>
 #include <core_modules.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 
 namespace KCDC::Features::Horse {
     HorseNavigation &HorseNavigation::Get() {
@@ -92,23 +94,22 @@ namespace KCDC::Features::Horse {
         }
         const auto &navigation = Server::Get()->GetNavigation();
         _orders.RunPlans(Npc::NpcOrders::kPlansPerTick, navigation.IsReady(), [&](std::uint64_t id, Npc::NpcOrder &order) {
-            auto *horse = replication->GetEntity<Shared::Entities::HorseEntity>(id);
-            if (horse == nullptr) {
+            Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> horse = KCDC::Core::EntityWorld().Write<Shared::Entities::HorseEntity>(id);
+            if (!horse) {
                 Forget(id);
                 return false;
             }
             // A horse cannot open a door. Use the same door-aware mesh, with
             // door links refused rather than walking into a closed leaf.
             order.Plan(navigation.GetMesh(), navigation.Options(Navigation::DoorPolicy::None, Npc::NpcOrders::kSearchRadius, order.Navigation().SearchHeight(), Npc::NpcOrders::kSearchNodes), horse->position);
-            Publish(horse, order);
+            Publish(&*horse, order);
             return true;
         });
     }
 
     void HorseNavigation::UpdateHorse(std::uint64_t id) {
-        auto *replication = Framework::CoreModules::GetReplication();
-        auto *horse       = replication->GetEntity<Shared::Entities::HorseEntity>(id);
-        if (horse == nullptr) {
+        Framework::Networking::Replication::Ref<Shared::Entities::HorseEntity> horse = KCDC::Core::EntityWorld().Write<Shared::Entities::HorseEntity>(id);
+        if (!horse) {
             Forget(id);
             return;
         }
@@ -116,9 +117,9 @@ namespace KCDC::Features::Horse {
         if (order == nullptr) {
             return;
         }
-        auto context = Context(horse);
+        auto context = Context(&*horse);
         if (!context.active && order->Goal().IsMotion()) {
-            Hold(horse);
+            Hold(&*horse);
             return;
         }
         const auto previous = _simulators.find(id);
@@ -126,17 +127,14 @@ namespace KCDC::Features::Horse {
             _simulators[id] = horse->ownerGUID;
             order->OnSimulatorChanged(context.now);
             if (!order->NeedsPlan()) {
-                Publish(horse, *order);
-                context = Context(horse);
+                Publish(&*horse, *order);
+                context = Context(&*horse);
             }
         }
         const auto observed = order->Observe(context);
         if (observed.announce) {
-            const auto revision = horse->navigationRevision;
+            // Queued until the horse is let go at the end of this update, so no handler runs in between and the horse cannot change under it here.
             Scripting::Events::HorseIntentFinished(id, Shared::Game::NpcIntentStatusName(*observed.announce));
-            if (replication->GetEntity<Shared::Entities::HorseEntity>(id) != horse || horse->navigationRevision != revision) {
-                return;
-            }
             order = _orders.Find(id);
             if (order == nullptr || order->NeedsPlan()) {
                 return;
@@ -152,7 +150,7 @@ namespace KCDC::Features::Horse {
             _orders.Track(id);
         }
         else if (observed.republish || advanced.republish) {
-            Publish(horse, *order);
+            Publish(&*horse, *order);
         }
     }
 } // namespace KCDC::Features::Horse

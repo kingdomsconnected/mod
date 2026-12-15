@@ -1,6 +1,7 @@
 #include "gathering_service.h"
 
 #include "core/server.h"
+#include "core/tick_rpc.h"
 #include "features/gathering/gathering_scripting.h"
 #include "features/player/player_roster.h"
 #include "shared/features/gathering/gathering_message.h"
@@ -15,6 +16,7 @@
 #include <mafianet/get_time.h>
 
 #include <algorithm>
+#include <optional>
 #include <vector>
 
 namespace KCDC::Features::Gathering {
@@ -42,10 +44,13 @@ namespace KCDC::Features::Gathering {
                 return KCDC::Scripting::GatheringHarvest(playerId, proposal);
             };
             hooks.experience = [](std::uint64_t playerId, double xp) {
-                auto *human     = Features::Player::Players::Find(playerId);
                 const int track = KCDC::Shared::Game::FindProgressionTrack("survival");
-                if (human != nullptr && track >= 0) {
-                    Server::Get()->GetProgression().AddXp(human, static_cast<std::uint8_t>(track), xp, true);
+                if (track < 0) {
+                    return;
+                }
+                // Called from Complete, which runs with no handle held. AddXp only sends an order to the owner.
+                if (auto human = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity>(Features::Player::Players::Find(playerId))) {
+                    Server::Get()->GetProgression().AddXp(&*human, static_cast<std::uint8_t>(track), xp, true);
                 }
             };
             hooks.survivalLevel = [](std::uint64_t playerId) -> std::optional<float> {
@@ -64,54 +69,67 @@ namespace KCDC::Features::Gathering {
 
     void GatheringService::Install(const std::string &level) {
         _gathering.SetSources(KCDC::Shared::Game::GatheringSources(level));
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::GatheringRequest>([this](const KCDC::Shared::RPC::GatheringRequest &message, MafiaNet::Packet *packet) {
-            if (packet != nullptr && message.valid && message.body.size() <= kMaximumRequestBytes) {
-                Receive(MafiaNet::ToPeerGuid(packet->guid), message.body);
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::GatheringRequest>([this](const KCDC::Shared::RPC::GatheringRequest &message, Framework::Networking::Sender sender) {
+            if (message.valid && message.body.size() <= kMaximumRequestBytes) {
+                Receive(sender, message.body);
             }
         });
     }
 
-    void GatheringService::Receive(MafiaNet::PeerGuid peer, const std::string &body) {
-        auto *player = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(peer);
+    void GatheringService::Receive(const Framework::Networking::Sender &sender, const std::string &body) {
+        const MafiaNet::PeerGuid peer = sender.Guid();
         GatheringRequest request;
-        if (player == nullptr || !GatheringModule::ReadRequest(body, request)) {
+        if (!GatheringModule::ReadRequest(body, request)) {
             return;
         }
-        const auto playerId = player->GetNetworkID();
-        const auto world    = player->GetVirtualWorld();
-        const auto worldMs  = WorldMs();
+        // Read what the request needs off the body and let go: Complete raises a synchronous script event.
+        std::uint64_t playerId = 0;
+        std::uint32_t world    = 0;
+        glm::vec3 position {};
+        bool canAct = false;
+        {
+            const auto player = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity>(sender.Avatar());
+            if (!player) {
+                return;
+            }
+            playerId = player.Id();
+            world    = player->GetVirtualWorld();
+            position = player->position;
+            canAct   = player->soul.CanAct();
+        }
+        const auto worldMs = WorldMs();
         if (request.action == "sync") {
-            if (auto points = _gathering.Sync(playerId, world, player->position, NowMs(), worldMs, request.full)) {
-                SendPoints(peer, std::move(*points), false, request.full, request.syncGeneration);
+            if (auto points = _gathering.Sync(playerId, world, position, NowMs(), worldMs, request.full)) {
+                SendPoints(peer, world, std::move(*points), false, request.full, request.syncGeneration);
             }
             return;
         }
         if (request.action == "begin") {
-            const auto code = _gathering.Begin(playerId, request, player->position, world, NowMs(), worldMs);
+            const auto code = _gathering.Begin(playerId, request, position, world, NowMs(), worldMs);
             if (code == "depleted") {
-                SendPoints(peer, {*_gathering.FindDepleted(world, request.kind, request.position, worldMs)});
+                SendPoints(peer, world, {*_gathering.FindDepleted(world, request.kind, request.position, worldMs)});
             }
-            Send(peer, {{"id", request.id}, {"status", code.empty() ? "started" : "refused"}, {"code", code}});
+            Send(peer, world, {{"id", request.id}, {"status", code.empty() ? "started" : "refused"}, {"code", code}});
             return;
         }
-        const auto harvest = _gathering.Complete(playerId, request, player->position, world, player->soul.CanAct(), NowMs(), worldMs);
+        const auto harvest = _gathering.Complete(playerId, request, position, world, canAct, NowMs(), worldMs);
         if (!harvest.code.empty()) {
-            SendPoints(peer, harvest.depleted);
-            Send(peer, {{"id", request.id}, {"status", "refused"}, {"code", harvest.code}});
+            SendPoints(peer, world, harvest.depleted);
+            Send(peer, world, {{"id", request.id}, {"status", "refused"}, {"code", harvest.code}});
             return;
         }
         // Everyone whose area covers the plants hides them, so the same ones
         // are not offered twice.
-        Framework::CoreModules::GetReplication()->ForEach<KCDC::Shared::Entities::HumanEntity>([&](KCDC::Shared::Entities::HumanEntity *viewer) {
+        KCDC::Core::EntityWorld().ForEachRead<KCDC::Shared::Entities::HumanEntity>([&](Framework::Networking::Replication::ConstRef<KCDC::Shared::Entities::HumanEntity> &viewer) {
             if (viewer->GetVirtualWorld() == world && GatheringModule::Covers(viewer->position, harvest.position) && viewer->ownerGUID != MafiaNet::UNASSIGNED_PEER_GUID) {
-                SendPoints(viewer->ownerGUID, harvest.depleted);
+                SendPoints(viewer->ownerGUID, world, harvest.depleted);
             }
         });
 
         // Queue the harvest before scripts reacting to inventory changes can
         // remove or restore the same source. Their correction must arrive last.
         Server::Get()->GetInventory().DispatchChanges();
-        Send(peer, {{"id", request.id}, {"status", "granted"}, {"code", ""}, {"amount", harvest.amount}});
+        Send(peer, world, {{"id", request.id}, {"status", "granted"}, {"code", ""}, {"amount", harvest.amount}});
 
         const auto *kind       = KCDC::Shared::Game::FindGatheringKind(harvest.kind);
         nlohmann::json outputs = nlohmann::json::array();
@@ -122,18 +140,12 @@ namespace KCDC::Features::Gathering {
             {{"item", kind != nullptr ? std::string(kind->itemClass) : std::string()}, {"amount", harvest.amount}, {"kind", harvest.kind}, {"position", {harvest.position.x, harvest.position.y, harvest.position.z}}, {"virtualWorld", world}, {"items", std::move(outputs)}});
     }
 
-    void GatheringService::Send(MafiaNet::PeerGuid peer, nlohmann::json payload) {
-        const auto *viewer = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(peer);
-        if (viewer != nullptr) {
-            _outgoing[peer].push_back({viewer->GetVirtualWorld(), nullptr, std::move(payload)});
-        }
+    void GatheringService::Send(MafiaNet::PeerGuid peer, std::uint32_t virtualWorld, nlohmann::json payload) {
+        _outgoing[peer].push_back({virtualWorld, nullptr, std::move(payload)});
     }
 
-    void GatheringService::SendPoints(MafiaNet::PeerGuid peer, std::vector<GatheringPoint> points, bool respawn, bool full, std::uint64_t syncGeneration) {
-        const auto *viewer = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(peer);
-        if (viewer != nullptr) {
-            _outgoing[peer].push_back({viewer->GetVirtualWorld(), std::make_shared<const std::vector<GatheringPoint>>(std::move(points)), {}, 0, respawn, full, syncGeneration});
-        }
+    void GatheringService::SendPoints(MafiaNet::PeerGuid peer, std::uint32_t virtualWorld, std::vector<GatheringPoint> points, bool respawn, bool full, std::uint64_t syncGeneration) {
+        _outgoing[peer].push_back({virtualWorld, std::make_shared<const std::vector<GatheringPoint>>(std::move(points)), {}, 0, respawn, full, syncGeneration});
     }
 
     void GatheringService::BroadcastPoints(std::uint32_t virtualWorld, std::vector<GatheringPoint> points, bool respawn) {
@@ -142,7 +154,7 @@ namespace KCDC::Features::Gathering {
         }
         // A large restoration has one backing vector, shared by its recipients.
         const auto shared = std::make_shared<const std::vector<GatheringPoint>>(std::move(points));
-        Framework::CoreModules::GetReplication()->ForEach<KCDC::Shared::Entities::HumanEntity>([&](KCDC::Shared::Entities::HumanEntity *viewer) {
+        KCDC::Core::EntityWorld().ForEachRead<KCDC::Shared::Entities::HumanEntity>([&](Framework::Networking::Replication::ConstRef<KCDC::Shared::Entities::HumanEntity> &viewer) {
             if (viewer->GetVirtualWorld() == virtualWorld && viewer->ownerGUID != MafiaNet::UNASSIGNED_PEER_GUID) {
                 _outgoing[viewer->ownerGUID].push_back({virtualWorld, shared, {}, 0, respawn, false});
             }
@@ -151,14 +163,17 @@ namespace KCDC::Features::Gathering {
 
     void GatheringService::FlushDeliveries() {
         for (auto peer = _outgoing.begin(); peer != _outgoing.end();) {
-            const auto *viewer = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(peer->first);
-            if (viewer == nullptr) {
+            std::optional<std::uint32_t> viewerWorld;
+            if (const auto viewer = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity>(Framework::CoreModules::GetReplication()->GetViewerId(peer->first))) {
+                viewerWorld = viewer->GetVirtualWorld();
+            }
+            if (!viewerWorld) {
                 peer = _outgoing.erase(peer);
                 continue;
             }
             auto &queue = peer->second;
             std::erase_if(queue, [&](const Delivery &delivery) {
-                return delivery.virtualWorld != viewer->GetVirtualWorld();
+                return delivery.virtualWorld != *viewerWorld;
             });
             for (std::size_t sent = 0; sent < kMessagesPerPeerTick && !queue.empty(); ++sent) {
                 auto &delivery = queue.front();
@@ -223,7 +238,7 @@ namespace KCDC::Features::Gathering {
     std::size_t GatheringService::RemoveHerbs(const KCDC::Features::Area::AreaRecord &area, std::uint32_t virtualWorld) {
         const auto points = _gathering.RemoveHerbs(Server::Get()->GetAreas(), area, virtualWorld, WorldMs());
         // As with ordinary picks, late arrivals receive these through Sync.
-        Framework::CoreModules::GetReplication()->ForEach<KCDC::Shared::Entities::HumanEntity>([&](KCDC::Shared::Entities::HumanEntity *viewer) {
+        KCDC::Core::EntityWorld().ForEachRead<KCDC::Shared::Entities::HumanEntity>([&](Framework::Networking::Replication::ConstRef<KCDC::Shared::Entities::HumanEntity> &viewer) {
             if (viewer->GetVirtualWorld() != virtualWorld || viewer->ownerGUID == MafiaNet::UNASSIGNED_PEER_GUID) {
                 return;
             }
@@ -233,7 +248,7 @@ namespace KCDC::Features::Gathering {
                     nearby.push_back(point);
                 }
             }
-            SendPoints(viewer->ownerGUID, std::move(nearby));
+            SendPoints(viewer->ownerGUID, virtualWorld, std::move(nearby));
         });
         return points.size();
     }
@@ -246,15 +261,15 @@ namespace KCDC::Features::Gathering {
     }
 
     void GatheringService::Update() {
-        Framework::CoreModules::GetReplication()->ForEach<KCDC::Shared::Entities::HumanEntity>([&](KCDC::Shared::Entities::HumanEntity *viewer) {
+        KCDC::Core::EntityWorld().ForEachRead<KCDC::Shared::Entities::HumanEntity>([&](Framework::Networking::Replication::ConstRef<KCDC::Shared::Entities::HumanEntity> &viewer) {
             if (viewer->ownerGUID == MafiaNet::UNASSIGNED_PEER_GUID) {
                 return;
             }
             const auto world             = viewer->GetVirtualWorld();
-            const auto [entry, inserted] = _playerWorlds.try_emplace(viewer->GetNetworkID(), world);
+            const auto [entry, inserted] = _playerWorlds.try_emplace(viewer.Id(), world);
             if (!inserted && entry->second != world) {
                 entry->second = world;
-                SendPoints(viewer->ownerGUID, {});
+                SendPoints(viewer->ownerGUID, world, {});
             }
         });
         FlushDeliveries();
@@ -273,9 +288,9 @@ namespace KCDC::Features::Gathering {
 
     void GatheringService::OnPlayerDisconnect(MafiaNet::PeerGuid peer) {
         _outgoing.erase(peer);
-        if (auto *player = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(peer)) {
-            _playerWorlds.erase(player->GetNetworkID());
-            _gathering.Forget(player->GetNetworkID());
+        if (const std::uint64_t playerId = Framework::CoreModules::GetReplication()->GetViewerId(peer); KCDC::Core::EntityWorld().Is<KCDC::Shared::Entities::HumanEntity>(playerId)) {
+            _playerWorlds.erase(playerId);
+            _gathering.Forget(playerId);
         }
     }
 } // namespace KCDC::Features::Gathering

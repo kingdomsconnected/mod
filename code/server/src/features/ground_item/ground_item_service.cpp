@@ -1,6 +1,7 @@
 #include "ground_item_service.h"
 
 #include "core/server.h"
+#include "core/tick_rpc.h"
 #include "features/ground_item/ground_item_scripting.h"
 #include "features/ground_item/ground_item_verbs.h"
 #include "features/ground_item/ground_stock.h"
@@ -21,6 +22,8 @@
 
 #include <cmath>
 #include <cstddef>
+#include <string>
+#include <tuple>
 #include <vector>
 
 namespace KCDC::Features::GroundItem {
@@ -43,68 +46,79 @@ namespace KCDC::Features::GroundItem {
     } // namespace
 
     void GroundItemService::Install() {
-        auto *net = Framework::CoreModules::GetNetworkPeer();
-        net->RegisterRPC<Shared::RPC::GroundItemDropRequest>([this](const Shared::RPC::GroundItemDropRequest &request, MafiaNet::Packet *packet) {
-            OnDropRequest(request, packet);
+        KCDC::Core::RegisterTickRPC<Shared::RPC::GroundItemDropRequest>([this](const Shared::RPC::GroundItemDropRequest &request, Framework::Networking::Sender sender) {
+            OnDropRequest(request, sender);
         });
-        net->RegisterRPC<Shared::RPC::GroundItemPickupStarted>([this](const Shared::RPC::GroundItemPickupStarted &pickup, MafiaNet::Packet *packet) {
-            OnPickupStarted(pickup, packet);
+        KCDC::Core::RegisterTickRPC<Shared::RPC::GroundItemPickupStarted>([this](const Shared::RPC::GroundItemPickupStarted &pickup, Framework::Networking::Sender sender) {
+            OnPickupStarted(pickup, sender);
         });
-        net->RegisterRPC<Shared::RPC::GroundItemPickupCompleted>([this](const Shared::RPC::GroundItemPickupCompleted &pickup, MafiaNet::Packet *packet) {
-            OnPickupCompleted(pickup, packet);
+        KCDC::Core::RegisterTickRPC<Shared::RPC::GroundItemPickupCompleted>([this](const Shared::RPC::GroundItemPickupCompleted &pickup, Framework::Networking::Sender sender) {
+            OnPickupCompleted(pickup, sender);
         });
     }
 
-    void GroundItemService::OnDropRequest(const Shared::RPC::GroundItemDropRequest &request, MafiaNet::Packet *packet) {
-        auto *source = packet != nullptr && request.valid ? Features::Player::Players::FromPacket(packet) : nullptr;
-        if (source == nullptr || !IsWorldPose(source->position, source->rotation)) {
+    void GroundItemService::OnDropRequest(const Shared::RPC::GroundItemDropRequest &request, const Framework::Networking::Sender &sender) {
+        const std::uint64_t sourceId = request.valid ? Features::Player::Players::Find(sender.Avatar()) : 0;
+        if (sourceId == 0) {
             return;
         }
+        {
+            const Framework::Networking::Replication::ConstRef<Shared::Entities::HumanEntity> source = KCDC::Core::EntityWorld().Read<Shared::Entities::HumanEntity>(sourceId);
+            if (!source || !IsWorldPose(source->position, source->rotation)) {
+                return;
+            }
+        }
         auto &inventories = Server::Get()->GetInventory();
-        auto *inventory   = inventories.Find(source->GetNetworkID());
+        auto *inventory   = inventories.Find(sourceId);
         std::vector<Shared::Inventory::DropUnit> units;
         // A prior action may still be awaiting acknowledgement. Exact rows
         // and amounts validate this entire selection against current stock.
-        if (inventory == nullptr || !inventories.IsInitialized(source->GetNetworkID()) || !inventories.Admit(source->GetNetworkID()) || !GroundStock::ReadDropRequest(request.body, units)) {
+        if (inventory == nullptr || !inventories.IsInitialized(sourceId) || !inventories.Admit(sourceId) || !GroundStock::ReadDropRequest(request.body, units)) {
             return;
         }
         // Count the physical stacks after splitting non-stackable rows, before
         // any inventory mutation. One row of fourteen torches needs fourteen.
-        const auto occupied = _counts.Count(source->GetNetworkID());
+        const auto occupied = _counts.Count(sourceId);
         const auto available = GroundStockCounts::kMaximumPerPlayer - std::min(occupied, GroundStockCounts::kMaximumPerPlayer);
         const auto drop = GroundStock::Drop(*inventory, units, available);
         if (!drop.result.ok) {
-            Framework::Logging::GetLogger(kLogger)->debug("Player {} drop refused: {}", source->GetNetworkID(), drop.result.code);
+            Framework::Logging::GetLogger(kLogger)->debug("Player {} drop refused: {}", sourceId, drop.result.code);
             return;
         }
         // Scripts hear of the removal before the stacks it put down.
         inventories.DispatchChanges();
         for (const auto &stack : drop.stacks) {
-            auto *groundItem = GroundItems::Drop(stack.item, *source, stack.retiresHeldItem, false);
-            if (groundItem == nullptr) {
+            const std::uint64_t groundItemId = GroundItems::Drop(stack.item, sourceId, stack.retiresHeldItem, false);
+            if (groundItemId == 0) {
                 // The units already left the inventory; what could not be put
                 // down goes straight back rather than vanishing.
                 GroundStock::Pickup(*inventory, stack.item, "dropRefund", false);
                 continue;
             }
-            _counts.Add(groundItem->GetNetworkID(), source->GetNetworkID());
-            _falls[groundItem->GetNetworkID()] = Fall {groundItem->position, static_cast<std::uint64_t>(MafiaNet::GetTime() + kFallTimeoutMs)};
+            _counts.Add(groundItemId, sourceId);
+            // A groundItemSpawn handler may already have taken it; Update forgets a fall whose stack is gone.
+            if (const Framework::Networking::Replication::ConstRef<Shared::Entities::GroundItemEntity> groundItem = KCDC::Core::EntityWorld().Read<Shared::Entities::GroundItemEntity>(groundItemId)) {
+                _falls[groundItemId] = Fall {groundItem->position, static_cast<std::uint64_t>(MafiaNet::GetTime() + kFallTimeoutMs)};
+            }
         }
         inventories.DispatchChanges();
     }
 
-    void GroundItemService::OnPickupStarted(const Shared::RPC::GroundItemPickupStarted &pickup, MafiaNet::Packet *packet) {
-        if (packet == nullptr || !pickup.IsSane()) {
+    void GroundItemService::OnPickupStarted(const Shared::RPC::GroundItemPickupStarted &pickup, const Framework::Networking::Sender &sender) {
+        if (!pickup.IsSane()) {
             return;
         }
 
         auto *replication             = Framework::CoreModules::GetReplication();
-        auto *entity                  = replication != nullptr ? replication->GetEntity<Shared::Entities::GroundItemEntity>(pickup.groundItemNetworkId) : nullptr;
-        const MafiaNet::PeerGuid guid = MafiaNet::ToPeerGuid(packet->guid);
-        auto *claimant                = replication != nullptr ? replication->GetViewerAs<Shared::Entities::HumanEntity>(guid) : nullptr;
-        // A carryable prop is taken up in the arms, never into an inventory,
-        // and one a carry already holds is nobody else's.
-        if (entity == nullptr || claimant == nullptr || claimant->GetVirtualWorld() != entity->GetVirtualWorld() || entity->carryable || _carryClaims.IsHeld(entity->GetNetworkID(), MafiaNet::GetTime())) {
+        const MafiaNet::PeerGuid guid = sender.Guid();
+        bool refused                  = true;
+        if (replication != nullptr) {
+            auto [entity, claimant] = KCDC::Core::EntityWorld().Read<Shared::Entities::GroundItemEntity, Shared::Entities::HumanEntity>(pickup.groundItemNetworkId, sender.Avatar());
+            // A carryable prop is taken up in the arms, never into an inventory,
+            // and one a carry already holds is nobody else's.
+            refused = !entity || !claimant || claimant->GetVirtualWorld() != entity->GetVirtualWorld() || entity->carryable || _carryClaims.IsHeld(entity.Id(), MafiaNet::GetTime());
+        }
+        if (refused) {
             SendPickupResult(guid, pickup.groundItemNetworkId, pickup.pickupToken, Shared::RPC::GroundItemPickupDisposition::Lost);
             return;
         }
@@ -119,12 +133,12 @@ namespace KCDC::Features::GroundItem {
         SendPickupResult(guid, pickup.groundItemNetworkId, pickup.pickupToken, ownsReservation ? Shared::RPC::GroundItemPickupDisposition::Reserved : Shared::RPC::GroundItemPickupDisposition::Lost);
     }
 
-    void GroundItemService::OnPickupCompleted(const Shared::RPC::GroundItemPickupCompleted &pickup, MafiaNet::Packet *packet) {
-        if (packet == nullptr || !pickup.IsSane()) {
+    void GroundItemService::OnPickupCompleted(const Shared::RPC::GroundItemPickupCompleted &pickup, const Framework::Networking::Sender &sender) {
+        if (!pickup.IsSane()) {
             return;
         }
 
-        const MafiaNet::PeerGuid guid = MafiaNet::ToPeerGuid(packet->guid);
+        const MafiaNet::PeerGuid guid = sender.Guid();
         auto reservation              = _reservations.find(pickup.groundItemNetworkId);
         if (reservation == _reservations.end() || reservation->second.claimant != guid || reservation->second.pickupToken != pickup.pickupToken) {
             SendPickupResult(guid, pickup.groundItemNetworkId, pickup.pickupToken, Shared::RPC::GroundItemPickupDisposition::Lost);
@@ -137,25 +151,42 @@ namespace KCDC::Features::GroundItem {
             return;
         }
 
-        auto *replication = Framework::CoreModules::GetReplication();
-        auto *entity      = replication != nullptr ? replication->GetEntity<Shared::Entities::GroundItemEntity>(pickup.groundItemNetworkId) : nullptr;
-        if (entity == nullptr) {
-            _reservations.erase(reservation);
-            SendPickupResult(guid, pickup.groundItemNetworkId, pickup.pickupToken, Shared::RPC::GroundItemPickupDisposition::Lost);
-            return;
+        // What the pickup is judged on, read under one handle and let go
+        // before the inventory, the scripts and the despawn are reached.
+        auto *replication            = Framework::CoreModules::GetReplication();
+        const std::uint64_t entityId = pickup.groundItemNetworkId;
+        std::uint64_t claimantId     = 0;
+        std::string refusal          = "unavailable";
+        Shared::RPC::InventoryItem stackItem;
+        {
+            Framework::Networking::Replication::ConstRef<Shared::Entities::GroundItemEntity> entity;
+            Framework::Networking::Replication::ConstRef<Shared::Entities::HumanEntity> claimant;
+            if (replication != nullptr) {
+                std::tie(entity, claimant) = KCDC::Core::EntityWorld().Read<Shared::Entities::GroundItemEntity, Shared::Entities::HumanEntity>(entityId, sender.Avatar());
+            }
+            if (!entity) {
+                claimant.Reset();
+                _reservations.erase(reservation);
+                SendPickupResult(guid, pickup.groundItemNetworkId, pickup.pickupToken, Shared::RPC::GroundItemPickupDisposition::Lost);
+                return;
+            }
+            stackItem = entity->item;
+            if (claimant) {
+                claimantId = claimant.Id();
+                refusal    = GroundStock::PickupRefusal(claimant->position, claimant->GetVirtualWorld(), claimant->soul.CanAct(), entity->restPosition, entity->GetVirtualWorld(), entity->resting && !_falls.contains(entityId));
+            }
         }
 
         // The server gives the stack itself; what the claimant's game did
         // with its native copy is reconciled by the inventory sync.
-        auto *claimant    = replication->GetViewerAs<Shared::Entities::HumanEntity>(guid);
         auto &inventories = Server::Get()->GetInventory();
-        auto *inventory   = claimant != nullptr && inventories.IsReady(claimant->GetNetworkID()) ? inventories.Find(claimant->GetNetworkID()) : nullptr;
+        auto *inventory   = claimantId != 0 && inventories.IsReady(claimantId) ? inventories.Find(claimantId) : nullptr;
         _reservations.erase(reservation);
-        if (!pickup.succeeded || inventory == nullptr || !GroundStock::PickupRefusal(claimant->position, claimant->GetVirtualWorld(), claimant->soul.CanAct(), entity->restPosition, entity->GetVirtualWorld(), entity->resting && !_falls.contains(entity->GetNetworkID())).empty()) {
+        if (!pickup.succeeded || inventory == nullptr || !refusal.empty()) {
             SendPickupResult(guid, pickup.groundItemNetworkId, pickup.pickupToken, Shared::RPC::GroundItemPickupDisposition::Released);
             return;
         }
-        const auto granted = GroundStock::Pickup(*inventory, entity->item);
+        const auto granted = GroundStock::Pickup(*inventory, stackItem);
         if (!granted.ok) {
             SendPickupResult(guid, pickup.groundItemNetworkId, pickup.pickupToken, Shared::RPC::GroundItemPickupDisposition::Released);
             return;
@@ -166,8 +197,8 @@ namespace KCDC::Features::GroundItem {
         // Raised while the stack is still here, so a handler can read what was
         // taken and by whom. The despawn that follows raises groundItemDestroy
         // of its own, as every other way of removing one does.
-        Scripting::Events::GroundItemPickedUp(entity->GetNetworkID(), claimant->GetNetworkID());
-        GroundItems::Destroy(entity);
+        Scripting::Events::GroundItemPickedUp(entityId, claimantId);
+        GroundItems::Destroy(entityId);
     }
 
     void GroundItemService::SendPickupResult(MafiaNet::PeerGuid guid, std::uint64_t groundItemNetworkId, std::uint64_t pickupToken, Shared::RPC::GroundItemPickupDisposition disposition) const {
@@ -199,8 +230,11 @@ namespace KCDC::Features::GroundItem {
         // takes too long; either way the server keeps the pose from then on.
         auto *replication = Framework::CoreModules::GetReplication();
         for (auto fall = _falls.begin(); fall != _falls.end();) {
-            auto *groundItem = replication != nullptr ? replication->GetEntity<Shared::Entities::GroundItemEntity>(fall->first) : nullptr;
-            if (groundItem == nullptr) {
+            Framework::Networking::Replication::Ref<Shared::Entities::GroundItemEntity> groundItem;
+            if (replication != nullptr) {
+                groundItem = KCDC::Core::EntityWorld().Write<Shared::Entities::GroundItemEntity>(fall->first);
+            }
+            if (!groundItem) {
                 fall = _falls.erase(fall);
                 continue;
             }
@@ -214,7 +248,9 @@ namespace KCDC::Features::GroundItem {
 
         // Taken up by a carry and seen into everybody's arms by now.
         for (const std::uint64_t networkId : _carryClaims.TakeDue(now)) {
-            GroundItems::Destroy(replication != nullptr ? replication->GetEntity<Shared::Entities::GroundItemEntity>(networkId) : nullptr);
+            if (replication != nullptr) {
+                GroundItems::Destroy(networkId);
+            }
         }
     }
 
@@ -249,30 +285,42 @@ namespace KCDC::Features::GroundItem {
         _carryClaims.Retire(groundItemNetworkId, MafiaNet::GetTime());
     }
 
-    Shared::Entities::GroundItemEntity *GroundItemService::PutDownCarried(Shared::Entities::HumanEntity &source, const Shared::RPC::ItemClassId &itemClass, const glm::vec3 *dropPosition, const glm::quat *dropRotation) {
+    std::uint64_t GroundItemService::PutDownCarried(std::uint64_t sourceNetworkId, const Shared::RPC::ItemClassId &itemClass, const glm::vec3 *dropPosition, const glm::quat *dropRotation) {
         // A server-authored stack: its identity is ours to mint, and a stack
         // without one is no stack `CanPlace` lets down.
         Shared::RPC::InventoryItem item;
         item.inventoryItemId = NextServerItemId();
         item.itemClass       = itemClass;
         item.amount          = 1;
-        if (!_counts.CanAdd(source.GetNetworkID(), 1)) {
-            return nullptr;
+        if (!_counts.CanAdd(sourceNetworkId, 1)) {
+            return 0;
         }
-        auto *groundItem = GroundItems::Drop(item, source, false, true);
-        if (groundItem == nullptr) {
-            return nullptr;
+        glm::vec3 sourcePosition {};
+        {
+            const Framework::Networking::Replication::ConstRef<Shared::Entities::HumanEntity> source = KCDC::Core::EntityWorld().Read<Shared::Entities::HumanEntity>(sourceNetworkId);
+            if (!source) {
+                return 0;
+            }
+            sourcePosition = source->position;
+        }
+        const std::uint64_t groundItemId = GroundItems::Drop(item, sourceNetworkId, false, true);
+        if (groundItemId == 0) {
+            return 0;
+        }
+        _counts.Add(groundItemId, sourceNetworkId);
+        const Framework::Networking::Replication::Ref<Shared::Entities::GroundItemEntity> groundItem = KCDC::Core::EntityWorld().Write<Shared::Entities::GroundItemEntity>(groundItemId);
+        if (!groundItem) {
+            return groundItemId;
         }
         // The item already lies where the carrier's hands let it go; the prop
         // starts there, within a fall of the carrier, so nobody's copy of it
         // is moved to the server's guess first.
-        if (dropPosition != nullptr && dropRotation != nullptr && Shared::Game::IsWorldPosition(*dropPosition) && Shared::Game::IsUsableRotation(*dropRotation) && glm::distance(*dropPosition, source.position) <= GroundStock::kMaximumFallDistance) {
+        if (dropPosition != nullptr && dropRotation != nullptr && Shared::Game::IsWorldPosition(*dropPosition) && Shared::Game::IsUsableRotation(*dropRotation) && glm::distance(*dropPosition, sourcePosition) <= GroundStock::kMaximumFallDistance) {
             groundItem->position = *dropPosition;
             groundItem->rotation = glm::normalize(*dropRotation);
         }
-        _counts.Add(groundItem->GetNetworkID(), source.GetNetworkID());
-        _falls[groundItem->GetNetworkID()] = Fall {groundItem->position, static_cast<std::uint64_t>(MafiaNet::GetTime() + kFallTimeoutMs)};
-        return groundItem;
+        _falls[groundItemId] = Fall {groundItem->position, static_cast<std::uint64_t>(MafiaNet::GetTime() + kFallTimeoutMs)};
+        return groundItemId;
     }
 
     void GroundItemService::Settle(Shared::Entities::GroundItemEntity &groundItem, const Fall &fall) const {
@@ -297,17 +345,24 @@ namespace KCDC::Features::GroundItem {
         return _counts.CanAdd(source, 1) && GroundStock::CanPlace(item);
     }
 
-    Shared::Entities::GroundItemEntity *GroundItemService::PlaceFor(std::uint64_t source, Shared::RPC::InventoryItem item, const glm::vec3 &position, const glm::quat &rotation, std::uint32_t virtualWorld, std::uint64_t recoveredItemWuid) {
+    std::uint64_t GroundItemService::PlaceFor(std::uint64_t source, Shared::RPC::InventoryItem item, const glm::vec3 &position, const glm::quat &rotation, std::uint32_t virtualWorld, std::uint64_t recoveredItemWuid) {
         if (!CanPlaceFor(source, item)) {
-            return nullptr;
+            return 0;
         }
-        auto *groundItem = GroundItems::Spawn(std::move(item), position, rotation, virtualWorld, false);
-        if (groundItem != nullptr) {
+        const std::uint64_t groundItemId = GroundItems::Spawn(std::move(item), position, rotation, virtualWorld, false);
+        if (groundItemId == 0) {
+            return 0;
+        }
+        {
+            const Framework::Networking::Replication::Ref<Shared::Entities::GroundItemEntity> groundItem = KCDC::Core::EntityWorld().Write<Shared::Entities::GroundItemEntity>(groundItemId);
+            if (!groundItem) {
+                return 0;
+            }
             groundItem->sourcePlayerNetworkId = source;
             groundItem->recoveredItemWuid     = recoveredItemWuid;
-            _counts.Add(groundItem->GetNetworkID(), source);
         }
-        return groundItem;
+        _counts.Add(groundItemId, source);
+        return groundItemId;
     }
 
     void GroundItemService::Forget(std::uint64_t groundItemNetworkId) {
@@ -326,8 +381,8 @@ namespace KCDC::Features::GroundItem {
         // A stack its simulator was still dropping is settled where it was
         // last reported, rather than waiting out its timeout.
         for (auto fall = _falls.begin(); fall != _falls.end();) {
-            auto *groundItem = replication->GetEntity<Shared::Entities::GroundItemEntity>(fall->first);
-            if (groundItem == nullptr || groundItem->ownerGUID != guid) {
+            const Framework::Networking::Replication::Ref<Shared::Entities::GroundItemEntity> groundItem = KCDC::Core::EntityWorld().Write<Shared::Entities::GroundItemEntity>(fall->first);
+            if (!groundItem || groundItem->ownerGUID != guid) {
                 ++fall;
                 continue;
             }

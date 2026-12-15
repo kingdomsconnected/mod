@@ -11,6 +11,7 @@
 
 #include <core_modules.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 #include <scripting/v8pp_types.h>
 
 #include <v8pp/convert.hpp>
@@ -48,7 +49,7 @@ namespace KCDC::Scripting {
         // JS: prop.destroy()
         void JS_Destroy(const v8::FunctionCallbackInfo<v8::Value> &info) {
             if (auto *self = Self(info)) {
-                KCDC::Features::Prop::Props::Destroy(self->ResolveProp());
+                KCDC::Features::Prop::Props::Destroy(self->GetId());
             }
         }
 
@@ -68,7 +69,7 @@ namespace KCDC::Scripting {
         // One motion for this prop's body, answered with whether it went out.
         void SendMotion(const v8::FunctionCallbackInfo<v8::Value> &info, Shared::RPC::PropMotion motion) {
             Prop *self = Self(info);
-            info.GetReturnValue().Set(self != nullptr && KCDC::Features::Prop::Props::Move(self->ResolveProp(), motion));
+            info.GetReturnValue().Set(self != nullptr && KCDC::Features::Prop::Props::Move(self->GetId(), motion));
         }
 
         // JS: prop.applyImpulse(impulse, point?, angularImpulse?) -> boolean
@@ -125,7 +126,13 @@ namespace KCDC::Scripting {
 
         void JS_ResetPhysics(const v8::FunctionCallbackInfo<v8::Value> &info) {
             Prop *self = Self(info);
-            info.GetReturnValue().Set(self != nullptr && KCDC::Features::Prop::Props::Reset(self->ResolveProp()));
+            bool reset = false;
+            if (self != nullptr) {
+                if (Framework::Networking::Replication::Ref<Shared::Entities::PropEntity> prop = self->ResolveProp()) {
+                    reset = KCDC::Features::Prop::Props::Reset(&*prop);
+                }
+            }
+            info.GetReturnValue().Set(reset);
         }
 
         // JS: Prop.spawn(model, position, rotation, scale, physics, virtualWorld) -> Prop
@@ -176,13 +183,13 @@ namespace KCDC::Scripting {
                 virtualWorld = static_cast<std::uint32_t>(v8pp::from_v8<double>(isolate, info[5]));
             }
 
-            auto *prop = KCDC::Features::Prop::Props::Spawn(modelIndex, modelIndex == Shared::Game::kNoPropModel ? model : std::string(), position, rotation, scale, physics, virtualWorld, axisScale);
-            if (prop == nullptr) {
+            const std::uint64_t prop = KCDC::Features::Prop::Props::Spawn(modelIndex, modelIndex == Shared::Game::kNoPropModel ? model : std::string(), position, rotation, scale, physics, virtualWorld, axisScale);
+            if (prop == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Prop.spawn: failed to create entity"));
                 return;
             }
 
-            info.GetReturnValue().Set(WrapProp(isolate, prop->GetNetworkID()));
+            info.GetReturnValue().Set(WrapProp(isolate, prop));
         }
 
         // JS: Prop.all() -> Prop[]
@@ -193,8 +200,8 @@ namespace KCDC::Scripting {
             v8::Local<v8::Array> props     = v8::Array::New(isolate);
 
             std::uint32_t index = 0;
-            for (auto *prop : KCDC::Features::Prop::Props::Collect(std::nullopt)) {
-                props->Set(context, index++, WrapProp(isolate, prop->GetNetworkID())).Check();
+            for (const std::uint64_t propNetworkId : KCDC::Features::Prop::Props::Collect(std::nullopt)) {
+                props->Set(context, index++, WrapProp(isolate, propNetworkId)).Check();
             }
 
             info.GetReturnValue().Set(props);
@@ -221,53 +228,63 @@ namespace KCDC::Scripting {
 
     } // namespace
 
-    Shared::Entities::PropEntity *Prop::ResolveProp() const {
-        return dynamic_cast<Shared::Entities::PropEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::PropEntity> Prop::ResolveProp() const {
+        return ResolveAs<Shared::Entities::PropEntity>();
     }
 
+    // The model's views reach into the prop, so each is copied while the prop is held.
     std::string Prop::GetModel() const {
-        const std::optional<Shared::Game::PropModelEntry> model = KCDC::Features::Prop::Props::ModelOf(ResolveProp());
+        const Framework::Networking::Replication::Ref<Shared::Entities::PropEntity> prop                                          = ResolveProp();
+        const std::optional<Shared::Game::PropModelEntry> model = prop ? KCDC::Features::Prop::Props::ModelOf(&*prop) : std::nullopt;
         return model ? std::string(model->path) : std::string();
     }
 
     std::string Prop::GetModelName() const {
-        const std::optional<Shared::Game::PropModelEntry> model = KCDC::Features::Prop::Props::ModelOf(ResolveProp());
+        const Framework::Networking::Replication::Ref<Shared::Entities::PropEntity> prop                                          = ResolveProp();
+        const std::optional<Shared::Game::PropModelEntry> model = prop ? KCDC::Features::Prop::Props::ModelOf(&*prop) : std::nullopt;
         return model ? std::string(model->name) : std::string();
     }
 
     std::string Prop::GetModelGroup() const {
-        const std::optional<Shared::Game::PropModelEntry> model = KCDC::Features::Prop::Props::ModelOf(ResolveProp());
+        const Framework::Networking::Replication::Ref<Shared::Entities::PropEntity> prop                                          = ResolveProp();
+        const std::optional<Shared::Game::PropModelEntry> model = prop ? KCDC::Features::Prop::Props::ModelOf(&*prop) : std::nullopt;
         return model ? std::string(model->group) : std::string();
     }
 
     std::string Prop::GetPhysics() const {
-        auto *prop = ResolveProp();
-        return prop != nullptr ? Shared::Entities::PropPhysicsName(prop->physics) : std::string();
+        Framework::Networking::Replication::Ref<Shared::Entities::PropEntity> prop = ResolveProp();
+        return prop ? Shared::Entities::PropPhysicsName(prop->physics) : std::string();
     }
 
     void Prop::SetPhysics(const std::string &physics) {
         Shared::Entities::PropPhysics parsed = Shared::Entities::PropPhysics::Static;
         if (Shared::Entities::ParsePropPhysics(physics, parsed)) {
-            KCDC::Features::Prop::Props::SetPhysics(ResolveProp(), parsed);
+            if (Framework::Networking::Replication::Ref<Shared::Entities::PropEntity> prop = ResolveProp()) {
+                KCDC::Features::Prop::Props::SetPhysics(&*prop, parsed);
+            }
         }
     }
 
     float Prop::GetScale() const {
-        auto *prop = ResolveProp();
-        return prop != nullptr ? prop->scale : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::PropEntity> prop = ResolveProp();
+        return prop ? prop->scale : 0.0F;
     }
 
     void Prop::SetScale(float scale) {
-        KCDC::Features::Prop::Props::SetScale(ResolveProp(), scale);
+        if (Framework::Networking::Replication::Ref<Shared::Entities::PropEntity> prop = ResolveProp()) {
+            KCDC::Features::Prop::Props::SetScale(&*prop, scale);
+        }
     }
 
     float Prop::GetMass() const {
-        auto *prop = ResolveProp();
-        return prop != nullptr ? prop->mass : 0.0F;
+        Framework::Networking::Replication::Ref<Shared::Entities::PropEntity> prop = ResolveProp();
+        return prop ? prop->mass : 0.0F;
     }
 
     void Prop::SetMass(float mass) {
-        KCDC::Features::Prop::Props::SetMass(ResolveProp(), mass);
+        if (Framework::Networking::Replication::Ref<Shared::Entities::PropEntity> prop = ResolveProp()) {
+            KCDC::Features::Prop::Props::SetMass(&*prop, mass);
+        }
     }
 
     std::string Prop::ToString() const {

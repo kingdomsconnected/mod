@@ -28,30 +28,30 @@ namespace KCDC::Features::GroundItem {
     // No V8. What happened goes through this feature's own KCDC::Scripting::Events, declared in ground_item_scripting.h, so a server with no resources loaded runs all of this unchanged.
     class GroundItems final {
       public:
-        // Spawns and replicates one stack, already at rest.
+        // Spawns and replicates one stack, already at rest. Every verb here that creates or destroys a stack, or raises an event, asks the world itself: call each with no entity handle held.
         //
         // Born resting with its final pose. Raises `groundItemSpawn`.
         //
-        // Null for a class no receiver could build the stack from, an amount of zero, or a position or rotation that is not finite. `item` is taken by value and completed in place -- see `GroundStock::ApplyClassDefaults`.
-        // The stack, or null when it could not be built or a groundItemSpawn handler took it straight away. `name` is set before the handlers see it.
-        static Shared::Entities::GroundItemEntity *Spawn(Shared::RPC::InventoryItem item, const glm::vec3 &position, const glm::quat &rotation, std::uint32_t virtualWorld, bool carryable, const std::string &name = {});
+        // 0 for a class no receiver could build the stack from, an amount of zero, or a position or rotation that is not finite. `item` is taken by value and completed in place -- see `GroundStock::ApplyClassDefaults`.
+        // The stack's network id, or 0 when it could not be built or a groundItemSpawn handler took it straight away. `name` is set before the handlers see it.
+        static std::uint64_t Spawn(Shared::RPC::InventoryItem item, const glm::vec3 &position, const glm::quat &rotation, std::uint32_t virtualWorld, bool carryable, const std::string &name = {});
 
-        // Lays down a stack a World Builder export placed: the class resolved as `GroundItem.spawn` resolves it, already at rest, named. Null, with `error` saying why, for a class the server does not know or a stack no client could build.
-        static Shared::Entities::GroundItemEntity *Place(const Shared::Game::ItemPlacementDefinition &placement, std::uint32_t virtualWorld, std::string &error);
+        // Lays down a stack a World Builder export placed: the class resolved as `GroundItem.spawn` resolves it, already at rest, named. 0, with `error` saying why, for a class the server does not know or a stack no client could build.
+        static std::uint64_t Place(const Shared::Game::ItemPlacementDefinition &placement, std::uint32_t virtualWorld, std::string &error);
 
-        // Spawns what a player's inventory gave up in a drop, in front of them and falling. The nearest client simulates it until it settles, then the server keeps it. Null for a stack no receiver could build. Raises `groundItemSpawn`.
-        static Shared::Entities::GroundItemEntity *Drop(Shared::RPC::InventoryItem item, Shared::Entities::HumanEntity &source, bool retiresHeldItem, bool carryable);
+        // Spawns what a player's inventory gave up in a drop, in front of `sourceNetworkId` and falling. The nearest client simulates it until it settles, then the server keeps it. 0 for a stack no receiver could build, or a source that is not a player. Raises `groundItemSpawn`.
+        static std::uint64_t Drop(Shared::RPC::InventoryItem item, std::uint64_t sourceNetworkId, bool retiresHeldItem, bool carryable);
 
         // Despawns it everywhere, raising `groundItemDestroy` while the entity can still be read.
-        static void Destroy(Shared::Entities::GroundItemEntity *groundItem);
+        static void Destroy(std::uint64_t groundItemNetworkId);
 
         // Removes every stack in one virtual world, raising `groundItemDestroy` for each. Returns how many went.
         static std::size_t DestroyAll(std::optional<MafiaNet::VirtualWorldId> virtualWorld);
 
         static std::size_t Count(std::optional<MafiaNet::VirtualWorldId> virtualWorld);
 
-        // Every live stack in one virtual world, in no particular order.
-        static std::vector<Shared::Entities::GroundItemEntity *> Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld);
+        // The network ids of every live stack in one virtual world, ascending.
+        static std::vector<std::uint64_t> Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld);
 
         // One line per stack in one virtual world, newest first, for `/drop list`.
         static std::vector<std::string> Describe(std::optional<MafiaNet::VirtualWorldId> virtualWorld, std::size_t limit);

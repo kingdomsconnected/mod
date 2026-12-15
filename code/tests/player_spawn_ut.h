@@ -2,6 +2,7 @@
 
 #include "shared/features/player/player_spawn.h"
 #include "common/module_support.h"
+#include "test_world.h"
 #include <networking/network_peer.h>
 
 #include <mafianet/bit_stream.h>
@@ -35,8 +36,8 @@ MODULE(player_spawn_protocol, {
         owner->ownerGUID = downloaded->GetMyGUID();
         remote->SetNetworkID(4210);
         owner->SetNetworkID(4211);
-        downloaded->Reference(remote.get());
-        downloaded->Reference(owner.get());
+        Framework::Networking::Replication::TestAccess::Base(downloaded)->Reference(remote.get());
+        Framework::Networking::Replication::TestAccess::Base(downloaded)->Reference(owner.get());
 
         EQUALS(Framework::CoreModules::GetReplication(), nullptr);
         auto isOwner = [](PlayerSpawnTestEntity *entity) { return entity->IsOwner(); };
@@ -47,9 +48,9 @@ MODULE(player_spawn_protocol, {
         request.networkId = found != nullptr ? found->GetNetworkID() : 0;
         EQUALS(request.IsSane(), true);
 
-        downloaded->Dereference(owner.get());
+        Framework::Networking::Replication::TestAccess::Base(downloaded)->Dereference(owner.get());
         EQUALS(KCDC::Common::FindReplica<PlayerSpawnTestEntity>(isOwner, downloaded), nullptr);
-        downloaded->Dereference(remote.get());
+        Framework::Networking::Replication::TestAccess::Base(downloaded)->Dereference(remote.get());
     });
 
     IT("round trips a placement", {

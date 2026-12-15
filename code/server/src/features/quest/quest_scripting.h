@@ -1,5 +1,6 @@
 #pragma once
 
+#include <networking/replication/world.h>
 #include <unordered_map>
 
 #include "shared/features/quest/quest_entity.h"
@@ -27,8 +28,8 @@ namespace KCDC::Scripting {
       public:
         Quest(std::uint64_t networkId): Framework::Scripting::Builtins::Entity(networkId) {}
 
-        /** The live quest, or nullptr once it has been removed. */
-        Shared::Entities::QuestEntity *ResolveQuest() const;
+        /** A write handle on the live quest, empty once it has been removed. */
+        Framework::Networking::Replication::Ref<Shared::Entities::QuestEntity> ResolveQuest() const;
 
         /** The key the quest is filed under, which is also the node name the game gives it. */
         std::string GetKey() const;

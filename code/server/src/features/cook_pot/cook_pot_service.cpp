@@ -1,6 +1,7 @@
 #include "cook_pot_service.h"
 
 #include "core/server.h"
+#include "core/tick_rpc.h"
 #include "features/inventory/consumption_scripting.h"
 #include "features/player/player_roster.h"
 #include "shared/features/player/player_entity.h"
@@ -14,7 +15,9 @@
 #include <mafianet/get_time.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <optional>
 #include <set>
+#include <tuple>
 
 namespace KCDC::Features::CookPot {
     namespace {
@@ -36,21 +39,21 @@ namespace KCDC::Features::CookPot {
             }
         }
         EnsureWorld(MafiaNet::VIRTUAL_WORLD_DEFAULT);
-        Framework::CoreModules::GetNetworkPeer()->RegisterRPC<KCDC::Shared::RPC::CookPotRequest>([this](const KCDC::Shared::RPC::CookPotRequest &request, MafiaNet::Packet *packet) {
-            if (packet != nullptr && request.valid && request.sequence != 0) {
-                Receive(MafiaNet::ToPeerGuid(packet->guid), request);
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::CookPotRequest>([this](const KCDC::Shared::RPC::CookPotRequest &request, Framework::Networking::Sender sender) {
+            if (request.valid && request.sequence != 0) {
+                Receive(sender, request);
             }
         });
     }
 
-    std::map<std::uint64_t, KCDC::Shared::Entities::CookPotEntity *> &CookPotService::EnsureWorld(std::uint32_t world) {
+    std::map<std::uint64_t, std::uint64_t> &CookPotService::EnsureWorld(std::uint32_t world) {
         if (const auto found = _worlds.find(world); found != _worlds.end()) {
             return found->second;
         }
         auto &pots = _worlds[world];
         for (const auto *placement : _placements) {
-            auto *pot = Framework::CoreModules::GetReplication()->CreateEntity<KCDC::Shared::Entities::CookPotEntity>();
-            if (pot == nullptr) {
+            auto pot = KCDC::Core::EntityWorld().Create<KCDC::Shared::Entities::CookPotEntity>();
+            if (!pot) {
                 continue;
             }
             pot->guid            = placement->guid;
@@ -60,15 +63,16 @@ namespace KCDC::Features::CookPot {
             pot->stock.portions  = placement->fullOnInit ? KCDC::Shared::CookPot::Stock::kDefaultPortions : 0;
             pot->streaming.range = 150.0F;
             pot->SetVirtualWorld(world);
-            pots.emplace(pot->guid, pot);
+            pots.emplace(pot->guid, pot.Id());
         }
         return pots;
     }
 
     void CookPotService::Update() {
         std::set<std::uint32_t> worlds;
-        Framework::CoreModules::GetReplication()->ForEach<KCDC::Shared::Entities::HumanEntity>([&](auto *player) {
-            if (player->ownerGUID == MafiaNet::UNASSIGNED_PEER_GUID || Framework::CoreModules::GetReplication()->GetViewer(player->ownerGUID) != player) {
+        KCDC::Core::EntityWorld().ForEachRead<KCDC::Shared::Entities::HumanEntity>([&](Framework::Networking::Replication::ConstRef<KCDC::Shared::Entities::HumanEntity> &player) {
+            // GetViewerId reads a table under its own mutex: allowed with the body held.
+            if (player->ownerGUID == MafiaNet::UNASSIGNED_PEER_GUID || Framework::CoreModules::GetReplication()->GetViewerId(player->ownerGUID) != player.Id()) {
                 return;
             }
             const auto world = StockWorld(player->GetVirtualWorld());
@@ -86,42 +90,44 @@ namespace KCDC::Features::CookPot {
         }
     }
 
-    KCDC::Shared::Entities::CookPotEntity *CookPotService::Find(std::uint64_t guid, std::uint32_t world) const {
+    std::uint64_t CookPotService::Find(std::uint64_t guid, std::uint32_t world) const {
         const auto pots = _worlds.find(world);
         if (pots == _worlds.end()) {
-            return nullptr;
+            return 0;
         }
         const auto found = pots->second.find(guid);
-        return found == pots->second.end() ? nullptr : found->second;
+        return found == pots->second.end() ? 0 : found->second;
     }
 
-    KCDC::Shared::Entities::CookPotEntity *CookPotService::Resolve(std::uint64_t guid, std::uint32_t world) {
+    std::uint64_t CookPotService::Resolve(std::uint64_t guid, std::uint32_t world) {
         // Only a write naming a catalogued pot creates a world's pots: neither
         // a read nor an unknown GUID may replicate every pot into a new world.
         const auto known = std::ranges::any_of(_placements, [guid](const auto *placement) {
             return placement->guid == guid;
         });
         if (!known) {
-            return nullptr;
+            return 0;
         }
         auto &pots       = EnsureWorld(world);
         const auto found = pots.find(guid);
-        return found == pots.end() ? nullptr : found->second;
+        return found == pots.end() ? 0 : found->second;
     }
 
     nlohmann::json CookPotService::All(std::uint32_t world) const {
         auto result = nlohmann::json::array();
         if (const auto pots = _worlds.find(world); pots != _worlds.end()) {
-            for (const auto &[guid, pot] : pots->second) {
-                result.push_back(Describe(*pot));
+            for (const auto &[guid, potId] : pots->second) {
+                if (const auto pot = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::CookPotEntity>(potId)) {
+                    result.push_back(Describe(*pot));
+                }
             }
         }
         return result;
     }
 
     nlohmann::json CookPotService::Snapshot(std::uint64_t guid, std::uint32_t world) const {
-        const auto *pot = Find(guid, world);
-        return pot != nullptr ? Describe(*pot) : nlohmann::json(nullptr);
+        const auto pot = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::CookPotEntity>(Find(guid, world));
+        return pot ? Describe(*pot) : nlohmann::json(nullptr);
     }
 
     nlohmann::json CookPotService::Describe(const KCDC::Shared::Entities::CookPotEntity &pot) {
@@ -137,8 +143,9 @@ namespace KCDC::Features::CookPot {
     }
 
     bool CookPotService::Refill(std::uint64_t guid, std::uint32_t world, std::uint16_t portions) {
-        auto *pot = Resolve(guid, world);
-        if (pot == nullptr || !pot->stock.Refill(portions)) {
+        const std::uint64_t potId = Resolve(guid, world);
+        auto pot                  = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::CookPotEntity>(potId);
+        if (!pot || !pot->stock.Refill(portions)) {
             return false;
         }
         ++pot->revision;
@@ -147,8 +154,9 @@ namespace KCDC::Features::CookPot {
 
     bool CookPotService::SetEnabled(std::uint64_t guid, std::uint32_t world, bool enabled) {
         // Not a stock change: a reservation made before it still refunds.
-        auto *pot = Resolve(guid, world);
-        if (pot == nullptr) {
+        const std::uint64_t potId = Resolve(guid, world);
+        auto pot                  = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::CookPotEntity>(potId);
+        if (!pot) {
             return false;
         }
         pot->stock.enabled = enabled;
@@ -158,8 +166,9 @@ namespace KCDC::Features::CookPot {
     bool CookPotService::SetState(std::uint64_t guid, std::uint32_t world, KCDC::Shared::CookPot::State state) {
         // The halfway point needs the default capacity, so refill to it and
         // then draw the stock down to the requested level.
-        auto *pot = Resolve(guid, world);
-        if (pot == nullptr) {
+        const std::uint64_t potId = Resolve(guid, world);
+        auto pot                  = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::CookPotEntity>(potId);
+        if (!pot) {
             return false;
         }
         ++pot->revision;
@@ -172,8 +181,9 @@ namespace KCDC::Features::CookPot {
         if (KCDC::Shared::Game::CookPotFoodName(food).empty()) {
             return false;
         }
-        auto *pot = Resolve(guid, world);
-        if (pot == nullptr) {
+        const std::uint64_t potId = Resolve(guid, world);
+        auto pot                  = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::CookPotEntity>(potId);
+        if (!pot) {
             return false;
         }
         // The stock is unchanged: a refused reservation still returns its
@@ -183,20 +193,27 @@ namespace KCDC::Features::CookPot {
     }
 
     bool CookPotService::SetFire(std::uint64_t guid, std::uint32_t world, KCDC::Shared::CookPot::Fire fire) {
-        auto *pot = Resolve(guid, world);
-        if (pot == nullptr) {
+        const std::uint64_t potId = Resolve(guid, world);
+        auto pot                  = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::CookPotEntity>(potId);
+        if (!pot) {
             return false;
         }
         pot->stock.fire = fire;
         return true;
     }
 
-    const char *CookPotService::CheckPlayer(KCDC::Shared::Entities::HumanEntity *player, std::uint64_t guid, KCDC::Shared::Entities::CookPotEntity *&pot) const {
-        if (player == nullptr || player->ownerGUID == MafiaNet::UNASSIGNED_PEER_GUID || Framework::CoreModules::GetReplication()->GetViewer(player->ownerGUID) != player) {
+    const char *CookPotService::CheckPlayer(std::uint64_t playerId, std::uint64_t guid, Framework::Networking::Replication::Ref<KCDC::Shared::Entities::HumanEntity> &player, Framework::Networking::Replication::Ref<KCDC::Shared::Entities::CookPotEntity> &pot) const {
+        auto &world = KCDC::Core::EntityWorld();
+        // The pot is chosen by the player's world, so read that first, let go, then take both and check it again.
+        std::uint64_t potId = 0;
+        if (const auto body = world.Read<KCDC::Shared::Entities::HumanEntity>(playerId)) {
+            potId = Find(guid, StockWorld(body->GetVirtualWorld()));
+        }
+        std::tie(player, pot) = world.Write<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::CookPotEntity>(playerId, potId);
+        if (!player || player->ownerGUID == MafiaNet::UNASSIGNED_PEER_GUID || Framework::CoreModules::GetReplication()->GetViewerId(player->ownerGUID) != player.Id()) {
             return "invalid_player";
         }
-        pot = Find(guid, StockWorld(player->GetVirtualWorld()));
-        if (pot == nullptr) {
+        if (!pot || Find(guid, StockWorld(player->GetVirtualWorld())) != pot.Id()) {
             return "unknown_pot";
         }
         if (!pot->stock.enabled) {
@@ -214,12 +231,14 @@ namespace KCDC::Features::CookPot {
         return nullptr;
     }
 
-    nlohmann::json CookPotService::RefillFromInventory(KCDC::Shared::Entities::HumanEntity *player, std::uint64_t guid, const nlohmann::json &recipe) {
+    nlohmann::json CookPotService::RefillFromInventory(std::uint64_t playerId, std::uint64_t guid, const nlohmann::json &recipe) {
         const auto refuse = [](const char *code) {
             return nlohmann::json {{"ok", false}, {"code", code}};
         };
-        KCDC::Shared::Entities::CookPotEntity *pot = nullptr;
-        if (const char *code = CheckPlayer(player, guid, pot)) {
+        // Held to the end: nothing below asks the world for anything or raises a script event.
+        Framework::Networking::Replication::Ref<KCDC::Shared::Entities::HumanEntity> player;
+        Framework::Networking::Replication::Ref<KCDC::Shared::Entities::CookPotEntity> pot;
+        if (const char *code = CheckPlayer(playerId, guid, player, pot)) {
             return refuse(code);
         }
         if (pot->stock.portions != 0) {
@@ -286,12 +305,14 @@ namespace KCDC::Features::CookPot {
         return {{"ok", true}, {"code", "ok"}};
     }
 
-    nlohmann::json CookPotService::Poison(KCDC::Shared::Entities::HumanEntity *player, std::uint64_t guid, const std::string &rowId) {
+    nlohmann::json CookPotService::Poison(std::uint64_t playerId, std::uint64_t guid, const std::string &rowId) {
         const auto refuse = [](const char *code) {
             return nlohmann::json {{"ok", false}, {"code", code}};
         };
-        KCDC::Shared::Entities::CookPotEntity *pot = nullptr;
-        if (const char *code = CheckPlayer(player, guid, pot)) {
+        // Held to the end: nothing below asks the world for anything or raises a script event.
+        Framework::Networking::Replication::Ref<KCDC::Shared::Entities::HumanEntity> player;
+        Framework::Networking::Replication::Ref<KCDC::Shared::Entities::CookPotEntity> pot;
+        if (const char *code = CheckPlayer(playerId, guid, player, pot)) {
             return refuse(code);
         }
         if (pot->stock.portions == 0) {
@@ -322,13 +343,30 @@ namespace KCDC::Features::CookPot {
         return {{"ok", true}, {"code", "ok"}};
     }
 
-    void CookPotService::Receive(MafiaNet::PeerGuid peer, const KCDC::Shared::RPC::CookPotRequest &request) {
-        auto *player       = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(peer);
+    void CookPotService::Receive(const Framework::Networking::Sender &sender, const KCDC::Shared::RPC::CookPotRequest &request) {
+        auto &entities                = KCDC::Core::EntityWorld();
+        const MafiaNet::PeerGuid peer = sender.Guid();
+        const std::uint64_t playerId  = sender.Avatar();
+        // What the request is checked against, read off the body and let go: the script events below are synchronous.
+        struct Body {
+            std::uint32_t world       = 0;
+            std::uint32_t incarnation = 0;
+            glm::vec3 position {};
+            bool canAct = false;
+        };
+        const auto readBody = [&entities](std::uint64_t id) -> std::optional<Body> {
+            const auto player = entities.Read<KCDC::Shared::Entities::HumanEntity>(id);
+            if (!player) {
+                return std::nullopt;
+            }
+            return Body {StockWorld(player->GetVirtualWorld()), player->soul.incarnation, player->position, player->soul.CanAct()};
+        };
+        const auto body    = readBody(playerId);
         const auto context = _contexts.find(peer);
-        if (player == nullptr || request.world != StockWorld(player->GetVirtualWorld()) || request.incarnation != player->soul.incarnation || context == _contexts.end() || request.contextRevision != context->second.revision) {
+        if (!body || request.world != body->world || request.incarnation != body->incarnation || context == _contexts.end() || request.contextRevision != context->second.revision) {
             return;
         }
-        auto &meal     = _meals[player->GetNetworkID()];
+        auto &meal     = _meals[playerId];
         const auto now = MafiaNet::GetTimeUS() / 1000;
         if (request.completion) {
             if (meal.sequence != request.sequence || meal.guid != request.guid || meal.world != request.world || meal.incarnation != request.incarnation || meal.contextRevision != request.contextRevision || !meal.granted || meal.settled || now > meal.expires) {
@@ -336,7 +374,6 @@ namespace KCDC::Features::CookPot {
             }
             meal.settled = true;
             if (request.eaten) {
-                const auto playerId    = player->GetNetworkID();
                 if (Server::Get()->GetInventory().RestoreGeneration(playerId) != meal.inventoryRestore) {
                     return;
                 }
@@ -345,14 +382,12 @@ namespace KCDC::Features::CookPot {
                 const auto restore     = meal.inventoryRestore;
                 if (const auto *buff = KCDC::Shared::Game::FindBuffById(meal.poison); buff != nullptr && meal.nativeEffects) {
                     if (KCDC::Scripting::PlayerPoisonAbsorbing(playerId, description, std::string(buff->name))) {
-                        player = KCDC::Features::Player::Players::Find(playerId);
-                        if (player != nullptr && player->soul.incarnation == incarnation && StockWorld(player->GetVirtualWorld()) == request.world && Server::Get()->GetInventory().RestoreGeneration(playerId) == restore) {
-                            Server::Get()->GetBuffs().Apply(player, *buff, incarnation);
+                        if (auto player = entities.Write<KCDC::Shared::Entities::HumanEntity>(playerId); player && player->soul.incarnation == incarnation && StockWorld(player->GetVirtualWorld()) == request.world && Server::Get()->GetInventory().RestoreGeneration(playerId) == restore) {
+                            Server::Get()->GetBuffs().Apply(&*player, *buff, incarnation);
                         }
                     }
                 }
-                player = KCDC::Features::Player::Players::Find(playerId);
-                if (player != nullptr && player->soul.incarnation == incarnation && StockWorld(player->GetVirtualWorld()) == request.world && Server::Get()->GetInventory().RestoreGeneration(playerId) == restore) {
+                if (const auto after = readBody(playerId); after && after->incarnation == incarnation && after->world == request.world && Server::Get()->GetInventory().RestoreGeneration(playerId) == restore) {
                     KCDC::Scripting::PlayerConsumed(playerId, description);
                 }
                 return;
@@ -360,8 +395,8 @@ namespace KCDC::Features::CookPot {
             // A native refusal returns its reserved portion once. A disconnect
             // or missing receipt spends it: a lost acknowledgement must not
             // make an already eaten meal available again.
-            auto *pot = request.eaten ? nullptr : Find(meal.guid, meal.world);
-            if (pot != nullptr && pot->revision == meal.revision && pot->stock.portions < pot->stock.capacity) {
+            auto pot = entities.Write<KCDC::Shared::Entities::CookPotEntity>(request.eaten ? 0 : Find(meal.guid, meal.world));
+            if (pot && pot->revision == meal.revision && pot->stock.portions < pot->stock.capacity) {
                 ++pot->stock.portions;
             }
             return;
@@ -369,33 +404,41 @@ namespace KCDC::Features::CookPot {
         if (request.sequence <= meal.sequence || (meal.granted && !meal.settled && now <= meal.expires)) {
             return;
         }
-        const auto nextUse   = meal.nextUse;
-        meal                 = {};
-        meal.sequence        = request.sequence;
-        meal.guid            = request.guid;
-        meal.expires         = now + kReservationMilliseconds;
-        meal.nextUse         = nextUse;
-        meal.world           = request.world;
-        meal.incarnation     = request.incarnation;
-        meal.contextRevision = request.contextRevision;
-        auto *pot            = Find(request.guid, meal.world);
-        if (now >= nextUse && pot != nullptr && glm::distance(player->position, pot->position) <= kReachMetres && player->soul.CanAct() && Server::Get()->GetInventory().IsReady(player->GetNetworkID())) {
-            const auto playerId = player->GetNetworkID();
-            const auto restore  = Server::Get()->GetInventory().RestoreGeneration(playerId);
-            const auto revision = pot->revision;
-            const auto stock    = pot->stock;
-            const auto &item    = KCDC::Shared::Game::g_CookPotFoodItemClasses[static_cast<int>(stock.food)];
-            nlohmann::json description {{"source", "cookPot"}, {"item", KCDC::Shared::Game::CryGuidToString(item.hipart, item.lopart)}, {"rowId", nullptr}, {"potGuid", KCDC::Scripting::FormatLevelGuid(pot->guid)}, {"metadata", nlohmann::json::object()},
-                {"poison", stock.poison.IsValid() ? nlohmann::json(KCDC::Shared::Game::CryGuidToString(stock.poison.low, stock.poison.high)) : nlohmann::json(nullptr)}, {"nativeEffects", true}};
+        const auto nextUse        = meal.nextUse;
+        meal                      = {};
+        meal.sequence             = request.sequence;
+        meal.guid                 = request.guid;
+        meal.expires              = now + kReservationMilliseconds;
+        meal.nextUse              = nextUse;
+        meal.world                = request.world;
+        meal.incarnation          = request.incarnation;
+        meal.contextRevision      = request.contextRevision;
+        const std::uint64_t potId = Find(request.guid, meal.world);
+        // The pot as it stood when the meal was asked for, read and let go before the script events.
+        std::optional<KCDC::Shared::CookPot::Stock> stock;
+        glm::vec3 potPosition {};
+        std::uint64_t potGuid  = 0;
+        std::uint64_t revision = 0;
+        if (const auto pot = entities.Read<KCDC::Shared::Entities::CookPotEntity>(potId)) {
+            stock       = pot->stock;
+            potPosition = pot->position;
+            potGuid     = pot->guid;
+            revision    = pot->revision;
+        }
+        if (now >= nextUse && stock && glm::distance(body->position, potPosition) <= kReachMetres && body->canAct && Server::Get()->GetInventory().IsReady(playerId)) {
+            const auto restore = Server::Get()->GetInventory().RestoreGeneration(playerId);
+            const auto &item   = KCDC::Shared::Game::g_CookPotFoodItemClasses[static_cast<int>(stock->food)];
+            nlohmann::json description {{"source", "cookPot"}, {"item", KCDC::Shared::Game::CryGuidToString(item.hipart, item.lopart)}, {"rowId", nullptr}, {"potGuid", KCDC::Scripting::FormatLevelGuid(potGuid)}, {"metadata", nlohmann::json::object()},
+                {"poison", stock->poison.IsValid() ? nlohmann::json(KCDC::Shared::Game::CryGuidToString(stock->poison.low, stock->poison.high)) : nlohmann::json(nullptr)}, {"nativeEffects", true}};
             KCDC::Scripting::DescribeConsumable(description);
-            const bool accepted = stock.enabled && stock.portions != 0 && KCDC::Scripting::PlayerConsuming(playerId, description);
+            const bool accepted = stock->enabled && stock->portions != 0 && KCDC::Scripting::PlayerConsuming(playerId, description);
             const bool effects  = accepted && KCDC::Scripting::PlayerConsumptionEffects(playerId, description);
-            player              = KCDC::Features::Player::Players::Find(playerId);
-            if (player == nullptr || !_meals.contains(playerId)) {
+            auto [player, pot]  = entities.Write<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::CookPotEntity>(playerId, potId);
+            if (!player || !pot || !_meals.contains(playerId)) {
                 return;
             }
             const bool unchanged = player->soul.incarnation == request.incarnation && StockWorld(player->GetVirtualWorld()) == request.world && player->soul.CanAct() && glm::distance(player->position, pot->position) <= kReachMetres && pot->revision == revision
-                                   && pot->stock == stock && Server::Get()->GetInventory().IsReady(playerId) && Server::Get()->GetInventory().RestoreGeneration(playerId) == restore;
+                                   && pot->stock == *stock && Server::Get()->GetInventory().IsReady(playerId) && Server::Get()->GetInventory().RestoreGeneration(playerId) == restore;
             meal.inventoryRestore        = *restore;
             meal.nativeEffects           = effects;
             description["nativeEffects"] = effects;
@@ -412,16 +455,16 @@ namespace KCDC::Features::CookPot {
         reply.guid     = request.guid;
         reply.granted  = meal.granted;
         reply.nativeEffects = meal.nativeEffects;
-        if (pot != nullptr) {
+        if (const auto pot = entities.Read<KCDC::Shared::Entities::CookPotEntity>(potId)) {
             reply.food = pot->stock.food;
         }
-        Framework::CoreModules::GetNetworkPeer()->SendRPC(reply, MafiaNet::ToGuid(peer), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        sender.Reply(reply);
     }
 
     void CookPotService::OnPlayerDisconnect(MafiaNet::PeerGuid peer) {
         _contexts.erase(peer);
-        if (auto *player = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(peer)) {
-            _meals.erase(player->GetNetworkID());
+        if (const std::uint64_t playerId = Framework::CoreModules::GetReplication()->GetViewerId(peer); KCDC::Core::EntityWorld().Is<KCDC::Shared::Entities::HumanEntity>(playerId)) {
+            _meals.erase(playerId);
         }
     }
 } // namespace KCDC::Features::CookPot

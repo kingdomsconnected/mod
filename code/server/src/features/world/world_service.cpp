@@ -6,6 +6,7 @@
 #include <fmt/format.h>
 #include <mafianet/get_time.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 
 #include <algorithm>
 #include <cmath>
@@ -38,23 +39,34 @@ namespace KCDC::Features::World {
     } // namespace
 
     void WorldService::Install() {
-        if (_entity != nullptr) {
+        if (_entityId != 0) {
             return;
         }
 
-        _entity = Framework::CoreModules::GetReplication()->CreateEntity<KCDC::Shared::Entities::WorldEntity>();
+        {
+            Framework::Networking::Replication::Ref<KCDC::Shared::Entities::WorldEntity> entity = Framework::CoreModules::GetReplication()->GetWorld().Create<KCDC::Shared::Entities::WorldEntity>();
 
-        if (_entity == nullptr) {
-            throw std::runtime_error("Could not allocate WorldEntity");
+            if (!entity) {
+                throw std::runtime_error("Could not allocate WorldEntity");
+            }
+
+            entity->SetOwner(MafiaNet::UNASSIGNED_PEER_GUID);
+            entity->streaming.alwaysVisible = true;
+            entity->SetVirtualWorld(MafiaNet::VIRTUAL_WORLD_GLOBAL);
+            entity->generation = MafiaNet::GetTimeUS() + 1;
+
+            _entityId                     = entity.Id();
+            _worldTimeMs                  = entity->worldTimeMs;
+            _replicated.timeScale         = entity->timeScale;
+            _replicated.sourcePreset      = entity->sourcePreset;
+            _replicated.targetPreset      = entity->targetPreset;
+            _replicated.weatherStartMs    = entity->weatherStartMs;
+            _replicated.weatherDurationMs = entity->weatherDurationMs;
+            _replicated.wind              = entity->wind;
+            _replicated.rainIntensity     = entity->rainIntensity;
+            _replicated.rainAmount        = entity->rainAmount;
         }
-
-        _entity->SetOwner(MafiaNet::UNASSIGNED_PEER_GUID);
-        _entity->streaming.alwaysVisible = true;
-        _entity->SetVirtualWorld(MafiaNet::VIRTUAL_WORLD_GLOBAL);
-        _entity->generation = MafiaNet::GetTimeUS() + 1;
-
-        _worldTimeMs = _entity->worldTimeMs;
-        _realTimeMs  = Now();
+        _realTimeMs = Now();
 
         Publish();
     }
@@ -66,7 +78,7 @@ namespace KCDC::Features::World {
 
         const std::int64_t previousDay = GetDay();
         const auto elapsed             = now - _realTimeMs;
-        const double delta             = static_cast<double>(elapsed) * _entity->timeScale + _fraction;
+        const double delta             = static_cast<double>(elapsed) * _replicated.timeScale + _fraction;
         const double bounded           = std::min(delta, static_cast<double>(KCDC::Shared::Entities::WorldEntity::kMaxWorldTime - _worldTimeMs));
         const auto whole               = static_cast<std::int64_t>(bounded);
 
@@ -74,13 +86,16 @@ namespace KCDC::Features::World {
         _fraction   = _worldTimeMs == KCDC::Shared::Entities::WorldEntity::kMaxWorldTime ? 0 : bounded - static_cast<double>(whole);
         _realTimeMs = now;
 
-        if (_worldTimeMs == KCDC::Shared::Entities::WorldEntity::kMaxWorldTime && _entity->timeScale != 0) {
-            _entity->timeScale = 0;
-            ++_entity->clockRevision;
+        if (_worldTimeMs == KCDC::Shared::Entities::WorldEntity::kMaxWorldTime && _replicated.timeScale != 0) {
+            _replicated.timeScale = 0;
+            if (Framework::Networking::Replication::Ref<KCDC::Shared::Entities::WorldEntity> entity = Framework::CoreModules::GetReplication()->GetWorld().Write<KCDC::Shared::Entities::WorldEntity>(_entityId)) {
+                entity->timeScale = 0;
+                ++entity->clockRevision;
+            }
         }
 
         const double seconds    = static_cast<double>(elapsed) / 1000.0;
-        const bool raining      = _entity->rainIntensity > KCDC::Shared::Entities::WorldEntity::kWetThreshold;
+        const bool raining      = _replicated.rainIntensity > KCDC::Shared::Entities::WorldEntity::kWetThreshold;
         const double phaseEnd   = static_cast<double>(_rainPhaseSeconds) + seconds;
         const double afterDelay = std::max(0.0, phaseEnd - KCDC::Shared::Entities::WorldEntity::kPuddleDelay) - std::max(0.0, static_cast<double>(_rainPhaseSeconds) - KCDC::Shared::Entities::WorldEntity::kPuddleDelay);
 
@@ -102,13 +117,36 @@ namespace KCDC::Features::World {
         return true;
     }
 
-    void WorldService::Publish() {
-        _entity->worldTimeMs      = _worldTimeMs;
-        _entity->realTimeMs       = _realTimeMs;
-        _entity->wetness          = _wetness;
-        _entity->puddles          = _puddles;
-        _entity->rainPhaseSeconds = _rainPhaseSeconds;
-        ++_entity->sequence;
+    void WorldService::Publish(Changed changed) {
+        auto *replication = Framework::CoreModules::GetReplication();
+        if (replication == nullptr) {
+            return;
+        }
+        Framework::Networking::Replication::Ref<KCDC::Shared::Entities::WorldEntity> entity = replication->GetWorld().Write<KCDC::Shared::Entities::WorldEntity>(_entityId);
+        if (!entity) {
+            return;
+        }
+        entity->timeScale         = _replicated.timeScale;
+        entity->sourcePreset      = _replicated.sourcePreset;
+        entity->targetPreset      = _replicated.targetPreset;
+        entity->weatherStartMs    = _replicated.weatherStartMs;
+        entity->weatherDurationMs = _replicated.weatherDurationMs;
+        entity->wind              = _replicated.wind;
+        entity->rainIntensity     = _replicated.rainIntensity;
+        entity->rainAmount        = _replicated.rainAmount;
+        switch (changed) {
+        case Changed::Clock: ++entity->clockRevision; break;
+        case Changed::Weather: ++entity->weatherRevision; break;
+        case Changed::Rain: ++entity->rainRevision; break;
+        case Changed::Wind: ++entity->windRevision; break;
+        case Changed::None: break;
+        }
+        entity->worldTimeMs      = _worldTimeMs;
+        entity->realTimeMs       = _realTimeMs;
+        entity->wetness          = _wetness;
+        entity->puddles          = _puddles;
+        entity->rainPhaseSeconds = _rainPhaseSeconds;
+        ++entity->sequence;
         _lastPublish = _realTimeMs;
     }
 
@@ -135,41 +173,41 @@ namespace KCDC::Features::World {
     }
 
     float WorldService::GetTimeScale() const {
-        return _entity->timeScale;
+        return _replicated.timeScale;
     }
 
     const std::string &WorldService::GetWeather() const {
-        return _entity->targetPreset;
+        return _replicated.targetPreset;
     }
 
     const std::string &WorldService::GetPreviousWeather() const {
-        return _entity->sourcePreset;
+        return _replicated.sourcePreset;
     }
 
     bool WorldService::IsWeatherBlending() const {
-        return _worldTimeMs < _entity->weatherStartMs + _entity->weatherDurationMs;
+        return _worldTimeMs < _replicated.weatherStartMs + _replicated.weatherDurationMs;
     }
 
     double WorldService::GetWeatherRemaining() const {
-        const std::int64_t settlesAt = _entity->weatherStartMs + _entity->weatherDurationMs;
+        const std::int64_t settlesAt = _replicated.weatherStartMs + _replicated.weatherDurationMs;
 
         return settlesAt > _worldTimeMs ? static_cast<double>(settlesAt - _worldTimeMs) / 1000.0 : 0.0;
     }
 
     float WorldService::GetRainIntensity() const {
-        return _entity->rainIntensity;
+        return _replicated.rainIntensity;
     }
 
     float WorldService::GetRainAmount() const {
-        return _entity->rainAmount;
+        return _replicated.rainAmount;
     }
 
     const glm::vec3 &WorldService::GetWind() const {
-        return _entity->wind;
+        return _replicated.wind;
     }
 
     float WorldService::GetWindSpeed() const {
-        return glm::length(_entity->wind);
+        return glm::length(_replicated.wind);
     }
 
     float WorldService::GetWetness() const {
@@ -187,9 +225,8 @@ namespace KCDC::Features::World {
             return false;
         }
 
-        _entity->timeScale = scale;
-        ++_entity->clockRevision;
-        Publish();
+        _replicated.timeScale = scale;
+        Publish(Changed::Clock);
 
         return true;
     }
@@ -213,8 +250,7 @@ namespace KCDC::Features::World {
             return false;
         }
 
-        ++_entity->clockRevision;
-        Publish();
+        Publish(Changed::Clock);
         ReportDayChange(previousDay);
 
         return true;
@@ -233,8 +269,7 @@ namespace KCDC::Features::World {
             return false;
         }
 
-        ++_entity->clockRevision;
-        Publish();
+        Publish(Changed::Clock);
         ReportDayChange(previousDay);
 
         return true;
@@ -248,14 +283,13 @@ namespace KCDC::Features::World {
             return false;
         }
 
-        const std::string previous = _entity->targetPreset;
+        const std::string previous = _replicated.targetPreset;
 
-        _entity->sourcePreset      = _entity->targetPreset;
-        _entity->targetPreset      = preset;
-        _entity->weatherStartMs    = _worldTimeMs;
-        _entity->weatherDurationMs = static_cast<std::int64_t>(seconds * 1000);
-        ++_entity->weatherRevision;
-        Publish();
+        _replicated.sourcePreset      = _replicated.targetPreset;
+        _replicated.targetPreset      = preset;
+        _replicated.weatherStartMs    = _worldTimeMs;
+        _replicated.weatherDurationMs = static_cast<std::int64_t>(seconds * 1000);
+        Publish(Changed::Weather);
 
         KCDC::Scripting::Events::WorldWeatherChanged(preset, previous, seconds);
 
@@ -269,14 +303,13 @@ namespace KCDC::Features::World {
             return false;
         }
 
-        if ((intensity > KCDC::Shared::Entities::WorldEntity::kWetThreshold) != (_entity->rainIntensity > KCDC::Shared::Entities::WorldEntity::kWetThreshold)) {
+        if ((intensity > KCDC::Shared::Entities::WorldEntity::kWetThreshold) != (_replicated.rainIntensity > KCDC::Shared::Entities::WorldEntity::kWetThreshold)) {
             _rainPhaseSeconds = 0;
         }
 
-        _entity->rainIntensity = intensity;
-        _entity->rainAmount    = amount;
-        ++_entity->rainRevision;
-        Publish();
+        _replicated.rainIntensity = intensity;
+        _replicated.rainAmount    = amount;
+        Publish(Changed::Rain);
 
         return true;
     }
@@ -288,15 +321,14 @@ namespace KCDC::Features::World {
             return false;
         }
 
-        _entity->wind = wind;
-        ++_entity->windRevision;
-        Publish();
+        _replicated.wind = wind;
+        Publish(Changed::Wind);
 
         return true;
     }
 
     std::string WorldService::Describe() const {
-        return fmt::format("World day {}, hour {:.6f}, scale {:.6f}, weather {}, rain {:.6f}, wind {:.6f} {:.6f} {:.6f}", GetDay(), GetHour(), _entity->timeScale, _entity->targetPreset, _entity->rainIntensity, _entity->wind.x, _entity->wind.y, _entity->wind.z);
+        return fmt::format("World day {}, hour {:.6f}, scale {:.6f}, weather {}, rain {:.6f}, wind {:.6f} {:.6f} {:.6f}", GetDay(), GetHour(), _replicated.timeScale, _replicated.targetPreset, _replicated.rainIntensity, _replicated.wind.x, _replicated.wind.y, _replicated.wind.z);
     }
 
     std::string WorldService::ExecuteCommand(const std::vector<std::string> &args) {

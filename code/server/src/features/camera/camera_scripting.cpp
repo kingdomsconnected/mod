@@ -20,23 +20,28 @@
 
 namespace KCDC::Scripting::Camera {
     namespace {
-        /** The connected player in the first slot, or null after throwing `error`. */
-        Shared::Entities::HumanEntity *PlayerArg(const v8::FunctionCallbackInfo<v8::Value> &info, const char *error) {
-            auto *player = info.Length() >= 1 ? v8pp::class_<KCDC::Scripting::Player>::unwrap_object(info.GetIsolate(), info[0]) : nullptr;
-            auto *human  = player != nullptr ? player->ResolveHuman() : nullptr;
-            if (human == nullptr) {
+        /** The connection of the connected player in the first slot, or the unassigned guid after throwing `error`. Holds nothing once it returns. */
+        MafiaNet::PeerGuid PlayerArg(const v8::FunctionCallbackInfo<v8::Value> &info, const char *error) {
+            auto *player             = info.Length() >= 1 ? v8pp::class_<KCDC::Scripting::Player>::unwrap_object(info.GetIsolate(), info[0]) : nullptr;
+            MafiaNet::PeerGuid owner = MafiaNet::UNASSIGNED_PEER_GUID;
+            if (player != nullptr) {
+                if (const auto human = player->ResolveHuman()) {
+                    owner = human->ownerGUID;
+                }
+            }
+            if (owner == MafiaNet::UNASSIGNED_PEER_GUID) {
                 info.GetIsolate()->ThrowError(v8pp::to_v8(info.GetIsolate(), error));
             }
-            return human;
+            return owner;
         }
 
         /** Reliable and ordered: a shot and the clear that follows it must not arrive the other way round. */
-        bool Send(Shared::RPC::CameraShot &shot, const Shared::Entities::HumanEntity &human) {
+        bool Send(Shared::RPC::CameraShot &shot, MafiaNet::PeerGuid owner) {
             auto *net = Framework::CoreModules::GetNetworkPeer();
             if (net == nullptr) {
                 return false;
             }
-            net->SendRPC(shot, MafiaNet::ToGuid(human.ownerGUID), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+            net->SendRPC(shot, MafiaNet::ToGuid(owner), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
             return true;
         }
 
@@ -45,8 +50,8 @@ namespace KCDC::Scripting::Camera {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
 
-            Shared::Entities::HumanEntity *human = PlayerArg(info, "Camera.setShot requires a connected Player");
-            if (human == nullptr) {
+            const MafiaNet::PeerGuid owner = PlayerArg(info, "Camera.setShot requires a connected Player");
+            if (owner == MafiaNet::UNASSIGNED_PEER_GUID) {
                 return;
             }
 
@@ -66,7 +71,7 @@ namespace KCDC::Scripting::Camera {
                 info.GetReturnValue().Set(false);
                 return;
             }
-            info.GetReturnValue().Set(Send(shot, *human));
+            info.GetReturnValue().Set(Send(shot, owner));
         }
 
         // JS: Camera.clearShot(player, duration?) -> boolean
@@ -74,15 +79,15 @@ namespace KCDC::Scripting::Camera {
             v8::Isolate *isolate = info.GetIsolate();
             v8::HandleScope handleScope(isolate);
 
-            Shared::Entities::HumanEntity *human = PlayerArg(info, "Camera.clearShot requires a connected Player");
-            if (human == nullptr) {
+            const MafiaNet::PeerGuid owner = PlayerArg(info, "Camera.clearShot requires a connected Player");
+            if (owner == MafiaNet::UNASSIGNED_PEER_GUID) {
                 return;
             }
 
             Shared::RPC::CameraShot shot;
             shot.active     = false;
             shot.durationMs = GlideDurationArg(info, 1);
-            info.GetReturnValue().Set(Send(shot, *human));
+            info.GetReturnValue().Set(Send(shot, owner));
         }
     } // namespace
 

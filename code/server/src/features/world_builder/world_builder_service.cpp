@@ -12,6 +12,7 @@
 #include <core_modules.h>
 #include <logging/logger.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -170,23 +171,23 @@ namespace KCDC::Features::WorldBuilder {
                 error = "Unknown prop physics for " + model;
                 return false;
             }
-            Shared::Entities::PropEntity *prop = Prop::Props::Spawn(index, index == Shared::Game::kNoPropModel ? model : std::string(), ReadVector(entry["position"]), ReadRotation(entry["rotation"]), 1.0F, physics, MafiaNet::VIRTUAL_WORLD_GLOBAL, ReadVector(entry["scale"]));
-            if (prop == nullptr) {
+            const std::uint64_t prop = Prop::Props::Spawn(index, index == Shared::Game::kNoPropModel ? model : std::string(), ReadVector(entry["position"]), ReadRotation(entry["rotation"]), 1.0F, physics, MafiaNet::VIRTUAL_WORLD_GLOBAL, ReadVector(entry["scale"]));
+            if (prop == 0) {
                 error = "Could not spawn prop (invalid model or removed by a spawn handler): " + model;
                 return false;
             }
-            resource.props.push_back(prop->GetNetworkID());
+            resource.props.push_back(prop);
         }
 
         for (const nlohmann::json &entry : document["effects"]) {
             const std::string name                  = entry["effect"].get<std::string>();
             const Shared::Game::VfxEffectRef effect = Shared::Game::VfxEffectRef::Catalog(Shared::Game::FindVfxEffectIndex(name));
-            Shared::Entities::VfxEntity *spawned    = Vfx::Effects::Spawn(effect, ReadVector(entry["position"]), ReadRotation(entry["rotation"]), Shared::WorldBuilder::ReadTuning(entry["tuning"]), MafiaNet::VIRTUAL_WORLD_GLOBAL);
-            if (spawned == nullptr) {
+            const std::uint64_t spawned             = Vfx::Effects::Spawn(effect, ReadVector(entry["position"]), ReadRotation(entry["rotation"]), Shared::WorldBuilder::ReadTuning(entry["tuning"]), MafiaNet::VIRTUAL_WORLD_GLOBAL);
+            if (spawned == 0) {
                 error = "Could not spawn effect (invalid effect or removed by a spawn handler): " + name;
                 return false;
             }
-            resource.effects.push_back(spawned->GetNetworkID());
+            resource.effects.push_back(spawned);
         }
 
         for (const nlohmann::json &entry : document.value("lights", nlohmann::json::array())) {
@@ -195,12 +196,12 @@ namespace KCDC::Features::WorldBuilder {
                 error = "Invalid light tuning";
                 return false;
             }
-            auto *light = Server::Get()->GetLights().Spawn(ReadVector(entry["position"]), tuning);
-            if (light == nullptr) {
+            const std::uint64_t light = Server::Get()->GetLights().Spawn(ReadVector(entry["position"]), tuning);
+            if (light == 0) {
                 error = "Could not spawn light";
                 return false;
             }
-            resource.lights.push_back(light->GetNetworkID());
+            resource.lights.push_back(light);
         }
 
         for (const nlohmann::json &entry : document["world"]) {
@@ -208,15 +209,15 @@ namespace KCDC::Features::WorldBuilder {
             if (!Shared::Game::LevelEditDefinitionFromJson(entry, definition, error)) {
                 return false;
             }
-            if (LevelEdit::LevelEdits::Find(definition, MafiaNet::VIRTUAL_WORLD_GLOBAL) != nullptr) {
+            if (LevelEdit::LevelEdits::Find(definition, MafiaNet::VIRTUAL_WORLD_GLOBAL) != 0) {
                 error = "Two resources edit the same level object";
                 return false;
             }
-            Shared::Entities::LevelEditEntity *edit = LevelEdit::LevelEdits::Apply(definition, MafiaNet::VIRTUAL_WORLD_GLOBAL, error);
-            if (edit == nullptr) {
+            const std::uint64_t edit = LevelEdit::LevelEdits::Apply(definition, MafiaNet::VIRTUAL_WORLD_GLOBAL, error);
+            if (edit == 0) {
                 return false;
             }
-            resource.levelEdits.push_back(edit->GetNetworkID());
+            resource.levelEdits.push_back(edit);
         }
 
         for (const nlohmann::json &entry : document.value("doors", nlohmann::json::array())) {
@@ -224,11 +225,11 @@ namespace KCDC::Features::WorldBuilder {
             if (!Shared::Game::DoorDefinitionFromJson(entry, definition, error)) {
                 return false;
             }
-            Shared::Entities::DoorEntity *door = Server::Get()->GetDoors().Spawn(definition, MafiaNet::VIRTUAL_WORLD_GLOBAL, error);
-            if (door == nullptr) {
+            const std::uint64_t door = Server::Get()->GetDoors().Spawn(definition, MafiaNet::VIRTUAL_WORLD_GLOBAL, error);
+            if (door == 0) {
                 return false;
             }
-            resource.doors.push_back(door->GetNetworkID());
+            resource.doors.push_back(door);
         }
 
         for (const nlohmann::json &entry : document.value("smartObjects", nlohmann::json::array())) {
@@ -236,11 +237,11 @@ namespace KCDC::Features::WorldBuilder {
             if (!Shared::Game::SmartObjectDefinitionFromJson(entry, definition, error)) {
                 return false;
             }
-            Shared::Entities::SmartObjectEntity *object = SmartObject::SmartObjectService::Get().Spawn(definition, MafiaNet::VIRTUAL_WORLD_GLOBAL, error);
-            if (object == nullptr) {
+            const std::uint64_t object = SmartObject::SmartObjectService::Get().Spawn(definition, MafiaNet::VIRTUAL_WORLD_GLOBAL, error);
+            if (object == 0) {
                 return false;
             }
-            resource.smartObjects.push_back(object->GetNetworkID());
+            resource.smartObjects.push_back(object);
         }
 
         for (const nlohmann::json &entry : document.value("items", nlohmann::json::array())) {
@@ -248,11 +249,11 @@ namespace KCDC::Features::WorldBuilder {
             if (!Shared::Game::ItemPlacementDefinitionFromJson(entry, placement, error)) {
                 return false;
             }
-            Shared::Entities::GroundItemEntity *item = GroundItem::GroundItems::Place(placement, MafiaNet::VIRTUAL_WORLD_GLOBAL, error);
-            if (item == nullptr) {
+            const std::uint64_t item = GroundItem::GroundItems::Place(placement, MafiaNet::VIRTUAL_WORLD_GLOBAL, error);
+            if (item == 0) {
                 return false;
             }
-            resource.items.push_back(item->GetNetworkID());
+            resource.items.push_back(item);
         }
 
         for (const nlohmann::json &entry : document["areas"]) {
@@ -289,15 +290,14 @@ namespace KCDC::Features::WorldBuilder {
             }
             for (const std::vector<std::uint64_t> *ids : {&resource.props, &resource.effects, &resource.lights, &resource.levelEdits, &resource.doors, &resource.smartObjects}) {
                 for (const std::uint64_t id : *ids) {
-                    if (auto *entity = replication->GetEntityByNetworkID(id)) {
-                        replication->DestroyEntity(entity);
-                    }
+                    // A member a script already destroyed is no longer in the world; Destroy answers false for it.
+                    replication->GetWorld().Destroy(id);
                 }
             }
             // Through the verb, so the stack's bookkeeping and its destroy event go with it.
             for (const std::uint64_t id : resource.items) {
-                if (auto *item = replication->GetEntity<Shared::Entities::GroundItemEntity>(id)) {
-                    GroundItem::GroundItems::Destroy(item);
+                if (replication->GetWorld().Is<Shared::Entities::GroundItemEntity>(id)) {
+                    GroundItem::GroundItems::Destroy(id);
                 }
             }
         }

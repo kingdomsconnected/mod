@@ -3,20 +3,22 @@
 #include "features/dialogue/dialogue_scripting.h"
 #include "shared/features/player/player_entity.h"
 
+#include "core/tick_rpc.h"
+
 #include <core_modules.h>
 #include <networking/network_peer.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/sender.h>
 
 namespace KCDC::Features::Dialogue {
     namespace {
-        /** The peer behind a player network id, or an invalid guid. */
+        /** The peer behind a player network id, or an invalid guid. Takes the player for a moment: call it with nothing held. */
         bool ResolvePeer(std::uint64_t playerId, MafiaNet::PeerGuid &guid) {
-            auto *replication = Framework::CoreModules::GetReplication();
-            if (replication == nullptr) {
+            if (Framework::CoreModules::GetReplication() == nullptr) {
                 return false;
             }
-            auto *player = replication->GetEntity<Shared::Entities::HumanEntity>(playerId);
-            if (player == nullptr) {
+            auto player = KCDC::Core::EntityWorld().Read<Shared::Entities::HumanEntity>(playerId);
+            if (!player) {
                 return false;
             }
             guid = player->ownerGUID;
@@ -33,20 +35,18 @@ namespace KCDC::Features::Dialogue {
         if (_installed) {
             return;
         }
-        auto *net = Framework::CoreModules::GetNetworkPeer();
-        if (net == nullptr) {
+        if (KCDC::Core::GetNetworkServer() == nullptr) {
             return;
         }
         _installed = true;
 
-        net->RegisterRPC<Shared::RPC::DialogueChoice>([](const Shared::RPC::DialogueChoice &choice, MafiaNet::Packet *packet) {
-            auto *replication = Framework::CoreModules::GetReplication();
-            if (packet == nullptr || !choice.IsSane() || replication == nullptr) {
+        KCDC::Core::RegisterTickRPC<Shared::RPC::DialogueChoice>([](const Shared::RPC::DialogueChoice &choice, Framework::Networking::Sender sender) {
+            if (!choice.IsSane() || Framework::CoreModules::GetReplication() == nullptr) {
                 return;
             }
-            const MafiaNet::PeerGuid guid = MafiaNet::ToPeerGuid(packet->guid);
-            auto *player                  = replication->GetViewerAs<Shared::Entities::HumanEntity>(guid);
-            if (player == nullptr) {
+            // Only the player's id is needed, and the id table answers whether it is one: no handle.
+            const std::uint64_t playerId = sender.Avatar();
+            if (playerId == 0 || !KCDC::Core::EntityWorld().Is<Shared::Entities::HumanEntity>(playerId)) {
                 return;
             }
 
@@ -55,7 +55,7 @@ namespace KCDC::Features::Dialogue {
             // Three gates, and each one is a real case rather than defensive
             // noise: a session that ended, a session belonging to someone else,
             // and an answer to a page that has already been replaced.
-            if (session == nullptr || session->playerId != player->GetNetworkID() || session->pageId != choice.pageId) {
+            if (session == nullptr || session->playerId != playerId || session->pageId != choice.pageId) {
                 return;
             }
             if (choice.optionIndex >= session->page.options.size()) {
@@ -66,22 +66,20 @@ namespace KCDC::Features::Dialogue {
                 // `enabled` is a render hint on the wire; the server decides.
                 return;
             }
-            Scripting::Events::DialogueChoice(choice.sessionId, player->GetNetworkID(), option.id);
+            Scripting::Events::DialogueChoice(choice.sessionId, playerId, option.id);
         });
 
-        net->RegisterRPC<Shared::RPC::DialogueClose>([](const Shared::RPC::DialogueClose &message, MafiaNet::Packet *packet) {
-            auto *replication = Framework::CoreModules::GetReplication();
-            if (packet == nullptr || !message.IsSane() || replication == nullptr) {
+        KCDC::Core::RegisterTickRPC<Shared::RPC::DialogueClose>([](const Shared::RPC::DialogueClose &message, Framework::Networking::Sender sender) {
+            if (!message.IsSane() || Framework::CoreModules::GetReplication() == nullptr) {
                 return;
             }
-            const MafiaNet::PeerGuid guid = MafiaNet::ToPeerGuid(packet->guid);
-            auto *player                  = replication->GetViewerAs<Shared::Entities::HumanEntity>(guid);
-            if (player == nullptr) {
+            const std::uint64_t senderId = sender.Avatar();
+            if (senderId == 0 || !KCDC::Core::EntityWorld().Is<Shared::Entities::HumanEntity>(senderId)) {
                 return;
             }
             DialogueService &self = DialogueService::Get();
             Session *session      = self.Find(message.sessionId);
-            if (session == nullptr || session->playerId != player->GetNetworkID()) {
+            if (session == nullptr || session->playerId != senderId) {
                 return;
             }
             const std::uint64_t playerId = session->playerId;

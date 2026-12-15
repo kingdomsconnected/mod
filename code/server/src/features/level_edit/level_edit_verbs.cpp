@@ -10,6 +10,7 @@
 #include <core_modules.h>
 #include <logging/logger.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 #include <utils/string_utils.h>
 
 namespace KCDC::Features::LevelEdit {
@@ -36,59 +37,71 @@ namespace KCDC::Features::LevelEdit {
         }
     } // namespace
 
-    std::vector<Shared::Entities::LevelEditEntity *> LevelEdits::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
-        std::vector<Shared::Entities::LevelEditEntity *> edits;
+    std::vector<std::uint64_t> LevelEdits::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
+        std::vector<std::uint64_t> edits;
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Shared::Entities::LevelEditEntity>([&](Shared::Entities::LevelEditEntity *edit) {
-                if (Shared::Entities::InWorld(edit, virtualWorld)) {
-                    edits.push_back(edit);
+            replication->GetWorld().ForEachRead<Shared::Entities::LevelEditEntity>([&](Framework::Networking::Replication::ConstRef<Shared::Entities::LevelEditEntity> &edit) {
+                if (Shared::Entities::InWorld(&*edit, virtualWorld)) {
+                    edits.push_back(edit.Id());
                 }
             });
         }
         return edits;
     }
 
-    Shared::Entities::LevelEditEntity *LevelEdits::Find(const Shared::Game::LevelEditDefinition &definition, std::uint32_t virtualWorld) {
+    std::uint64_t LevelEdits::Find(const Shared::Game::LevelEditDefinition &definition, std::uint32_t virtualWorld) {
         // Walked in place: a map applies one entry at a time, and a list per entry would copy every edit for each.
-        Shared::Entities::LevelEditEntity *found = nullptr;
+        std::uint64_t found = 0;
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->ForEach<Shared::Entities::LevelEditEntity>([&](Shared::Entities::LevelEditEntity *edit) {
-                if (found == nullptr && edit->GetVirtualWorld() == virtualWorld && SameKey(*edit, definition)) {
-                    found = edit;
+            replication->GetWorld().ForEachRead<Shared::Entities::LevelEditEntity>([&](Framework::Networking::Replication::ConstRef<Shared::Entities::LevelEditEntity> &edit) {
+                if (edit->GetVirtualWorld() == virtualWorld && SameKey(*edit, definition)) {
+                    found = edit.Id();
+                    return Framework::Networking::Replication::Walk::Stop;
                 }
+                return Framework::Networking::Replication::Walk::Continue;
             });
         }
         return found;
     }
 
-    Shared::Entities::LevelEditEntity *LevelEdits::Apply(const Shared::Game::LevelEditDefinition &definition, std::uint32_t virtualWorld, std::string &error) {
+    std::uint64_t LevelEdits::Apply(const Shared::Game::LevelEditDefinition &definition, std::uint32_t virtualWorld, std::string &error) {
         if (!definition.HasKey()) {
             error = definition.kind == Shared::Game::LevelEditKind::Entity ? "an entity edit needs its level guid" : definition.kind == Shared::Game::LevelEditKind::Grass ? "a grass edit needs a finite box with half sizes between 0.01 and 128 metres" : "a brush edit needs its mesh path";
-            return nullptr;
+            return 0;
         }
         if (definition.kind == Shared::Game::LevelEditKind::Grass && (definition.moved || !definition.model.empty())) {
             error = "a grass edit clears its box and nothing else: it cannot be moved or swapped for a mesh";
-            return nullptr;
+            return 0;
         }
         if (definition.name.size() > Shared::Entities::LevelEditEntity::kMaxNameLength) {
             error = "the name is longer than any path the level ships";
-            return nullptr;
+            return 0;
         }
         if (!Shared::Game::IsFinite(definition.at) || (definition.moved && (!Shared::Game::IsFinite(definition.position) || !Shared::Game::IsUsableRotation(definition.rotation) || !Shared::Game::IsFinite(definition.scale)))) {
             error = "a position, rotation or scale is not finite";
-            return nullptr;
+            return 0;
         }
         if (!definition.model.empty() && !IsSwapModel(definition.model, error)) {
-            return nullptr;
+            return 0;
         }
 
-        Shared::Entities::LevelEditEntity *edit = Find(definition, virtualWorld);
-        if (edit == nullptr) {
-            auto *replication = Framework::CoreModules::GetReplication();
-            edit              = replication != nullptr ? replication->CreateEntity<Shared::Entities::LevelEditEntity>() : nullptr;
-            if (edit == nullptr) {
+        auto *replication = Framework::CoreModules::GetReplication();
+        if (replication == nullptr) {
+            error = "the edit could not be created";
+            return 0;
+        }
+        Framework::Networking::Replication::World &world = replication->GetWorld();
+        // Looked up with nothing held; the edit is then taken to write, or made.
+        const std::uint64_t existing = Find(definition, virtualWorld);
+        Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> edit;
+        if (existing != 0) {
+            edit = world.Write<Shared::Entities::LevelEditEntity>(existing);
+        }
+        if (!edit) {
+            edit = world.Create<Shared::Entities::LevelEditEntity>();
+            if (!edit) {
                 error = "the edit could not be created";
-                return nullptr;
+                return 0;
             }
 
             // The key before the entity replicates, so it rides the
@@ -115,13 +128,13 @@ namespace KCDC::Features::LevelEdit {
         edit->movedRotation = definition.moved ? glm::normalize(definition.rotation) : glm::quat(1.0F, 0.0F, 0.0F, 0.0F);
         edit->movedScale    = definition.moved ? ClampScale(definition.scale) : glm::vec3(1.0F);
 
-        Framework::Logging::GetLogger(kLogger)->debug("Level edit {} on {} '{}' at {:.2f}, {:.2f}, {:.2f} in world {}: {}{}", edit->GetNetworkID(), Shared::Game::LevelEditKindToString(definition.kind), definition.name, definition.at.x, definition.at.y, definition.at.z, virtualWorld,
+        Framework::Logging::GetLogger(kLogger)->debug("Level edit {} on {} '{}' at {:.2f}, {:.2f}, {:.2f} in world {}: {}{}", edit.Id(), Shared::Game::LevelEditKindToString(definition.kind), definition.name, definition.at.x, definition.at.y, definition.at.z, virtualWorld,
             definition.hidden ? "out" : "in", definition.moved ? ", moved" : "");
         if (!definition.model.empty()) {
-            Framework::Logging::GetLogger(kLogger)->debug("Level edit {} swaps the object for '{}'", edit->GetNetworkID(), definition.model);
+            Framework::Logging::GetLogger(kLogger)->debug("Level edit {} swaps the object for '{}'", edit.Id(), definition.model);
         }
         LevelEditModule::Get().Note(*edit);
-        return edit;
+        return edit.Id();
     }
 
     bool LevelEdits::IsSwapModel(const std::string &model, std::string &error) {
@@ -188,15 +201,22 @@ namespace KCDC::Features::LevelEdit {
             return;
         }
         LevelEditModule::Get().Forget(*edit);
+        // Destroy is allowed with the edit's own handle held: it goes once the handle is let go.
         if (auto *replication = Framework::CoreModules::GetReplication()) {
-            replication->DestroyEntity(edit);
+            replication->GetWorld().Destroy(edit->GetNetworkID());
         }
     }
 
     std::size_t LevelEdits::RestoreAll(std::optional<MafiaNet::VirtualWorldId> virtualWorld) {
-        const std::vector<Shared::Entities::LevelEditEntity *> doomed = Collect(virtualWorld);
-        for (Shared::Entities::LevelEditEntity *edit : doomed) {
-            Restore(edit);
+        const std::vector<std::uint64_t> doomed = Collect(virtualWorld);
+        if (doomed.empty()) {
+            return 0;
+        }
+        Framework::Networking::Replication::World &world = Framework::CoreModules::GetReplication()->GetWorld();
+        for (const std::uint64_t networkId : doomed) {
+            if (Framework::Networking::Replication::Ref<Shared::Entities::LevelEditEntity> edit = world.Write<Shared::Entities::LevelEditEntity>(networkId)) {
+                Restore(&*edit);
+            }
         }
         return doomed.size();
     }

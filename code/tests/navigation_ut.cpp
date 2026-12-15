@@ -6,6 +6,10 @@
 #include "features/patrol/patrol_validation.h"
 
 #include "shared/features/door/door_entity.h"
+#include "test_world.h"
+
+#include <core_modules.h>
+#include <networking/network_peer.h>
 
 #include <DetourCommon.h>
 #include <DetourNavMesh.h>
@@ -41,6 +45,55 @@ namespace {
     bool Near(float a, float b, float tolerance = 0.05F) {
         return std::fabs(a - b) <= tolerance;
     }
+
+    /**
+     * A server world holding the doors a test hands the navigation service.
+     * The service looks each door up by network id through the replication
+     * manager in CoreModules, so this one stands in for the server's while it
+     * lives.
+     */
+    class DoorWorld final {
+      public:
+        DoorWorld() {
+            _manager = _peer.GetReplicationManager();
+            _manager->Init(&_peer, true);
+            Framework::Networking::Replication::EntityRegistry::Get().Register<KCDC::Shared::Entities::DoorEntity>(KCDC::Shared::Entities::DoorEntity::kTypeName);
+            _previous = Framework::CoreModules::GetReplication();
+            Framework::CoreModules::SetReplication(_manager);
+        }
+
+        ~DoorWorld() {
+            for (KCDC::Shared::Entities::DoorEntity *door : _doors) {
+                KCDC::Tests::TestWorld::Destroy(_manager, door);
+            }
+            Framework::CoreModules::SetReplication(_previous);
+        }
+
+        DoorWorld(const DoorWorld &)            = delete;
+        DoorWorld &operator=(const DoorWorld &) = delete;
+
+        KCDC::Shared::Entities::DoorEntity &Hang() {
+            KCDC::Shared::Entities::DoorEntity *door = KCDC::Tests::TestWorld::Make<KCDC::Shared::Entities::DoorEntity>(_manager);
+            if (door == nullptr) {
+                throw std::runtime_error("a door could not be created in the test world");
+            }
+            _doors.push_back(door);
+            return *door;
+        }
+
+      private:
+        class Peer final: public Framework::Networking::NetworkPeer {
+          public:
+            bool HandlePacket(std::uint8_t, MafiaNet::Packet *) override {
+                return false;
+            }
+        };
+
+        Peer _peer;
+        Framework::Networking::Replication::ReplicationManager *_manager  = nullptr;
+        Framework::Networking::Replication::ReplicationManager *_previous = nullptr;
+        std::vector<KCDC::Shared::Entities::DoorEntity *> _doors;
+    };
 
     class PakFixture final {
       public:
@@ -512,12 +565,14 @@ namespace {
         std::ofstream(fixture.Path("levels/garbage.pak")) << "not a zip";
         Require(!KCDC::Features::Navigation::NavigationService::ReadPak(fixture.Path("levels/garbage.pak").string(), readBase, overlays, error), "a file that is not a zip is refused");
 
-        KCDC::Shared::Entities::DoorEntity door;
-        door.doorGuid = kDoorGuid;
-        bool known    = true;
+        DoorWorld world;
+        KCDC::Shared::Entities::DoorEntity &door = world.Hang();
+        door.doorGuid                            = kDoorGuid;
+        const std::uint64_t doorId               = door.GetNetworkID();
+        bool known                               = true;
         KCDC::Features::Navigation::NavigationService service;
-        service.Install("kutnohorsko", pak.string(), [&door, &known](std::uint64_t guid) -> const KCDC::Shared::Entities::DoorEntity * {
-            return known && guid == door.doorGuid ? &door : nullptr;
+        service.Install("kutnohorsko", pak.string(), [doorId, &known](std::uint64_t guid) -> std::uint64_t {
+            return known && guid == kDoorGuid ? doorId : 0;
         });
         Require(service.IsReady() && service.GetSourcePath() == std::filesystem::canonical(pak).string(), "the service loads the configured pak");
         Require(service.GetMesh().OverlayNames() == std::vector<std::string> {"unchanged", "walled_up"}, "the service lists the pak's overlays");

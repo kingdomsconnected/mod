@@ -132,11 +132,7 @@ int RunWorldResourceSuite(bool emptyConfig) {
         }
 
         const auto lightCount = [] {
-            std::size_t count = 0;
-            Framework::CoreModules::GetReplication()->ForEach<KCDC::Shared::Entities::LightEntity>([&count](auto *) {
-                ++count;
-            });
-            return count;
+            return Framework::CoreModules::GetReplication()->GetWorld().IdsOf<KCDC::Shared::Entities::LightEntity>().size();
         };
         Require(lightCount() == 0, "lights start empty");
         check(R"(

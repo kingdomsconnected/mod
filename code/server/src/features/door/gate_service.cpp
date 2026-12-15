@@ -1,5 +1,7 @@
 #include "gate_service.h"
 
+#include "core/tick_rpc.h"
+
 #include "shared/features/world/world_level_hash.h"
 
 #include <core_modules.h>
@@ -46,19 +48,22 @@ namespace KCDC::Features::Door {
 
     bool GateService::IsLive(const GateRecord &record) {
         auto *replication = Framework::CoreModules::GetReplication();
-        return replication != nullptr && replication->GetEntityByNetworkID(record.networkId) != nullptr;
+        return replication != nullptr && record.networkId != 0 && KCDC::Core::EntityWorld().Exists(record.networkId);
     }
 
-    KCDC::Shared::Entities::GateEntity *GateService::Materialize(const KCDC::Shared::Game::GatePlacement &placement, MafiaNet::VirtualWorldId virtualWorld) {
-        if (auto *existing = Find(placement.guid, virtualWorld)) {
+    std::uint64_t GateService::Materialize(const KCDC::Shared::Game::GatePlacement &placement, MafiaNet::VirtualWorldId virtualWorld) {
+        if (const std::uint64_t existing = Find(placement.guid, virtualWorld); existing != 0) {
             return existing;
         }
 
         auto *replication = Framework::CoreModules::GetReplication();
-        auto *entity      = replication != nullptr ? replication->CreateEntity<KCDC::Shared::Entities::GateEntity>() : nullptr;
-        if (entity == nullptr) {
+        Framework::Networking::Replication::Ref<KCDC::Shared::Entities::GateEntity> entity;
+        if (replication != nullptr) {
+            entity = KCDC::Core::EntityWorld().Create<KCDC::Shared::Entities::GateEntity>();
+        }
+        if (!entity) {
             Framework::Logging::GetLogger(kLogger)->error("Could not create a gate entity for {:016x}; is '{}' registered?", placement.guid, KCDC::Shared::Entities::GateEntity::kTypeName);
-            return nullptr;
+            return 0;
         }
 
         // Open, the entity's own default: an animated gate as the level shows
@@ -79,20 +84,21 @@ namespace KCDC::Features::Door {
         if (_index.contains(key)) {
             Framework::Logging::GetLogger(kLogger)->info("Gate {:016x} in world {} built again: its copy was destroyed, with the resource that asked for it", placement.guid, virtualWorld);
         }
-        _index.insert_or_assign(key, GateRecord {entity, entity->GetNetworkID()});
-        return entity;
+        const std::uint64_t networkId = entity->GetNetworkID();
+        _index.insert_or_assign(key, GateRecord {networkId});
+        return networkId;
     }
 
-    KCDC::Shared::Entities::GateEntity *GateService::Find(std::uint64_t gateGuid, MafiaNet::VirtualWorldId virtualWorld) const {
+    std::uint64_t GateService::Find(std::uint64_t gateGuid, MafiaNet::VirtualWorldId virtualWorld) const {
         GateKey key;
         key.virtualWorld = virtualWorld;
         key.gateGuid     = gateGuid;
         const auto found = _index.find(key);
-        return found != _index.end() && IsLive(found->second) ? found->second.entity : nullptr;
+        return found != _index.end() && IsLive(found->second) ? found->second.networkId : 0;
     }
 
-    KCDC::Shared::Entities::GateEntity *GateService::Resolve(std::uint64_t gateGuid, MafiaNet::VirtualWorldId virtualWorld) {
-        if (auto *gate = Find(gateGuid, virtualWorld)) {
+    std::uint64_t GateService::Resolve(std::uint64_t gateGuid, MafiaNet::VirtualWorldId virtualWorld) {
+        if (const std::uint64_t gate = Find(gateGuid, virtualWorld); gate != 0) {
             return gate;
         }
         for (const KCDC::Shared::Game::GatePlacement *placement : _placements) {
@@ -100,7 +106,7 @@ namespace KCDC::Features::Door {
                 return Materialize(*placement, virtualWorld);
             }
         }
-        return nullptr;
+        return 0;
     }
 
     std::string GateService::Name(const KCDC::Shared::Entities::GateEntity &gate) {
@@ -164,7 +170,7 @@ namespace KCDC::Features::Door {
         return result;
     }
 
-    KCDC::Shared::Entities::GateEntity *GateService::Nearest(const glm::vec3 &position, MafiaNet::VirtualWorldId virtualWorld, float radius) {
+    std::uint64_t GateService::Nearest(const glm::vec3 &position, MafiaNet::VirtualWorldId virtualWorld, float radius) {
         const KCDC::Shared::Game::GatePlacement *nearest = nullptr;
         float nearestDistanceSquared                     = radius * radius;
         for (const KCDC::Shared::Game::GatePlacement *placement : _placements) {
@@ -175,21 +181,21 @@ namespace KCDC::Features::Door {
                 nearest                = placement;
             }
         }
-        return nearest != nullptr ? Materialize(*nearest, virtualWorld) : nullptr;
+        return nearest != nullptr ? Materialize(*nearest, virtualWorld) : 0;
     }
 
     float GateService::Openness(const KCDC::Shared::Entities::GateEntity &gate) {
         return OpennessAt(gate, Now());
     }
 
-    std::vector<KCDC::Shared::Entities::GateEntity *> GateService::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) const {
-        std::vector<KCDC::Shared::Entities::GateEntity *> gates;
+    std::vector<std::uint64_t> GateService::Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld) const {
+        std::vector<std::uint64_t> gates;
         gates.reserve(_index.size());
         for (const auto &entry : _index) {
-            if (entry.second.entity == nullptr || (virtualWorld.has_value() && entry.first.virtualWorld != *virtualWorld) || !IsLive(entry.second)) {
+            if (entry.second.networkId == 0 || (virtualWorld.has_value() && entry.first.virtualWorld != *virtualWorld) || !IsLive(entry.second)) {
                 continue;
             }
-            gates.push_back(entry.second.entity);
+            gates.push_back(entry.second.networkId);
         }
         return gates;
     }
@@ -197,8 +203,11 @@ namespace KCDC::Features::Door {
     void GateService::Update() {
         const std::uint64_t now = Now();
         for (const auto &entry : _index) {
-            KCDC::Shared::Entities::GateEntity *gate = entry.second.entity;
-            if (gate == nullptr || !IsLive(entry.second) || !KCDC::Shared::Entities::IsGateMoving(gate->state)) {
+            if (entry.second.networkId == 0 || !IsLive(entry.second)) {
+                continue;
+            }
+            const Framework::Networking::Replication::Ref<KCDC::Shared::Entities::GateEntity> gate = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::GateEntity>(entry.second.networkId);
+            if (!gate || !KCDC::Shared::Entities::IsGateMoving(gate->state)) {
                 continue;
             }
             if (now >= gate->cycleStartMs && now - gate->cycleStartMs >= gate->CurrentCycleDurationMs()) {

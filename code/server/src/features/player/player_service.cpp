@@ -1,6 +1,7 @@
 #include "features/player/player_service.h"
 
 #include "core/server.h"
+#include "core/tick_rpc.h"
 #include "features/ground_item/ground_item_scripting.h"
 #include "features/ground_item/ground_item_service.h"
 #include "features/ground_item/ground_stock.h"
@@ -9,6 +10,8 @@
 #include "features/player/player_combatant.h"
 #include "features/player/player_roster.h"
 #include "features/player/player_scripting.h"
+#include "shared/features/horse/horse_entity.h"
+#include "shared/features/npc/npc_entity.h"
 #include "shared/features/player/player_death.h"
 #include "shared/features/player/player_ready.h"
 #include "shared/game/animation_catalog.h"
@@ -34,8 +37,8 @@ namespace KCDC::Features::Player {
             nlohmann::json values;
         };
         std::vector<Change> pending;
-        Framework::CoreModules::GetReplication()->ForEach<Shared::Entities::HumanEntity>([&](auto *player) {
-            const auto id = player->GetNetworkID();
+        KCDC::Core::EntityWorld().ForEachRead<Shared::Entities::HumanEntity>([&](Framework::Networking::Replication::ConstRef<Shared::Entities::HumanEntity> &player) {
+            const auto id = KCDC::Core::NetworkIdOf(*player);
             if (!player->soul.valid) {
                 _statSnapshots.erase(id);
                 return;
@@ -63,10 +66,13 @@ namespace KCDC::Features::Player {
                 pending.push_back({id, current.incarnation, std::move(changes)});
             }
         });
-        // Handlers may disconnect players; never emit while iterating replicas.
+        // Handlers may disconnect players; never emit while iterating replicas, nor with a player held.
         for (const auto &change : pending) {
-            const auto *player = Players::Find(change.player);
-            if (player != nullptr && player->soul.valid && player->soul.incarnation == change.incarnation) {
+            bool current = false;
+            if (const auto player = KCDC::Core::EntityWorld().Read<Shared::Entities::HumanEntity>(change.player)) {
+                current = player->soul.valid && player->soul.incarnation == change.incarnation;
+            }
+            if (current) {
                 KCDC::Scripting::PlayerStatsChanged(change.player, change.values);
             }
         }
@@ -105,16 +111,18 @@ namespace KCDC::Features::Player {
          * connected player who is not the victim: a client can blame somebody
          * for its own injuries, but not invent a body or blame itself.
          */
-        std::uint64_t VerifiedAttacker(std::uint64_t claimedNetworkId, KCDC::Shared::Entities::HumanEntity &victim) {
-            if (claimedNetworkId == 0 || claimedNetworkId == victim.GetNetworkID()) {
+        std::uint64_t VerifiedAttacker(std::uint64_t claimedNetworkId, std::uint64_t victimNetworkId) {
+            if (claimedNetworkId == 0 || claimedNetworkId == victimNetworkId) {
                 return 0;
             }
-            return Combatant::Find(claimedNetworkId) ? claimedNetworkId : 0;
+            // Whether the claim names a body needs no handle on it.
+            auto &world = KCDC::Core::EntityWorld();
+            return world.Is<KCDC::Shared::Entities::NpcEntity>(claimedNetworkId) || world.Is<KCDC::Shared::Entities::HumanEntity>(claimedNetworkId) ? claimedNetworkId : 0;
         }
 
-        bool Send(KCDC::Shared::Entities::HumanEntity *player, const KCDC::Shared::RPC::SpawnPlayer &spawn) {
+        bool Send(MafiaNet::PeerGuid owner, const KCDC::Shared::RPC::SpawnPlayer &spawn) {
             auto *net = Framework::CoreModules::GetNetworkPeer();
-            if (player == nullptr || net == nullptr) {
+            if (net == nullptr) {
                 return false;
             }
             // The receiver drops anything failing its own check.
@@ -122,60 +130,69 @@ namespace KCDC::Features::Player {
                 return false;
             }
             KCDC::Shared::RPC::SpawnPlayer payload = spawn;
-            net->SendRPC(payload, MafiaNet::ToGuid(player->ownerGUID), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+            net->SendRPC(payload, MafiaNet::ToGuid(owner), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
             return true;
+        }
+
+        /** The id of the player a connection owns, or 0. Takes no handle. */
+        std::uint64_t ViewerOf(MafiaNet::PeerGuid owner) {
+            return KCDC::Features::Player::Players::Find(Framework::CoreModules::GetReplication()->GetViewerId(owner));
         }
     } // namespace
 
     void PlayerService::Install() {
         auto *net = Framework::CoreModules::GetNetworkPeer();
 
-        net->RegisterRPC<KCDC::Shared::RPC::PlayerDied>([](const KCDC::Shared::RPC::PlayerDied &report, MafiaNet::Packet *packet) {
+        if (net == nullptr) {
+            return;
+        }
+
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::PlayerDied>([](const KCDC::Shared::RPC::PlayerDied &report, Framework::Networking::Sender sender) {
             auto *server = KCDC::Server::Get();
-            if (report.IsSane() && packet != nullptr && server != nullptr) {
-                server->GetPlayers().ReportDeath(report, MafiaNet::ToPeerGuid(packet->guid));
+            if (report.IsSane() && server != nullptr) {
+                server->GetPlayers().ReportDeath(report, sender.Guid());
             }
         });
 
-        net->RegisterRPC<KCDC::Shared::RPC::PlayerDamaged>([](const KCDC::Shared::RPC::PlayerDamaged &report, MafiaNet::Packet *packet) {
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::PlayerDamaged>([](const KCDC::Shared::RPC::PlayerDamaged &report, Framework::Networking::Sender sender) {
             auto *server = KCDC::Server::Get();
-            if (report.IsSane() && packet != nullptr && server != nullptr) {
-                server->GetPlayers().ReportDamage(report, MafiaNet::ToPeerGuid(packet->guid));
+            if (report.IsSane() && server != nullptr) {
+                server->GetPlayers().ReportDamage(report, sender.Guid());
             }
         });
 
-        net->RegisterRPC<KCDC::Shared::RPC::RequestSpawn>([](const KCDC::Shared::RPC::RequestSpawn &request, MafiaNet::Packet *packet) {
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::RequestSpawn>([](const KCDC::Shared::RPC::RequestSpawn &request, Framework::Networking::Sender sender) {
             auto *server = KCDC::Server::Get();
-            if (request.IsSane() && packet != nullptr && server != nullptr) {
-                server->GetPlayers().ResolveSpawn(request, MafiaNet::ToPeerGuid(packet->guid));
+            if (request.IsSane() && server != nullptr) {
+                server->GetPlayers().ResolveSpawn(request, sender.Guid());
             }
         });
 
-        net->RegisterRPC<KCDC::Shared::RPC::PlayerCarry>([](const KCDC::Shared::RPC::PlayerCarry &report, MafiaNet::Packet *packet) {
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::PlayerCarry>([](const KCDC::Shared::RPC::PlayerCarry &report, Framework::Networking::Sender sender) {
             auto *server = KCDC::Server::Get();
-            if (report.IsSane() && packet != nullptr && server != nullptr) {
-                server->GetPlayers().ReportCarry(report, MafiaNet::ToPeerGuid(packet->guid));
+            if (report.IsSane() && server != nullptr) {
+                server->GetPlayers().ReportCarry(report, sender.Guid());
             }
         });
 
-        net->RegisterRPC<KCDC::Shared::RPC::PlayerCarryItem>([](const KCDC::Shared::RPC::PlayerCarryItem &report, MafiaNet::Packet *packet) {
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::PlayerCarryItem>([](const KCDC::Shared::RPC::PlayerCarryItem &report, Framework::Networking::Sender sender) {
             auto *server = KCDC::Server::Get();
-            if (report.IsSane() && packet != nullptr && server != nullptr) {
-                server->GetPlayers().ReportItemCarry(report, MafiaNet::ToPeerGuid(packet->guid));
+            if (report.IsSane() && server != nullptr) {
+                server->GetPlayers().ReportItemCarry(report, sender.Guid());
             }
         });
 
-        net->RegisterRPC<KCDC::Shared::RPC::RequestCarryGroundItem>([](const KCDC::Shared::RPC::RequestCarryGroundItem &request, MafiaNet::Packet *packet) {
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::RequestCarryGroundItem>([](const KCDC::Shared::RPC::RequestCarryGroundItem &request, Framework::Networking::Sender sender) {
             auto *server = KCDC::Server::Get();
-            if (request.IsSane() && packet != nullptr && server != nullptr) {
-                server->GetPlayers().RequestGroundItemCarry(request, MafiaNet::ToPeerGuid(packet->guid));
+            if (request.IsSane() && server != nullptr) {
+                server->GetPlayers().RequestGroundItemCarry(request, sender.Guid());
             }
         });
 
-        net->RegisterRPC<KCDC::Shared::RPC::PlayerReady>([](const KCDC::Shared::RPC::PlayerReady &, MafiaNet::Packet *packet) {
+        KCDC::Core::RegisterTickRPC<KCDC::Shared::RPC::PlayerReady>([](const KCDC::Shared::RPC::PlayerReady &, Framework::Networking::Sender sender) {
             auto *server = KCDC::Server::Get();
-            if (packet != nullptr && server != nullptr) {
-                server->GetPlayers().ReportReady(MafiaNet::ToPeerGuid(packet->guid));
+            if (server != nullptr) {
+                server->GetPlayers().ReportReady(sender.Guid());
             }
         });
     }
@@ -185,50 +202,64 @@ namespace KCDC::Features::Player {
     }
 
     void PlayerService::ReportReady(MafiaNet::PeerGuid owner) {
-        auto *human = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(owner);
-        if (_awaitingReady.erase(owner) == 0 || human == nullptr) {
+        const std::uint64_t humanId = ViewerOf(owner);
+        if (_awaitingReady.erase(owner) == 0 || humanId == 0) {
             Framework::Logging::GetLogger(kLogger)->warn("Ignoring a ready report from peer {}", static_cast<std::uint64_t>(owner));
             return;
         }
-        KCDC::Scripting::Events::PlayerReady(human->GetNetworkID());
+        KCDC::Scripting::Events::PlayerReady(humanId);
     }
 
     void PlayerService::ReportDeath(const KCDC::Shared::RPC::PlayerDied &report, MafiaNet::PeerGuid owner) {
-        auto *human = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(owner);
-        if (human == nullptr || human->GetNetworkID() != report.networkId || human->stateEpoch != report.epoch) {
-            return;
+        const std::uint64_t humanId = ViewerOf(owner);
+        {
+            const auto human = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity>(humanId);
+            if (!human || KCDC::Core::NetworkIdOf(*human) != report.networkId || human->stateEpoch != report.epoch) {
+                return;
+            }
         }
         auto &death = _deaths[owner];
         if (!KCDC::Shared::Game::AcceptsDeathReport(report, death.permission)) {
             return;
         }
-        death.permission     = report;
+        death.permission      = report;
         death.reviveRequested = false;
 
         // Nothing native throws a dead rider. Their own client has already
         // ended the ride from the soul's death edge, so it is not ordered off
         // again; this makes the server's record agree before any handler runs,
-        // so a respawn never drags the horse along with the body.
-        KCDC::Features::Horse::Horses::TakeRiderOff(KCDC::Features::Horse::Horses::RiddenBy(report.networkId), false);
-        KCDC::Scripting::Events::PlayerDied(report.networkId, VerifiedAttacker(report.killerNetworkId, *human), KCDC::Shared::Game::ToDamageReason(report.reason));
+        // so a respawn never drags the horse along with the body. The horse is
+        // looked up with nothing held, then taken.
+        const std::uint64_t horseId = KCDC::Features::Horse::Horses::RiddenBy(report.networkId);
+        if (auto horse = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HorseEntity>(horseId)) {
+            KCDC::Features::Horse::Horses::TakeRiderOff(&*horse, false);
+        }
+        KCDC::Scripting::Events::PlayerDied(report.networkId, VerifiedAttacker(report.killerNetworkId, humanId), KCDC::Shared::Game::ToDamageReason(report.reason));
     }
 
     void PlayerService::ReportDamage(const KCDC::Shared::RPC::PlayerDamaged &report, MafiaNet::PeerGuid owner) {
-        auto *human = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(owner);
-        if (human == nullptr) {
+        const std::uint64_t humanId = ViewerOf(owner);
+        if (humanId == 0) {
             return;
         }
         // Only a limb a script can name; an animal's part never reaches a player.
         const std::uint8_t bodyPart = KCDC::Shared::Game::FindHumanLimb(report.bodyPart) != nullptr ? report.bodyPart : KCDC::Shared::Game::kNoBodyPart;
-        KCDC::Scripting::Events::PlayerDamaged(human->GetNetworkID(), VerifiedAttacker(report.attackerNetworkId, *human), report.amount, bodyPart, KCDC::Shared::Game::ToDamageReason(report.reason));
+        KCDC::Scripting::Events::PlayerDamaged(humanId, VerifiedAttacker(report.attackerNetworkId, humanId), report.amount, bodyPart, KCDC::Shared::Game::ToDamageReason(report.reason));
     }
 
-    bool PlayerService::Revive(KCDC::Shared::Entities::HumanEntity *human) {
-        if (human == nullptr) {
-            return false;
+    bool PlayerService::Revive(std::uint64_t humanNetworkId) {
+        MafiaNet::PeerGuid owner = MafiaNet::UNASSIGNED_PEER_GUID;
+        std::uint8_t epoch       = 0;
+        {
+            const auto human = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity>(humanNetworkId);
+            if (!human) {
+                return false;
+            }
+            owner = human->ownerGUID;
+            epoch = human->stateEpoch;
         }
-        const auto it = _deaths.find(human->ownerGUID);
-        if (it == _deaths.end() || it->second.reviveRequested || it->second.permission.networkId != human->GetNetworkID() || it->second.permission.epoch != human->stateEpoch) {
+        const auto it = _deaths.find(owner);
+        if (it == _deaths.end() || it->second.reviveRequested || it->second.permission.networkId != humanNetworkId || it->second.permission.epoch != epoch) {
             return false;
         }
         it->second.reviveRequested = true;
@@ -236,9 +267,9 @@ namespace KCDC::Features::Player {
         // Nobody carries the living. Every client lets go of this body as it
         // revives it; the carrier's is told as well, so the put-down is the
         // server's rather than a report racing the revival.
-        EndCarry(Players::CarrierOf(human->GetNetworkID()), true);
+        EndCarry(Players::CarrierOf(humanNetworkId), true);
 
-        Framework::CoreModules::GetNetworkPeer()->SendRPC(it->second.permission, MafiaNet::ToGuid(human->ownerGUID), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        Framework::CoreModules::GetNetworkPeer()->SendRPC(it->second.permission, MafiaNet::ToGuid(owner), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
         return true;
     }
 
@@ -267,19 +298,19 @@ namespace KCDC::Features::Player {
         spawn.rotationZ = facing.z;
         spawn.rotationW = facing.w;
         spawn.placed    = true;
-        return Send(player, spawn);
+        return Send(player->ownerGUID, spawn);
     }
 
     void PlayerService::ResolveSpawn(const KCDC::Shared::RPC::RequestSpawn &request, MafiaNet::PeerGuid owner) {
-        auto *human = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(owner);
         // A peer asking about a body that is not the one it owns.
-        if (human == nullptr || human->GetNetworkID() != request.networkId) {
+        if (ViewerOf(owner) != request.networkId || request.networkId == 0) {
             Framework::Logging::GetLogger(kLogger)->warn("Ignoring a spawn request from peer {} for body {}", static_cast<std::uint64_t>(owner), request.networkId);
             return;
         }
 
         // Resource code can throw, and the flag below is what tells Place()
         // an ask is being answered: left standing it would hang every join.
+        // No handle is held while the handlers run.
         {
             struct DispatchScope final {
                 PlayerService &owner;
@@ -296,8 +327,7 @@ namespace KCDC::Features::Player {
         }
 
         // A handler may have kicked the player it was asked about.
-        human = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(owner);
-        if (human == nullptr || human->GetNetworkID() != request.networkId) {
+        if (ViewerOf(owner) != request.networkId) {
             Framework::Logging::GetLogger(kLogger)->debug("Body {} was gone by the time its spawn was decided", request.networkId);
             return;
         }
@@ -314,7 +344,8 @@ namespace KCDC::Features::Player {
             spawn.placed    = true;
         }
 
-        if (!Send(human, spawn)) {
+        // The viewer of `owner` is owned by `owner`: no need to take the body to address it.
+        if (!Send(owner, spawn)) {
             Framework::Logging::GetLogger(kLogger)->warn("Could not answer the spawn request from body {}", request.networkId);
             return;
         }
@@ -328,26 +359,32 @@ namespace KCDC::Features::Player {
     }
 
     void PlayerService::ReportCarry(const KCDC::Shared::RPC::PlayerCarry &report, MafiaNet::PeerGuid owner) {
-        auto *carrier = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(owner);
-        if (carrier == nullptr) {
-            return;
+        const std::uint64_t carrierId = ViewerOf(owner);
+        std::uint64_t recorded        = 0;
+        {
+            const auto carrier = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity>(carrierId);
+            if (!carrier) {
+                return;
+            }
+            recorded = carrier->carriedNetworkId;
         }
 
         if (!report.carrying) {
             // Only the body on record: a put-down for a carry the server
             // already ended, or never accepted, is the tail of that one.
-            if (carrier->carriedNetworkId == report.carriedNetworkId) {
-                EndCarry(carrier, false);
+            if (recorded == report.carriedNetworkId) {
+                EndCarry(carrierId, false);
             }
             return;
         }
 
         // A grab while the record still holds another body: that put-down was
         // lost or is still in flight, and a shoulder holds one body.
-        if (carrier->carriedNetworkId != 0 && carrier->carriedNetworkId != report.carriedNetworkId) {
-            EndCarry(carrier, false);
+        if (recorded != 0 && recorded != report.carriedNetworkId) {
+            EndCarry(carrierId, false);
+            recorded = 0;
         }
-        if (carrier->carriedNetworkId == report.carriedNetworkId) {
+        if (recorded == report.carriedNetworkId) {
             return;
         }
 
@@ -355,103 +392,147 @@ namespace KCDC::Features::Player {
         // is the same answer: tell that client to put it down again. The grab
         // prompt is the game's own and gated there on the body being down;
         // what is checked here is what one client cannot know about the rest.
-        auto *carried       = Players::Find(report.carriedNetworkId);
-        auto *otherCarrier  = carried != nullptr ? Players::CarrierOf(carried->GetNetworkID()) : nullptr;
-        const char *refusal = nullptr;
-        if (carried == nullptr || carried == carrier) {
+        // Who else carries them walks every player, so it is asked first, with nothing held.
+        const std::uint64_t carriedId      = Players::Find(report.carriedNetworkId);
+        const std::uint64_t otherCarrierId = carriedId != 0 ? Players::CarrierOf(carriedId) : 0;
+        const char *refusal                = nullptr;
+        if (carriedId == 0 || carriedId == carrierId) {
             refusal = "there is no such player";
         }
-        else if (otherCarrier != nullptr) {
+        else if (otherCarrierId != 0) {
             refusal = "somebody else is carrying them";
         }
-        else if (carried->carriedNetworkId != 0) {
-            refusal = "they are carrying somebody";
+        else {
+            const auto [carrier, carried] = KCDC::Core::EntityWorld().Read<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::HumanEntity>(carrierId, carriedId);
+            if (!carrier || !carried) {
+                refusal = "there is no such player";
+            }
+            else if (carried->carriedNetworkId != 0) {
+                refusal = "they are carrying somebody";
+            }
+            else if (!MafiaNet::VirtualWorldsCanSee(carried->GetVirtualWorld(), carrier->GetVirtualWorld()) || glm::distance(carried->position, carrier->position) > kMaxCarryDistance) {
+                refusal = "they are not within reach";
+            }
         }
-        else if (!MafiaNet::VirtualWorldsCanSee(carried->GetVirtualWorld(), carrier->GetVirtualWorld()) || glm::distance(carried->position, carrier->position) > kMaxCarryDistance) {
-            refusal = "they are not within reach";
-        }
-        else if (!KCDC::Scripting::Events::PlayerCarrying(carrier->GetNetworkID(), carried->GetNetworkID())) {
+        // The veto is synchronous: asked with both bodies let go.
+        if (refusal == nullptr && !KCDC::Scripting::Events::PlayerCarrying(carrierId, carriedId)) {
             refusal = "a playerCarrying handler refused it";
         }
 
         if (refusal != nullptr) {
-            Framework::Logging::GetLogger(kLogger)->info("Player '{}' may not carry {}: {}", carrier->nickname, report.carriedNetworkId, refusal);
-            Players::PutDown(carrier, true);
+            if (auto carrier = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity>(carrierId)) {
+                Framework::Logging::GetLogger(kLogger)->info("Player '{}' may not carry {}: {}", carrier->nickname, report.carriedNetworkId, refusal);
+                Players::PutDown(&*carrier, true);
+            }
             return;
         }
 
-        carrier->carriedNetworkId = carried->GetNetworkID();
-        Framework::Logging::GetLogger(kLogger)->info("Player '{}' picked up '{}'", carrier->nickname, carried->nickname);
-        KCDC::Scripting::Events::PlayerCarried(carrier->GetNetworkID(), carried->GetNetworkID());
+        {
+            auto [carrier, carried] = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::HumanEntity>(carrierId, carriedId);
+            if (!carrier || !carried) {
+                return;
+            }
+            carrier->carriedNetworkId = carriedId;
+            Framework::Logging::GetLogger(kLogger)->info("Player '{}' picked up '{}'", carrier->nickname, carried->nickname);
+        }
+        KCDC::Scripting::Events::PlayerCarried(carrierId, carriedId);
     }
 
-    void PlayerService::EndCarry(KCDC::Shared::Entities::HumanEntity *carrier, bool orderClient) {
-        if (carrier == nullptr || carrier->carriedNetworkId == 0) {
-            return;
+    void PlayerService::EndCarry(std::uint64_t carrierNetworkId, bool orderClient) {
+        std::uint64_t carriedNetworkId = 0;
+        {
+            auto carrier = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity>(carrierNetworkId);
+            if (!carrier || carrier->carriedNetworkId == 0) {
+                return;
+            }
+            if (orderClient) {
+                Players::PutDown(&*carrier, true);
+            }
+            carriedNetworkId = std::exchange(carrier->carriedNetworkId, 0);
+            Framework::Logging::GetLogger(kLogger)->info("Player '{}' put down {}", carrier->nickname, carriedNetworkId);
         }
-        if (orderClient) {
-            Players::PutDown(carrier, true);
-        }
-        const std::uint64_t carriedNetworkId = std::exchange(carrier->carriedNetworkId, 0);
-        Framework::Logging::GetLogger(kLogger)->info("Player '{}' put down {}", carrier->nickname, carriedNetworkId);
-        KCDC::Scripting::Events::PlayerPutDown(carrier->GetNetworkID(), carriedNetworkId);
+        KCDC::Scripting::Events::PlayerPutDown(carrierNetworkId, carriedNetworkId);
     }
 
-    KCDC::Shared::Game::ItemCarryState PlayerService::CarryStateOf(KCDC::Shared::Entities::HumanEntity &player) {
+    KCDC::Shared::Game::ItemCarryState PlayerService::CarryStateOf(const KCDC::Shared::Entities::HumanEntity &player, bool mounted) {
         KCDC::Shared::Game::ItemCarryState state;
         state.canAct       = player.soul.CanAct();
-        state.mounted      = KCDC::Features::Horse::Horses::RiddenBy(player.GetNetworkID()) != nullptr;
+        state.mounted      = mounted;
         state.carryingBody = player.carriedNetworkId != 0;
         state.carryingItem = player.carriedItemClass.IsValid();
         return state;
     }
 
-    bool PlayerService::OrderItemCarry(KCDC::Shared::Entities::HumanEntity *player, const KCDC::Shared::RPC::ItemClassId &itemClass, KCDC::Shared::Entities::GroundItemEntity *groundItem) {
-        if (player == nullptr || !itemClass.IsValid() || KCDC::Shared::Game::ItemCarryRefusal(CarryStateOf(*player)) != nullptr) {
+    bool PlayerService::OrderItemCarry(std::uint64_t playerNetworkId, const KCDC::Shared::RPC::ItemClassId &itemClass, std::uint64_t groundItemNetworkId) {
+        if (playerNetworkId == 0 || !itemClass.IsValid()) {
             return false;
         }
 
-        auto &groundItems                 = KCDC::Server::Get()->GetGroundItems();
-        const std::uint64_t groundItemNetworkId = groundItem != nullptr ? groundItem->GetNetworkID() : 0;
-        if (groundItem != nullptr && (groundItems.CarryRefusal(*groundItem, *player) != nullptr || !groundItems.ClaimForCarry(groundItemNetworkId, player->GetNetworkID()))) {
-            return false;
-        }
-
-        if (!Players::CarryItem(player, itemClass, groundItemNetworkId)) {
-            if (groundItemNetworkId != 0) {
-                groundItems.ReleaseCarryClaim(groundItemNetworkId);
+        // Whether they ride walks the horses: asked before anything is held.
+        const bool mounted = KCDC::Features::Horse::Horses::RiddenBy(playerNetworkId) != 0;
+        auto &groundItems  = KCDC::Server::Get()->GetGroundItems();
+        if (groundItemNetworkId != 0) {
+            auto [player, groundItem] = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::GroundItemEntity>(playerNetworkId, groundItemNetworkId);
+            if (!player || !groundItem || KCDC::Shared::Game::ItemCarryRefusal(CarryStateOf(*player, mounted)) != nullptr) {
+                return false;
             }
-            return false;
+            if (groundItems.CarryRefusal(*groundItem, *player) != nullptr || !groundItems.ClaimForCarry(groundItemNetworkId, playerNetworkId)) {
+                return false;
+            }
+            if (!Players::CarryItem(&*player, itemClass, groundItemNetworkId)) {
+                groundItems.ReleaseCarryClaim(groundItemNetworkId);
+                return false;
+            }
+        }
+        else {
+            auto player = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity>(playerNetworkId);
+            if (!player || KCDC::Shared::Game::ItemCarryRefusal(CarryStateOf(*player, mounted)) != nullptr) {
+                return false;
+            }
+            if (!Players::CarryItem(&*player, itemClass, 0)) {
+                return false;
+            }
         }
 
         const MafiaNet::Time now = MafiaNet::GetTime();
         std::erase_if(_itemCarryOrders, [now](const auto &order) { return order.second.expiresAt <= now; });
-        _itemCarryOrders[player->GetNetworkID()] = ItemCarryOrder {itemClass, groundItemNetworkId, static_cast<std::uint64_t>(now + kItemCarryOrderTimeoutMs)};
+        _itemCarryOrders[playerNetworkId] = ItemCarryOrder {itemClass, groundItemNetworkId, static_cast<std::uint64_t>(now + kItemCarryOrderTimeoutMs)};
         return true;
     }
 
     void PlayerService::RequestGroundItemCarry(const KCDC::Shared::RPC::RequestCarryGroundItem &request, MafiaNet::PeerGuid owner) {
-        auto *replication = Framework::CoreModules::GetReplication();
-        auto *player      = replication->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(owner);
-        auto *groundItem  = replication->GetEntity<KCDC::Shared::Entities::GroundItemEntity>(request.groundItemNetworkId);
-        if (player == nullptr || groundItem == nullptr || !groundItem->carryable) {
+        const std::uint64_t playerId = ViewerOf(owner);
+        if (playerId == 0) {
             return;
         }
+        const bool mounted = KCDC::Features::Horse::Horses::RiddenBy(playerId) != 0;
 
         // What the server would refuse anyway is refused before the gamemode
         // is asked, so a handler only ever weighs a carry that can happen.
-        const char *refusal = KCDC::Shared::Game::ItemCarryRefusal(CarryStateOf(*player));
-        if (refusal == nullptr) {
-            refusal = KCDC::Server::Get()->GetGroundItems().CarryRefusal(*groundItem, *player);
+        const char *refusal = nullptr;
+        KCDC::Shared::RPC::ItemClassId itemClass;
+        std::string nickname;
+        {
+            auto [player, groundItem] = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::GroundItemEntity>(playerId, request.groundItemNetworkId);
+            if (!player || !groundItem || !groundItem->carryable) {
+                return;
+            }
+            refusal = KCDC::Shared::Game::ItemCarryRefusal(CarryStateOf(*player, mounted));
+            if (refusal == nullptr) {
+                refusal = KCDC::Server::Get()->GetGroundItems().CarryRefusal(*groundItem, *player);
+            }
+            itemClass = groundItem->item.itemClass;
+            nickname  = player->nickname;
         }
-        if (refusal == nullptr && !KCDC::Scripting::Events::PlayerCarryingItem(player->GetNetworkID(), groundItem->item.itemClass, groundItem->GetNetworkID())) {
+        // The veto is synchronous: asked with both let go.
+        if (refusal == nullptr && !KCDC::Scripting::Events::PlayerCarryingItem(playerId, itemClass, request.groundItemNetworkId)) {
             refusal = "a playerCarryingItem handler refused it";
         }
         if (refusal != nullptr) {
-            Framework::Logging::GetLogger(kLogger)->info("Player '{}' may not carry ground item {}: {}", player->nickname, groundItem->GetNetworkID(), refusal);
+            Framework::Logging::GetLogger(kLogger)->info("Player '{}' may not carry ground item {}: {}", nickname, request.groundItemNetworkId, refusal);
             return;
         }
-        OrderItemCarry(player, groundItem->item.itemClass, groundItem);
+        OrderItemCarry(playerId, itemClass, request.groundItemNetworkId);
     }
 
     void PlayerService::RefuseItemCarry(KCDC::Shared::Entities::HumanEntity *carrier, std::uint64_t groundItemNetworkId) {
@@ -462,107 +543,137 @@ namespace KCDC::Features::Player {
     }
 
     void PlayerService::ReportItemCarry(const KCDC::Shared::RPC::PlayerCarryItem &report, MafiaNet::PeerGuid owner) {
-        auto *carrier = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(owner);
-        if (carrier == nullptr) {
-            return;
+        const std::uint64_t carrierId = ViewerOf(owner);
+        KCDC::Shared::RPC::ItemClassId held;
+        {
+            auto carrier = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity>(carrierId);
+            if (!carrier) {
+                return;
+            }
+            held = carrier->carriedItemClass;
+
+            // The put-down clip started; the item leaves the arms when it ends.
+            if (report.carrying && report.puttingDown) {
+                if (held == report.itemClass) {
+                    carrier->carriedItemPuttingDown = true;
+                }
+                return;
+            }
         }
 
         if (!report.carrying) {
             // Only the item on record: a put-down for a carry the server
             // already ended, or never accepted, is the tail of that one.
-            if (carrier->carriedItemClass == report.itemClass) {
-                EndItemCarry(carrier, report.dropped, &report);
-            }
-            return;
-        }
-
-        // The put-down clip started; the item leaves the arms when it ends.
-        if (report.puttingDown) {
-            if (carrier->carriedItemClass == report.itemClass) {
-                carrier->carriedItemPuttingDown = true;
+            if (held == report.itemClass) {
+                EndItemCarry(carrierId, report.dropped, &report);
             }
             return;
         }
 
         // A pick-up while the record still holds another item: that put-down
         // was lost or is still in flight, and a pair of arms holds one item.
-        if (carrier->carriedItemClass.IsValid() && carrier->carriedItemClass != report.itemClass) {
-            EndItemCarry(carrier, true, nullptr);
+        if (held.IsValid() && held != report.itemClass) {
+            EndItemCarry(carrierId, true, nullptr);
+            held = KCDC::Shared::RPC::ItemClassId {};
         }
-        if (carrier->carriedItemClass == report.itemClass) {
+        if (held == report.itemClass) {
             return;
         }
 
         // The order this carry answers, if the server gave one.
-        const auto order   = _itemCarryOrders.find(carrier->GetNetworkID());
+        const auto order   = _itemCarryOrders.find(carrierId);
         const bool ordered = order != _itemCarryOrders.end() && order->second.expiresAt > MafiaNet::GetTime() && order->second.itemClass == report.itemClass && order->second.groundItemNetworkId == report.groundItemNetworkId;
         if (order != _itemCarryOrders.end()) {
             _itemCarryOrders.erase(order);
         }
 
         auto &groundItems = KCDC::Server::Get()->GetGroundItems();
-        auto *groundItem  = report.groundItemNetworkId != 0 ? Framework::CoreModules::GetReplication()->GetEntity<KCDC::Shared::Entities::GroundItemEntity>(report.groundItemNetworkId) : nullptr;
 
         KCDC::Shared::Game::ItemCarryReport judged;
         judged.classKnown          = KCDC::Shared::Game::FindItemClass(report.itemClass) != nullptr;
         judged.walkBodies          = KCDC::Shared::Game::CarryWalkBodies(report.itemClass);
         judged.ordered             = ordered;
         judged.groundItemNetworkId = report.groundItemNetworkId;
-        judged.groundClaimed       = groundItem != nullptr && groundItems.HoldsCarryClaim(report.groundItemNetworkId, carrier->GetNetworkID());
-        judged.groundClaimable     = groundItem != nullptr && groundItem->item.itemClass == report.itemClass && groundItems.CarryRefusal(*groundItem, *carrier) == nullptr;
-        const char *refusal        = nullptr;
+        bool groundFound           = false;
+        if (report.groundItemNetworkId != 0) {
+            auto [carrier, groundItem] = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity, KCDC::Shared::Entities::GroundItemEntity>(carrierId, report.groundItemNetworkId);
+            if (!carrier) {
+                return;
+            }
+            groundFound            = static_cast<bool>(groundItem);
+            judged.groundClaimed   = groundFound && groundItems.HoldsCarryClaim(report.groundItemNetworkId, carrierId);
+            judged.groundClaimable = groundFound && groundItem->item.itemClass == report.itemClass && groundItems.CarryRefusal(*groundItem, *carrier) == nullptr;
+        }
+        const char *refusal                          = nullptr;
         KCDC::Shared::Game::ItemCarryVerdict verdict = KCDC::Shared::Game::JudgeItemCarryReport(judged, refusal);
-        if (verdict == KCDC::Shared::Game::ItemCarryVerdict::AskGamemode && !KCDC::Scripting::Events::PlayerCarryingItem(carrier->GetNetworkID(), report.itemClass, groundItem != nullptr ? groundItem->GetNetworkID() : 0)) {
+        // The veto is synchronous: asked with nothing held.
+        if (verdict == KCDC::Shared::Game::ItemCarryVerdict::AskGamemode && !KCDC::Scripting::Events::PlayerCarryingItem(carrierId, report.itemClass, groundFound ? report.groundItemNetworkId : 0)) {
             verdict = KCDC::Shared::Game::ItemCarryVerdict::Refuse;
             refusal = "a playerCarryingItem handler refused it";
         }
         if (verdict == KCDC::Shared::Game::ItemCarryVerdict::Refuse) {
-            Framework::Logging::GetLogger(kLogger)->info("Player '{}' may not carry item {:016x}{:016x}: {}", carrier->nickname, report.itemClass.low, report.itemClass.high, refusal);
-            RefuseItemCarry(carrier, judged.groundClaimed ? report.groundItemNetworkId : 0);
+            if (auto carrier = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity>(carrierId)) {
+                Framework::Logging::GetLogger(kLogger)->info("Player '{}' may not carry item {:016x}{:016x}: {}", carrier->nickname, report.itemClass.low, report.itemClass.high, refusal);
+                RefuseItemCarry(&*carrier, judged.groundClaimed ? report.groundItemNetworkId : 0);
+            }
             return;
         }
 
-        carrier->carriedItemClass           = report.itemClass;
-        carrier->carriedGroundItemNetworkId = report.groundItemNetworkId;
-        carrier->carriedItemPuttingDown     = false;
-        Framework::Logging::GetLogger(kLogger)->info("Player '{}' carries item {:016x}{:016x}", carrier->nickname, report.itemClass.low, report.itemClass.high);
-        if (groundItem != nullptr) {
+        {
+            auto carrier = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity>(carrierId);
+            if (!carrier) {
+                return;
+            }
+            carrier->carriedItemClass           = report.itemClass;
+            carrier->carriedGroundItemNetworkId = report.groundItemNetworkId;
+            carrier->carriedItemPuttingDown     = false;
+            Framework::Logging::GetLogger(kLogger)->info("Player '{}' carries item {:016x}{:016x}", carrier->nickname, report.itemClass.low, report.itemClass.high);
+        }
+        if (groundFound) {
             // Raised while the stack can still be read, as an inventory pickup
             // is; it leaves the ground once every client has taken it up.
-            KCDC::Scripting::Events::GroundItemPickedUp(groundItem->GetNetworkID(), carrier->GetNetworkID());
-            groundItems.RetireCarried(groundItem->GetNetworkID());
+            KCDC::Scripting::Events::GroundItemPickedUp(report.groundItemNetworkId, carrierId);
+            groundItems.RetireCarried(report.groundItemNetworkId);
         }
-        KCDC::Scripting::Events::PlayerCarriedItem(carrier->GetNetworkID(), report.itemClass, report.groundItemNetworkId);
+        KCDC::Scripting::Events::PlayerCarriedItem(carrierId, report.itemClass, report.groundItemNetworkId);
     }
 
-    void PlayerService::EndItemCarry(KCDC::Shared::Entities::HumanEntity *carrier, bool dropped, const KCDC::Shared::RPC::PlayerCarryItem *report) {
-        if (carrier == nullptr || !carrier->carriedItemClass.IsValid()) {
-            return;
+    void PlayerService::EndItemCarry(std::uint64_t carrierNetworkId, bool dropped, const KCDC::Shared::RPC::PlayerCarryItem *report) {
+        KCDC::Shared::RPC::ItemClassId itemClass;
+        std::string nickname;
+        {
+            auto carrier = KCDC::Core::EntityWorld().Write<KCDC::Shared::Entities::HumanEntity>(carrierNetworkId);
+            if (!carrier || !carrier->carriedItemClass.IsValid()) {
+                return;
+            }
+            itemClass                           = std::exchange(carrier->carriedItemClass, KCDC::Shared::RPC::ItemClassId {});
+            carrier->carriedGroundItemNetworkId = 0;
+            carrier->carriedItemPuttingDown     = false;
+            nickname                            = carrier->nickname;
         }
-        const KCDC::Shared::RPC::ItemClassId itemClass = std::exchange(carrier->carriedItemClass, KCDC::Shared::RPC::ItemClassId {});
-        carrier->carriedGroundItemNetworkId            = 0;
-        carrier->carriedItemPuttingDown                = false;
 
         // What went to the ground stays there, as a prop anybody can take up
         // again; one a pile took in is the pile's. It starts where the
-        // carrier's game let it go, when that was reported.
-        const bool poseKnown                           = report != nullptr && report->dropPoseKnown;
-        KCDC::Shared::Entities::GroundItemEntity *prop = dropped ? KCDC::Server::Get()->GetGroundItems().PutDownCarried(*carrier, itemClass, poseKnown ? &report->dropPosition : nullptr, poseKnown ? &report->dropRotation : nullptr) : nullptr;
-        Framework::Logging::GetLogger(kLogger)->info("Player '{}' put down item {:016x}{:016x}{}", carrier->nickname, itemClass.low, itemClass.high, prop != nullptr ? fmt::format(" as ground item {}", prop->GetNetworkID()) : std::string());
-        KCDC::Scripting::Events::PlayerPutDownItem(carrier->GetNetworkID(), itemClass, prop != nullptr ? prop->GetNetworkID() : 0);
+        // carrier's game let it go, when that was reported. It creates the
+        // stack, so the carrier is let go first.
+        const bool poseKnown       = report != nullptr && report->dropPoseKnown;
+        const std::uint64_t propId = dropped ? KCDC::Server::Get()->GetGroundItems().PutDownCarried(carrierNetworkId, itemClass, poseKnown ? &report->dropPosition : nullptr, poseKnown ? &report->dropRotation : nullptr) : 0;
+        Framework::Logging::GetLogger(kLogger)->info("Player '{}' put down item {:016x}{:016x}{}", nickname, itemClass.low, itemClass.high, propId != 0 ? fmt::format(" as ground item {}", propId) : std::string());
+        KCDC::Scripting::Events::PlayerPutDownItem(carrierNetworkId, itemClass, propId);
     }
 
     void PlayerService::OnPlayerDisconnect(MafiaNet::PeerGuid owner) {
         // A carry ends with either of its bodies. Whoever stays is told
         // nothing: their game lets go of the body as its puppet is destroyed.
-        if (auto *leaving = Framework::CoreModules::GetReplication()->GetViewerAs<KCDC::Shared::Entities::HumanEntity>(owner)) {
-            _statSnapshots.erase(leaving->GetNetworkID());
-            EndCarry(Players::CarrierOf(leaving->GetNetworkID()), false);
-            EndCarry(leaving, false);
+        // Called with no handle held; each step takes what it needs.
+        if (const std::uint64_t leavingId = ViewerOf(owner); leavingId != 0) {
+            _statSnapshots.erase(leavingId);
+            EndCarry(Players::CarrierOf(leavingId), false);
+            EndCarry(leavingId, false);
             // Their arms go with them; what they carried is left where they
             // stood, for somebody else to take up.
-            EndItemCarry(leaving, true, nullptr);
-            _itemCarryOrders.erase(leaving->GetNetworkID());
+            EndItemCarry(leavingId, true, nullptr);
+            _itemCarryOrders.erase(leavingId);
         }
 
         _deaths.erase(owner);

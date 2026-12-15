@@ -2,6 +2,7 @@
 
 #include "npc_inventory.h"
 #include "shared/features/npc/npc_entity.h"
+#include "shared/features/player/player_entity.h"
 #include "shared/game/animal_loot.h"
 
 #include <mafianet/types.h>
@@ -49,7 +50,8 @@ namespace KCDC::Features::Npc {
         };
         void Receive(MafiaNet::PeerGuid peer, const KCDC::Shared::RPC::NpcInventoryRequest &message);
         void Process(const Incoming &incoming);
-        static bool CanAccess(std::uint64_t player, const KCDC::Shared::Entities::NpcEntity &npc);
+        /** Whether `player`, whose avatar is `human`, may open this NPC's stock. Both are held by the caller. */
+        static bool CanAccess(std::uint64_t player, const KCDC::Shared::Entities::HumanEntity &human, const KCDC::Shared::Entities::NpcEntity &npc);
         void Publish(KCDC::Shared::Entities::NpcEntity &npc, Record &record);
         std::unordered_map<std::uint64_t, std::unique_ptr<Record>> _records;
         std::mutex _incomingMutex;

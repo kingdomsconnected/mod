@@ -75,6 +75,14 @@ namespace KCDC::Features::Npc {
      * 2. **Every intent change bumps `intentRevision`.** A simulator reports
      *    progress against the revision it was given, so an unbumped change
      *    would be answered by a report about the order before it.
+     *
+     * Threading: every verb runs on the tick thread or the script thread.
+     * A verb that takes `NpcEntity *` is handed the NPC by a caller holding
+     * its world handle (`&*handle`), so it asks the world for nothing:
+     * events it raises are put off until this thread holds no handle. The
+     * verbs that must reach a second entity -- `Attack`, `Flee`,
+     * `PinSimulator` -- take the NPC's network id instead, and are called
+     * with no handle held.
      */
     class Npcs final {
       public:
@@ -86,13 +94,16 @@ namespace KCDC::Features::Npc {
 
         // --- Lifecycle --------------------------------------------------------
 
-        /** Spawns one and replicates it. Null when the parameters name nothing usable. */
-        static Shared::Entities::NpcEntity *Spawn(const SpawnParams &params);
+        /** Spawns one and replicates it; its network id, or 0 when the parameters name nothing usable. Call with no handle held. */
+        static std::uint64_t Spawn(const SpawnParams &params);
 
-        /** Takes over a body the level already placed, addressed by its `EntityGuid`. */
-        static Shared::Entities::NpcEntity *Adopt(std::uint64_t levelGuid, const SpawnParams &params);
+        /** Takes over a body the level already placed, addressed by its `EntityGuid`; its network id, or 0. Call with no handle held. */
+        static std::uint64_t Adopt(std::uint64_t levelGuid, const SpawnParams &params);
 
-        /** Despawns it everywhere, raising `npcDestroy` while it can still be read. */
+        /**
+         * Despawns it everywhere, raising `npcDestroy` while it can still be
+         * read. Put off, as a whole, until this thread holds no handle.
+         */
         static void Destroy(Shared::Entities::NpcEntity *npc);
 
         // --- Identity ---------------------------------------------------------
@@ -164,12 +175,12 @@ namespace KCDC::Features::Npc {
 
         static void Hold(Shared::Entities::NpcEntity *npc);
         static bool MoveTo(Shared::Entities::NpcEntity *npc, const glm::vec3 &point, Shared::Game::NpcSpeed speed, float arriveRadius, Pathfinding pathfinding = Pathfinding::Auto);
-        /** Pursues a live player or NPC; another order stops the attack. */
-        static bool Attack(Shared::Entities::NpcEntity *npc, std::uint64_t targetNetworkId, bool bow = false);
+        /** Pursues a live player or NPC; another order stops the attack. Takes ids and the handles itself: call with no handle held. */
+        static bool Attack(std::uint64_t npcNetworkId, std::uint64_t targetNetworkId, bool bow = false);
 
         static void Follow(Shared::Entities::NpcEntity *npc, std::uint64_t targetNetworkId, Shared::Game::NpcSpeed speed, float distance);
-        /** Runs from `from`, or from the entity `threatNetworkId` names when it is not 0; false when that entity is not there or is `npc` itself. */
-        static bool Flee(Shared::Entities::NpcEntity *npc, const glm::vec3 &from, std::uint64_t threatNetworkId, Shared::Game::NpcSpeed speed, float distance);
+        /** Runs from `from`, or from the entity `threatNetworkId` names when it is not 0; false when that entity is not there or is the NPC itself. Call with no handle held. */
+        static bool Flee(std::uint64_t npcNetworkId, const glm::vec3 &from, std::uint64_t threatNetworkId, Shared::Game::NpcSpeed speed, float distance);
         static void LookAt(Shared::Entities::NpcEntity *npc, std::uint64_t targetNetworkId, const glm::vec3 &point);
 
         /**
@@ -196,8 +207,8 @@ namespace KCDC::Features::Npc {
 
         // --- Simulation -------------------------------------------------------
 
-        /** Pins the simulator to one player's client, or unpins with 0. */
-        static void PinSimulator(Shared::Entities::NpcEntity *npc, std::uint64_t playerNetworkId);
+        /** Pins the simulator to one player's client, or unpins with 0. Call with no handle held. */
+        static void PinSimulator(std::uint64_t npcNetworkId, std::uint64_t playerNetworkId);
 
         /** How many NPCs one client may simulate at once. See `kDefaultSimulationBudget`. */
         static void SetSimulationBudget(std::uint32_t perClient);
@@ -215,8 +226,10 @@ namespace KCDC::Features::Npc {
 
         // --- Lookup -----------------------------------------------------------
 
-        static Shared::Entities::NpcEntity *Find(std::uint64_t networkId);
-        static std::vector<Shared::Entities::NpcEntity *> Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld);
+        /** `networkId` when it names a live NPC, otherwise 0. Takes no lock. */
+        static std::uint64_t Find(std::uint64_t networkId);
+        /** The network ids of every NPC in `virtualWorld`, or in every world. Call with no handle held. */
+        static std::vector<std::uint64_t> Collect(std::optional<MafiaNet::VirtualWorldId> virtualWorld);
         static std::size_t DestroyAll(std::optional<MafiaNet::VirtualWorldId> virtualWorld);
     };
 } // namespace KCDC::Features::Npc

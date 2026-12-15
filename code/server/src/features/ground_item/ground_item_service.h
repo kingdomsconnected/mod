@@ -5,6 +5,7 @@
 #include "shared/features/ground_item/ground_item_entity.h"
 
 #include <mafianet/types.h>
+#include <networking/sender.h>
 
 #include <cstdint>
 #include <unordered_map>
@@ -44,8 +45,8 @@ namespace KCDC::Features::GroundItem {
 
         /** Whether `source` may put one more stack down, and every receiver could build it. */
         bool CanPlaceFor(std::uint64_t source, Shared::RPC::InventoryItem item) const;
-        /** Lays down a resting stack a player's own action left, counted against their stacks on the ground. */
-        Shared::Entities::GroundItemEntity *PlaceFor(std::uint64_t source, Shared::RPC::InventoryItem item, const glm::vec3 &position, const glm::quat &rotation, std::uint32_t virtualWorld, std::uint64_t recoveredItemWuid);
+        /** Lays down a resting stack a player's own action left, counted against their stacks on the ground. Its network id, or 0. Call with no entity handle held. */
+        std::uint64_t PlaceFor(std::uint64_t source, Shared::RPC::InventoryItem item, const glm::vec3 &position, const glm::quat &rotation, std::uint32_t virtualWorld, std::uint64_t recoveredItemWuid);
 
         // --- Carrying ------------------------------------------------------
 
@@ -74,10 +75,11 @@ namespace KCDC::Features::GroundItem {
         /**
          * Puts down the carryable prop a carry dropped, falling from the
          * carrier's hands, counted against their stacks on the ground. Every
-         * client builds it from the item that carry dropped. Null when the
-         * carrier has no room left or the class cannot be placed.
+         * client builds it from the item that carry dropped. Its network id,
+         * or 0 when the carrier has no room left or the class cannot be
+         * placed. Creates the stack: call with no entity handle held.
          */
-        Shared::Entities::GroundItemEntity *PutDownCarried(Shared::Entities::HumanEntity &source, const Shared::RPC::ItemClassId &itemClass, const glm::vec3 *dropPosition, const glm::quat *dropRotation);
+        std::uint64_t PutDownCarried(std::uint64_t sourceNetworkId, const Shared::RPC::ItemClassId &itemClass, const glm::vec3 *dropPosition, const glm::quat *dropRotation);
 
       private:
         struct Reservation {
@@ -95,9 +97,9 @@ namespace KCDC::Features::GroundItem {
         /** Ends a fall: the server keeps the settled pose and no client simulates the stack any more. */
         void Settle(Shared::Entities::GroundItemEntity &groundItem, const Fall &fall) const;
 
-        void OnDropRequest(const Shared::RPC::GroundItemDropRequest &request, MafiaNet::Packet *packet);
-        void OnPickupStarted(const Shared::RPC::GroundItemPickupStarted &pickup, MafiaNet::Packet *packet);
-        void OnPickupCompleted(const Shared::RPC::GroundItemPickupCompleted &pickup, MafiaNet::Packet *packet);
+        void OnDropRequest(const Shared::RPC::GroundItemDropRequest &request, const Framework::Networking::Sender &sender);
+        void OnPickupStarted(const Shared::RPC::GroundItemPickupStarted &pickup, const Framework::Networking::Sender &sender);
+        void OnPickupCompleted(const Shared::RPC::GroundItemPickupCompleted &pickup, const Framework::Networking::Sender &sender);
         void SendPickupResult(MafiaNet::PeerGuid guid, std::uint64_t groundItemNetworkId, std::uint64_t pickupToken, Shared::RPC::GroundItemPickupDisposition disposition) const;
 
         std::unordered_map<std::uint64_t, Reservation> _reservations;

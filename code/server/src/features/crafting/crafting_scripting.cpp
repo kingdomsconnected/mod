@@ -135,7 +135,7 @@ namespace KCDC::Scripting {
 
         void Recipes(const v8::FunctionCallbackInfo<v8::Value> &info) {
             auto *player = info.Length() >= 1 ? v8pp::class_<Player>::unwrap_object(info.GetIsolate(), info[0]) : nullptr;
-            if (player == nullptr || player->ResolveHuman() == nullptr) {
+            if (player == nullptr || !player->ResolveHuman()) {
                 info.GetIsolate()->ThrowError(v8pp::to_v8(info.GetIsolate(), "Crafting.recipes requires a connected Player"));
                 return;
             }

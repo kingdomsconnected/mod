@@ -3,6 +3,8 @@
 #include "shared/features/player/player_entity.h"
 #include "shared/features/world/world_query_rpc.h"
 
+#include <networking/sender.h>
+
 #include <mafianet/types.h>
 
 #include <cstddef>
@@ -45,7 +47,8 @@ namespace KCDC::Features::World {
         /**
          * `query.requestId` is filled in here; the rest must already have
          * passed `IsSane`. False when there is no peer to ask, and then
-         * `handler` does not run at all.
+         * `handler` does not run at all. Reads only the caller's connection
+         * and asks the world for nothing, so the caller may hold its handle.
          */
         bool Ask(KCDC::Shared::Entities::HumanEntity &caller, KCDC::Shared::RPC::WorldQuery query, AnswerHandler handler);
 
@@ -61,8 +64,8 @@ namespace KCDC::Features::World {
             AnswerHandler handler;
         };
 
-        void QueueAnswer(const KCDC::Shared::RPC::WorldQueryAnswer &answer, MafiaNet::Packet *packet);
-        void QueueWeaponHit(const KCDC::Shared::RPC::WeaponHitReport &report, MafiaNet::Packet *packet);
+        void QueueAnswer(const KCDC::Shared::RPC::WorldQueryAnswer &answer, const Framework::Networking::Sender &sender);
+        void QueueWeaponHit(const KCDC::Shared::RPC::WeaponHitReport &report, const Framework::Networking::Sender &sender);
 
         /** Raises `playerWeaponHit` for a report from a player in this level, near what they say they hit, inside their budget. */
         void ResolveWeaponHit(const KCDC::Shared::RPC::WeaponHitReport &report, MafiaNet::PeerGuid sender);

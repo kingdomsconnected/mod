@@ -1,5 +1,7 @@
 #include "player_item_requests.h"
 
+#include "core/tick_rpc.h"
+
 #include <core_modules.h>
 #include <logging/logger.h>
 #include <networking/network_peer.h>
@@ -34,18 +36,18 @@ namespace KCDC::Features::Player {
             return;
         }
 
-        net->RegisterRPC<Shared::RPC::TakeItemResult>([this](const Shared::RPC::TakeItemResult &result, MafiaNet::Packet *packet) {
-            QueueResult(result, packet);
+        KCDC::Core::RegisterTickRPC<Shared::RPC::TakeItemResult>([this](const Shared::RPC::TakeItemResult &result, Framework::Networking::Sender sender) {
+            QueueResult(result, sender);
         });
     }
 
-    void ItemRequests::QueueResult(const Shared::RPC::TakeItemResult &result, MafiaNet::Packet *packet) {
-        if (packet == nullptr || !result.IsSane()) {
+    void ItemRequests::QueueResult(const Shared::RPC::TakeItemResult &result, const Framework::Networking::Sender &sender) {
+        if (!result.IsSane()) {
             return;
         }
         std::scoped_lock lock(_incomingMutex);
         if (_incomingResults.size() < kMaxIncomingResults) {
-            _incomingResults.emplace_back(result, MafiaNet::ToPeerGuid(packet->guid));
+            _incomingResults.emplace_back(result, sender.Guid());
         }
     }
 

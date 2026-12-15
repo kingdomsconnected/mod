@@ -1,5 +1,6 @@
 #pragma once
 
+#include <networking/replication/world.h>
 #include <unordered_map>
 
 #include "shared/features/door/door_entity.h"
@@ -22,7 +23,7 @@ namespace KCDC::Scripting {
       public:
         Door(std::uint64_t networkId): Framework::Scripting::Builtins::Entity(networkId) {}
 
-        Shared::Entities::DoorEntity *ResolveDoor() const;
+        Framework::Networking::Replication::Ref<Shared::Entities::DoorEntity> ResolveDoor() const;
 
         std::string GetGuid() const;
 

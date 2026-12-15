@@ -88,7 +88,8 @@ namespace KCDC::Features::Inventory {
          * A round of `fired` that `shooterId` shot and that lodged in a body:
          * taken from the shooter's spent rounds and put into `target`, the
          * struck body's inventory, as the game does. False when no such round
-         * is spent or the target refuses it.
+         * is spent or the target refuses it. Reads the shooter's body, so it
+         * is called with no entity handle held.
          */
         bool Lodge(std::uint64_t shooterId, const std::string &fired, Inventory *target);
 

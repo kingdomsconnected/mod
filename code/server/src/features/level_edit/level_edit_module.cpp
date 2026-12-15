@@ -2,6 +2,7 @@
 
 #include <core_modules.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 
 #include <mafianet/virtual_world.h>
 
@@ -43,20 +44,20 @@ namespace KCDC::Features::LevelEdit {
         }
     }
 
-    Shared::Entities::LevelEditEntity *LevelEditModule::RemovalOf(std::uint64_t guid, std::uint32_t virtualWorld) const {
+    std::uint64_t LevelEditModule::RemovalOf(std::uint64_t guid, std::uint32_t virtualWorld) const {
         const auto found  = _byGuid.find(guid);
         auto *replication = Framework::CoreModules::GetReplication();
         if (found == _byGuid.end() || replication == nullptr) {
-            return nullptr;
+            return 0;
         }
         for (const std::uint64_t networkId : found->second) {
             // A stopped resource destroys its edits without telling anyone: an id that no longer resolves is that edit gone.
-            auto *edit = replication->GetEntity<Shared::Entities::LevelEditEntity>(networkId);
-            if (Removes(edit, guid) && (edit->GetVirtualWorld() == virtualWorld || edit->GetVirtualWorld() == MafiaNet::VIRTUAL_WORLD_GLOBAL)) {
-                return edit;
+            Framework::Networking::Replication::ConstRef<Shared::Entities::LevelEditEntity> edit = replication->GetWorld().Read<Shared::Entities::LevelEditEntity>(networkId);
+            if (edit && Removes(&*edit, guid) && (edit->GetVirtualWorld() == virtualWorld || edit->GetVirtualWorld() == MafiaNet::VIRTUAL_WORLD_GLOBAL)) {
+                return networkId;
             }
         }
-        return nullptr;
+        return 0;
     }
 
     void LevelEditModule::Prune() const {
@@ -64,26 +65,28 @@ namespace KCDC::Features::LevelEdit {
         if (replication == nullptr) {
             return;
         }
-        std::erase_if(_byGuid, [replication](auto &entry) {
-            std::erase_if(entry.second, [replication](std::uint64_t networkId) {
-                return replication->GetEntity<Shared::Entities::LevelEditEntity>(networkId) == nullptr;
+        // Asks the world's table of ids only, so no edit is taken.
+        Framework::Networking::Replication::World &world = replication->GetWorld();
+        std::erase_if(_byGuid, [&world](auto &entry) {
+            std::erase_if(entry.second, [&world](std::uint64_t networkId) {
+                return !world.Is<Shared::Entities::LevelEditEntity>(networkId);
             });
             return entry.second.empty();
         });
     }
 
-    std::vector<Shared::Entities::LevelEditEntity *> LevelEditModule::Removals() const {
+    std::vector<LevelEditModule::Removal> LevelEditModule::Removals() const {
         Prune();
-        std::vector<Shared::Entities::LevelEditEntity *> edits;
+        std::vector<Removal> edits;
         auto *replication = Framework::CoreModules::GetReplication();
         if (replication == nullptr) {
             return edits;
         }
         for (const auto &[guid, ids] : _byGuid) {
             for (const std::uint64_t networkId : ids) {
-                auto *edit = replication->GetEntity<Shared::Entities::LevelEditEntity>(networkId);
-                if (Removes(edit, guid)) {
-                    edits.push_back(edit);
+                Framework::Networking::Replication::ConstRef<Shared::Entities::LevelEditEntity> edit = replication->GetWorld().Read<Shared::Entities::LevelEditEntity>(networkId);
+                if (edit && Removes(&*edit, guid)) {
+                    edits.push_back(Removal {networkId, edit->guid, edit->GetVirtualWorld()});
                 }
             }
         }

@@ -3,6 +3,7 @@
 #include "core/server.h"
 #include "features/dice/dice_service.h"
 #include "shared/features/player/player_entity.h"
+#include "test_world.h"
 
 #include <core_modules.h>
 #include <filesystem>
@@ -52,8 +53,8 @@ int RunDiceNpcSuite() {
         initialized = true;
 
         auto *replication = Framework::CoreModules::GetReplication();
-        auto *player      = replication->CreateEntity<KCDC::Shared::Entities::HumanEntity>();
-        auto *bystander   = replication->CreateEntity<KCDC::Shared::Entities::HumanEntity>();
+        auto *player      = KCDC::Tests::TestWorld::Make<KCDC::Shared::Entities::HumanEntity>(replication);
+        auto *bystander   = KCDC::Tests::TestWorld::Make<KCDC::Shared::Entities::HumanEntity>(replication);
         if (player == nullptr || bystander == nullptr) {
             throw std::runtime_error("the players' bodies could not be created");
         }
@@ -250,8 +251,8 @@ int RunDiceNpcSuite() {
             assert(Dice.matchOf(PLAYER) === 0 && end.match === left && end.reason === "left" && end.winner === 0 && end.second === null, `a removed NPC leaves the match to the player, got ${JSON.stringify(end)}`);
         )");
 
-        replication->DestroyEntity(player);
-        replication->DestroyEntity(bystander);
+        KCDC::Tests::TestWorld::Destroy(replication, player);
+        KCDC::Tests::TestWorld::Destroy(replication, bystander);
         server.Shutdown();
         initialized = false;
         std::cout << "Dice NPC: an NPC sits on the second seat only; Dice.move is held to the rules and to the NPC's turn; a silent seat forfeits, NPC or player; a dead or removed NPC leaves the match\n";

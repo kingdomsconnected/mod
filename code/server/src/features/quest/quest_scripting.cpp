@@ -11,6 +11,7 @@
 
 #include <core_modules.h>
 #include <networking/replication/replication_manager.h>
+#include <networking/replication/world.h>
 #include <scripting/v8pp_types.h>
 
 #include <v8pp/convert.hpp>
@@ -56,8 +57,8 @@ namespace KCDC::Scripting {
                 return std::nullopt;
             }
 
-            auto *player = replication->GetEntity<Shared::Entities::HumanEntity>(playerNetworkId);
-            if (player == nullptr) {
+            Framework::Networking::Replication::ConstRef<Shared::Entities::HumanEntity> player = replication->GetWorld().Read<Shared::Entities::HumanEntity>(playerNetworkId);
+            if (!player) {
                 return std::nullopt;
             }
 
@@ -67,7 +68,9 @@ namespace KCDC::Scripting {
         // JS: quest.remove()
         void JS_Remove(const v8::FunctionCallbackInfo<v8::Value> &info) {
             if (auto *self = Self(info)) {
-                KCDC::Features::Quest::Quests::Remove(self->ResolveQuest());
+                if (Framework::Networking::Replication::Ref<Shared::Entities::QuestEntity> quest = self->ResolveQuest()) {
+                    KCDC::Features::Quest::Quests::Remove(&*quest);
+                }
             }
         }
 
@@ -81,7 +84,7 @@ namespace KCDC::Scripting {
             }
 
             const bool announce = info.Length() < 2 || !info[1]->IsBoolean() || v8pp::from_v8<bool>(isolate, info[1]);
-            KCDC::Features::Quest::Quests::SetProgress(self->ResolveQuest(), QuestOptionDetail::ProgressFromName(v8pp::from_v8<std::string>(isolate, info[0])), announce);
+            KCDC::Features::Quest::Quests::SetProgress(self->GetId(), QuestOptionDetail::ProgressFromName(v8pp::from_v8<std::string>(isolate, info[0])), announce);
         }
 
         // JS: quest.setObjective(index, objective, announce?)
@@ -96,7 +99,7 @@ namespace KCDC::Scripting {
             const std::size_t index = static_cast<std::size_t>(info[0]->IntegerValue(isolate->GetCurrentContext()).FromMaybe(0));
             const bool announce     = info.Length() < 3 || !info[2]->IsBoolean() || v8pp::from_v8<bool>(isolate, info[2]);
 
-            KCDC::Features::Quest::Quests::SetObjective(self->ResolveQuest(), index, ParseQuestObjective(isolate, info[1]), announce);
+            KCDC::Features::Quest::Quests::SetObjective(self->GetId(), index, ParseQuestObjective(isolate, info[1]), announce);
         }
 
         // JS: quest.setObjectives(objectives, announce?)
@@ -122,7 +125,7 @@ namespace KCDC::Scripting {
             }
 
             const bool announce = info.Length() < 2 || !info[1]->IsBoolean() || v8pp::from_v8<bool>(isolate, info[1]);
-            KCDC::Features::Quest::Quests::SetObjectives(self->ResolveQuest(), drafts, announce);
+            KCDC::Features::Quest::Quests::SetObjectives(self->GetId(), drafts, announce);
         }
 
         /** Shared by `track` and `untrack`: an optional player argument, then the verb. */
@@ -139,7 +142,7 @@ namespace KCDC::Scripting {
                 player = static_cast<std::uint64_t>(info[0]->IntegerValue(isolate->GetCurrentContext()).FromMaybe(0));
             }
 
-            info.GetReturnValue().Set(static_cast<std::uint32_t>(KCDC::Features::Quest::Quests::Track(self->ResolveQuest(), tracked, player)));
+            info.GetReturnValue().Set(static_cast<std::uint32_t>(KCDC::Features::Quest::Quests::Track(self->GetId(), tracked, player)));
         }
 
         // JS: quest.track(player?) -> number
@@ -159,20 +162,38 @@ namespace KCDC::Scripting {
             v8::Local<v8::Context> context = isolate->GetCurrentContext();
             v8::Local<v8::Array> result    = v8::Array::New(isolate);
 
-            auto *self  = Self(info);
-            auto *quest = self != nullptr ? self->ResolveQuest() : nullptr;
-            if (quest == nullptr) {
-                info.GetReturnValue().Set(result);
-                return;
+            // Copied out under the quest, and turned into script values once it is let go.
+            struct Line {
+                std::string text;
+                std::uint8_t progress = 0;
+                bool optional         = false;
+                bool hasPosition      = false;
+                glm::vec3 position {0.0F};
+            };
+            std::vector<Line> lines;
+            {
+                auto *self = Self(info);
+                Framework::Networking::Replication::Ref<Shared::Entities::QuestEntity> quest;
+                if (self != nullptr) {
+                    quest = self->ResolveQuest();
+                }
+                if (!quest) {
+                    info.GetReturnValue().Set(result);
+                    return;
+                }
+                for (std::uint32_t index = 0; index < quest->objectiveCount; ++index) {
+                    lines.push_back(Line {quest->objectiveText[index], quest->objectiveProgress[index], quest->objectiveOptional[index], quest->objectiveHasPosition[index], quest->objectivePosition[index]});
+                }
             }
 
-            for (std::uint32_t index = 0; index < quest->objectiveCount; ++index) {
+            for (std::uint32_t index = 0; index < lines.size(); ++index) {
+                const Line &line            = lines[index];
                 v8::Local<v8::Object> entry = v8::Object::New(isolate);
-                entry->Set(context, v8pp::to_v8(isolate, "text"), v8pp::to_v8(isolate, quest->objectiveText[index])).Check();
-                entry->Set(context, v8pp::to_v8(isolate, "progress"), v8pp::to_v8(isolate, std::string(QuestOptionDetail::ProgressName(quest->objectiveProgress[index])))).Check();
-                entry->Set(context, v8pp::to_v8(isolate, "optional"), v8pp::to_v8(isolate, quest->objectiveOptional[index])).Check();
-                if (quest->objectiveHasPosition[index]) {
-                    entry->Set(context, v8pp::to_v8(isolate, "position"), v8pp::to_v8(isolate, quest->objectivePosition[index])).Check();
+                entry->Set(context, v8pp::to_v8(isolate, "text"), v8pp::to_v8(isolate, line.text)).Check();
+                entry->Set(context, v8pp::to_v8(isolate, "progress"), v8pp::to_v8(isolate, std::string(QuestOptionDetail::ProgressName(line.progress)))).Check();
+                entry->Set(context, v8pp::to_v8(isolate, "optional"), v8pp::to_v8(isolate, line.optional)).Check();
+                if (line.hasPosition) {
+                    entry->Set(context, v8pp::to_v8(isolate, "position"), v8pp::to_v8(isolate, line.position)).Check();
                 }
                 result->Set(context, index, entry).Check();
             }
@@ -196,8 +217,8 @@ namespace KCDC::Scripting {
 
             const std::uint32_t virtualWorld = info.Length() >= 4 && info[3]->IsNumber() ? static_cast<std::uint32_t>(v8pp::from_v8<double>(isolate, info[3])) : MafiaNet::VIRTUAL_WORLD_GLOBAL;
 
-            auto *quest = KCDC::Features::Quest::Quests::Give(questKey, title, options.description, options.questType, options.objectives, OwnerOf(options.playerNetworkId), virtualWorld);
-            if (quest == nullptr) {
+            const std::uint64_t quest = KCDC::Features::Quest::Quests::Give(questKey, title, options.description, options.questType, options.objectives, OwnerOf(options.playerNetworkId), virtualWorld);
+            if (quest == 0) {
                 isolate->ThrowError(v8pp::to_v8(isolate, "Quest.give: refused \"" + questKey + "\"; the key is malformed or already taken in that world"));
                 return;
             }
@@ -212,7 +233,7 @@ namespace KCDC::Scripting {
                 KCDC::Features::Quest::Quests::Track(quest, true);
             }
 
-            info.GetReturnValue().Set(WrapQuest(isolate, quest->GetNetworkID()));
+            info.GetReturnValue().Set(WrapQuest(isolate, quest));
         }
 
         // JS: Quest.all(virtualWorld?) -> Quest[]
@@ -223,8 +244,8 @@ namespace KCDC::Scripting {
             v8::Local<v8::Array> quests    = v8::Array::New(isolate);
 
             std::uint32_t index = 0;
-            for (auto *quest : KCDC::Features::Quest::Quests::Collect(WorldArg(info, 0))) {
-                quests->Set(context, index++, WrapQuest(isolate, quest->GetNetworkID())).Check();
+            for (const std::uint64_t questNetworkId : KCDC::Features::Quest::Quests::Collect(WorldArg(info, 0))) {
+                quests->Set(context, index++, WrapQuest(isolate, questNetworkId)).Check();
             }
             info.GetReturnValue().Set(quests);
         }
@@ -240,13 +261,13 @@ namespace KCDC::Scripting {
             }
 
             const std::uint64_t playerNetworkId = info.Length() >= 3 && info[2]->IsNumber() ? static_cast<std::uint64_t>(info[2]->IntegerValue(isolate->GetCurrentContext()).FromMaybe(0)) : 0;
-            auto *quest                         = KCDC::Features::Quest::Quests::Find(v8pp::from_v8<std::string>(isolate, info[0]), WorldArg(info, 1), OwnerOf(playerNetworkId));
-            if (quest == nullptr) {
+            const std::uint64_t quest           = KCDC::Features::Quest::Quests::Find(v8pp::from_v8<std::string>(isolate, info[0]), WorldArg(info, 1), OwnerOf(playerNetworkId));
+            if (quest == 0) {
                 info.GetReturnValue().SetNull();
                 return;
             }
 
-            info.GetReturnValue().Set(WrapQuest(isolate, quest->GetNetworkID()));
+            info.GetReturnValue().Set(WrapQuest(isolate, quest));
         }
 
         // JS: Quest.getById(id) -> Quest | null
@@ -269,65 +290,69 @@ namespace KCDC::Scripting {
         }
     } // namespace
 
-    Shared::Entities::QuestEntity *Quest::ResolveQuest() const {
-        return dynamic_cast<Shared::Entities::QuestEntity *>(Resolve());
+    Framework::Networking::Replication::Ref<Shared::Entities::QuestEntity> Quest::ResolveQuest() const {
+        return ResolveAs<Shared::Entities::QuestEntity>();
     }
 
     std::string Quest::GetKey() const {
-        auto *quest = ResolveQuest();
-        return quest != nullptr ? quest->questKey : std::string();
+        Framework::Networking::Replication::Ref<Shared::Entities::QuestEntity> quest = ResolveQuest();
+        return quest ? quest->questKey : std::string();
     }
 
     std::string Quest::GetTitle() const {
-        auto *quest = ResolveQuest();
-        return quest != nullptr ? quest->title : std::string();
+        Framework::Networking::Replication::Ref<Shared::Entities::QuestEntity> quest = ResolveQuest();
+        return quest ? quest->title : std::string();
     }
 
     void Quest::SetTitle(const std::string &title) {
-        if (auto *quest = ResolveQuest()) {
-            KCDC::Features::Quest::Quests::SetText(quest, title, quest->description);
+        if (Framework::Networking::Replication::Ref<Shared::Entities::QuestEntity> quest = ResolveQuest()) {
+            KCDC::Features::Quest::Quests::SetText(&*quest, title, quest->description);
         }
     }
 
     std::string Quest::GetDescription() const {
-        auto *quest = ResolveQuest();
-        return quest != nullptr ? quest->description : std::string();
+        Framework::Networking::Replication::Ref<Shared::Entities::QuestEntity> quest = ResolveQuest();
+        return quest ? quest->description : std::string();
     }
 
     void Quest::SetDescription(const std::string &description) {
-        if (auto *quest = ResolveQuest()) {
-            KCDC::Features::Quest::Quests::SetText(quest, quest->title, description);
+        if (Framework::Networking::Replication::Ref<Shared::Entities::QuestEntity> quest = ResolveQuest()) {
+            KCDC::Features::Quest::Quests::SetText(&*quest, quest->title, description);
         }
     }
 
     std::string Quest::GetType() const {
-        auto *quest = ResolveQuest();
-        return quest != nullptr ? std::string(QuestOptionDetail::TypeName(quest->questType)) : std::string();
+        Framework::Networking::Replication::Ref<Shared::Entities::QuestEntity> quest = ResolveQuest();
+        return quest ? std::string(QuestOptionDetail::TypeName(quest->questType)) : std::string();
     }
 
     std::string Quest::GetProgress() const {
-        auto *quest = ResolveQuest();
-        return quest != nullptr ? std::string(QuestOptionDetail::ProgressName(quest->progress)) : std::string();
+        Framework::Networking::Replication::Ref<Shared::Entities::QuestEntity> quest = ResolveQuest();
+        return quest ? std::string(QuestOptionDetail::ProgressName(quest->progress)) : std::string();
     }
 
     void Quest::SetProgress(const std::string &progress) {
-        KCDC::Features::Quest::Quests::SetProgress(ResolveQuest(), QuestOptionDetail::ProgressFromName(progress), true);
+        KCDC::Features::Quest::Quests::SetProgress(GetId(), QuestOptionDetail::ProgressFromName(progress), true);
     }
 
     double Quest::GetPlayerId() const {
-        const std::optional<MafiaNet::PeerGuid> owner = KCDC::Features::Quest::Quests::OwnerOf(ResolveQuest());
-        auto *replication                             = Framework::CoreModules::GetReplication();
+        std::optional<MafiaNet::PeerGuid> owner;
+        if (Framework::Networking::Replication::Ref<Shared::Entities::QuestEntity> quest = ResolveQuest()) {
+            owner = KCDC::Features::Quest::Quests::OwnerOf(&*quest);
+        }
+        auto *replication = Framework::CoreModules::GetReplication();
         if (!owner.has_value() || replication == nullptr) {
             return 0.0;
         }
 
-        auto *human = replication->GetViewerAs<Shared::Entities::HumanEntity>(*owner);
-        return human != nullptr ? static_cast<double>(human->GetNetworkID()) : 0.0;
+        // The viewer's id from the table, and only a human answers: the entity itself is not taken.
+        const std::uint64_t viewerNetworkId = replication->GetViewerId(*owner);
+        return viewerNetworkId != 0 && replication->GetWorld().Is<Shared::Entities::HumanEntity>(viewerNetworkId) ? static_cast<double>(viewerNetworkId) : 0.0;
     }
 
     double Quest::GetObjectiveCount() const {
-        auto *quest = ResolveQuest();
-        return quest != nullptr ? static_cast<double>(quest->objectiveCount) : 0.0;
+        Framework::Networking::Replication::Ref<Shared::Entities::QuestEntity> quest = ResolveQuest();
+        return quest ? static_cast<double>(quest->objectiveCount) : 0.0;
     }
 
     std::string Quest::ToString() const {

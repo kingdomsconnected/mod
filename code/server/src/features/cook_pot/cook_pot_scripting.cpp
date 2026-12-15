@@ -137,8 +137,9 @@ namespace KCDC::Scripting {
                 info.GetIsolate()->ThrowError("CookPot: expected (player, guid, recipeOrPoisonRow)");
                 return;
             }
+            // Arguments are converted first; the service takes the player and the pot itself.
             const auto guid   = ParseLevelGuid(v8pp::from_v8<std::string>(info.GetIsolate(), info[1]));
-            const auto result = poison ? Server::Get()->GetCookPots().Poison(player->ResolveHuman(), guid, v8pp::from_v8<std::string>(info.GetIsolate(), info[2])) : Server::Get()->GetCookPots().RefillFromInventory(player->ResolveHuman(), guid, InventoryRequestArgument(info, 2));
+            const auto result = poison ? Server::Get()->GetCookPots().Poison(player->GetId(), guid, v8pp::from_v8<std::string>(info.GetIsolate(), info[2])) : Server::Get()->GetCookPots().RefillFromInventory(player->GetId(), guid, InventoryRequestArgument(info, 2));
             info.GetReturnValue().Set(FrozenValue(info.GetIsolate(), result));
         }
 

@@ -1,5 +1,7 @@
 #include "features/player/player_progression_module.h"
 
+#include "core/tick_rpc.h"
+
 #include "features/player/player_progression_scripting.h"
 #include "features/player/player_roster.h"
 
@@ -15,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <vector>
 
 namespace KCDC::Features::Player {
     namespace {
@@ -45,24 +48,25 @@ namespace KCDC::Features::Player {
             return;
         }
 
-        net->RegisterRPC<Shared::RPC::XpRequest>([this](const Shared::RPC::XpRequest &request, MafiaNet::Packet *packet) {
-            auto *player = request.IsSane() ? Players::FromPacket(packet) : nullptr;
-            if (player != nullptr) {
-                AcceptXpRequest(player, request);
+        // The avatar's owner is the connection the request came in on.
+        KCDC::Core::RegisterTickRPC<Shared::RPC::XpRequest>([this](const Shared::RPC::XpRequest &request, Framework::Networking::Sender sender) {
+            const std::uint64_t playerNetworkId = request.IsSane() ? Players::Find(sender.Avatar()) : 0;
+            if (playerNetworkId != 0) {
+                AcceptXpRequest(playerNetworkId, sender.Guid(), request);
             }
         });
 
-        net->RegisterRPC<Shared::RPC::LearnPerkRequest>([this](const Shared::RPC::LearnPerkRequest &request, MafiaNet::Packet *packet) {
-            auto *player = request.IsSane() ? Players::FromPacket(packet) : nullptr;
-            if (player != nullptr) {
-                AcceptLearnRequest(player, request.perk);
+        KCDC::Core::RegisterTickRPC<Shared::RPC::LearnPerkRequest>([this](const Shared::RPC::LearnPerkRequest &request, Framework::Networking::Sender sender) {
+            const std::uint64_t playerNetworkId = request.IsSane() ? Players::Find(sender.Avatar()) : 0;
+            if (playerNetworkId != 0) {
+                AcceptLearnRequest(playerNetworkId, sender.Guid(), request.perk);
             }
         });
 
-        net->RegisterRPC<Shared::RPC::ProgressionDigest>([this](const Shared::RPC::ProgressionDigest &digest, MafiaNet::Packet *packet) {
-            auto *player = digest.IsSane() ? Players::FromPacket(packet) : nullptr;
-            if (player != nullptr) {
-                AcceptDigest(player, digest);
+        KCDC::Core::RegisterTickRPC<Shared::RPC::ProgressionDigest>([this](const Shared::RPC::ProgressionDigest &digest, Framework::Networking::Sender sender) {
+            const std::uint64_t playerNetworkId = digest.IsSane() ? Players::Find(sender.Avatar()) : 0;
+            if (playerNetworkId != 0) {
+                AcceptDigest(playerNetworkId, sender.Guid(), digest);
             }
         });
     }
@@ -122,11 +126,18 @@ namespace KCDC::Features::Player {
         }
         // Blocked means nobody has it: whoever owns it now is ordered to give
         // it up. A later `player.addPerk` is the script's own decision.
+        // Ids first: RemovePerk grows the map an iteration would walk.
         auto *replication = Framework::CoreModules::GetReplication();
+        std::vector<std::uint64_t> owners;
         for (const auto &[networkId, state] : _players) {
-            auto *player = replication != nullptr && state.hasDigest && state.accepted.perks.Has(perk) ? replication->GetEntity<Shared::Entities::HumanEntity>(networkId) : nullptr;
-            if (player != nullptr) {
-                RemovePerk(player, perk);
+            if (replication != nullptr && state.hasDigest && state.accepted.perks.Has(perk)) {
+                owners.push_back(networkId);
+            }
+        }
+        for (const std::uint64_t networkId : owners) {
+            // RemovePerk asks the world for nothing, so it may run with the player held.
+            if (auto player = KCDC::Core::EntityWorld().Write<Shared::Entities::HumanEntity>(networkId)) {
+                RemovePerk(&*player, perk);
             }
         }
     }
@@ -263,8 +274,8 @@ namespace KCDC::Features::Player {
         return true;
     }
 
-    void Progression::AcceptXpRequest(Shared::Entities::HumanEntity *player, const Shared::RPC::XpRequest &request) {
-        PlayerProgression &state = StateOf(player);
+    void Progression::AcceptXpRequest(std::uint64_t playerNetworkId, MafiaNet::PeerGuid owner, const Shared::RPC::XpRequest &request) {
+        PlayerProgression &state = StateOf(playerNetworkId, owner);
         if (!_nativeXp || !AdmitXpRequest(state)) {
             return;
         }
@@ -273,7 +284,7 @@ namespace KCDC::Features::Player {
             if (Shared::Game::IsInducedTrack(gain.track) || _rates[gain.track] <= 0.0) {
                 continue;
             }
-            if (!Scripting::Events::PlayerXpGaining(player->GetNetworkID(), TrackName(gain.track), static_cast<double>(gain.xpQ7) / 128.0, gain.source)) {
+            if (!Scripting::Events::PlayerXpGaining(playerNetworkId, TrackName(gain.track), static_cast<double>(gain.xpQ7) / 128.0, gain.source)) {
                 continue;
             }
 
@@ -306,13 +317,13 @@ namespace KCDC::Features::Player {
             order.track  = gain.track;
             order.value  = xpQ7;
             order.scaled = scaled;
-            SendOrder(player, order, static_cast<std::uint64_t>(xpQ7) * (scaled ? kMaxMultiplier : 1), 0);
+            SendOrder(playerNetworkId, owner, order, static_cast<std::uint64_t>(xpQ7) * (scaled ? kMaxMultiplier : 1), 0);
         }
     }
 
-    void Progression::AcceptLearnRequest(Shared::Entities::HumanEntity *player, std::uint16_t perk) {
+    void Progression::AcceptLearnRequest(std::uint64_t playerNetworkId, MafiaNet::PeerGuid owner, std::uint16_t perk) {
         const Shared::Game::PerkEntry *entry = Shared::Game::PerkAt(perk);
-        PlayerProgression &state             = StateOf(player);
+        PlayerProgression &state             = StateOf(playerNetworkId, owner);
         if (entry == nullptr || !state.hasDigest) {
             return;
         }
@@ -335,15 +346,15 @@ namespace KCDC::Features::Player {
         }
 
         if (entry->visibility != Shared::Game::PerkVisibility::kVisible || tree < 0) {
-            Refuse(player, perk, Shared::RPC::PerkRefusal::Hidden);
+            Refuse(owner, perk, Shared::RPC::PerkRefusal::Hidden);
             return;
         }
         if (accepted.perks.Has(perk) || pendingSame) {
-            Refuse(player, perk, Shared::RPC::PerkRefusal::Owned);
+            Refuse(owner, perk, Shared::RPC::PerkRefusal::Owned);
             return;
         }
         if (_blocked.Has(perk)) {
-            Refuse(player, perk, Shared::RPC::PerkRefusal::Blocked);
+            Refuse(owner, perk, Shared::RPC::PerkRefusal::Blocked);
             return;
         }
 
@@ -351,35 +362,35 @@ namespace KCDC::Features::Player {
         // tree's level, then the parent.
         const std::uint32_t treeLevel = tree == Shared::RPC::kMainPerkTree ? accepted.mainLevel : accepted.tracks[static_cast<std::size_t>(tree)].level;
         if (treeLevel < entry->level) {
-            Refuse(player, perk, Shared::RPC::PerkRefusal::Level);
+            Refuse(owner, perk, Shared::RPC::PerkRefusal::Level);
             return;
         }
         if (entry->parent >= 0 && !accepted.perks.Has(static_cast<std::size_t>(entry->parent))) {
-            Refuse(player, perk, Shared::RPC::PerkRefusal::Parent);
+            Refuse(owner, perk, Shared::RPC::PerkRefusal::Parent);
             return;
         }
         const std::uint16_t partner = Shared::Game::ExclusivePartnerOf(perk);
         if (partner != Shared::RPC::kNoPerk && accepted.perks.Has(partner)) {
-            Refuse(player, perk, Shared::RPC::PerkRefusal::Exclusive);
+            Refuse(owner, perk, Shared::RPC::PerkRefusal::Exclusive);
             return;
         }
         if (accepted.perkPoints[static_cast<std::size_t>(tree)] <= pendingIn) {
-            Refuse(player, perk, Shared::RPC::PerkRefusal::Points);
+            Refuse(owner, perk, Shared::RPC::PerkRefusal::Points);
             return;
         }
-        if (!Scripting::Events::PlayerPerkLearning(player->GetNetworkID(), std::string(entry->name))) {
-            Refuse(player, perk, Shared::RPC::PerkRefusal::Script);
+        if (!Scripting::Events::PlayerPerkLearning(playerNetworkId, std::string(entry->name))) {
+            Refuse(owner, perk, Shared::RPC::PerkRefusal::Script);
             return;
         }
 
         Shared::RPC::ProgressionOrder order;
         order.kind = Shared::RPC::ProgressionOrderKind::LearnPerk;
         order.perk = perk;
-        SendOrder(player, order, 0, 0);
+        SendOrder(playerNetworkId, owner, order, 0, 0);
     }
 
-    void Progression::AcceptDigest(Shared::Entities::HumanEntity *player, const Shared::RPC::ProgressionDigest &digest) {
-        PlayerProgression &state = StateOf(player);
+    void Progression::AcceptDigest(std::uint64_t playerNetworkId, MafiaNet::PeerGuid owner, const Shared::RPC::ProgressionDigest &digest) {
+        PlayerProgression &state = StateOf(playerNetworkId, owner);
 
         // Wrap-safe "came after", so a digest overtaken in flight is dropped
         // rather than winding the body's progression backwards.
@@ -441,8 +452,12 @@ namespace KCDC::Features::Player {
             view.levels[i] = static_cast<std::uint8_t>(std::min<std::uint32_t>(digest.tracks[i].level, 255));
         }
         view.perks = digest.perks;
-        if (!(view == player->progression)) {
-            player->progression = view;
+        std::string nickname;
+        if (auto player = KCDC::Core::EntityWorld().Write<Shared::Entities::HumanEntity>(playerNetworkId)) {
+            if (!(view == player->progression)) {
+                player->progression = view;
+            }
+            nickname = player->nickname;
         }
 
         // The first digest is the character the session started with: a fresh
@@ -452,7 +467,6 @@ namespace KCDC::Features::Player {
             return;
         }
 
-        const std::uint64_t playerNetworkId = player->GetNetworkID();
         std::string rejected;
         for (std::size_t i = 0; i < Shared::RPC::kProgressionTracks && i < Shared::Game::g_ProgressionTracks.size(); ++i) {
             const Shared::Game::ProgressionTrack &track = Shared::Game::g_ProgressionTracks[i];
@@ -496,13 +510,16 @@ namespace KCDC::Features::Player {
             // A blocked perk the game handed out anyway -- a new character's
             // starting perks, a quest -- is taken back as soon as it shows.
             if (!ordered && _blocked.Has(index)) {
-                RemovePerk(player, static_cast<std::uint16_t>(index));
+                Shared::RPC::ProgressionOrder order;
+                order.kind = Shared::RPC::ProgressionOrderKind::RemovePerk;
+                order.perk = static_cast<std::uint16_t>(index);
+                SendOrder(playerNetworkId, owner, order, 0, 0);
             }
             Scripting::Events::PlayerPerkAdded(playerNetworkId, std::string(entry->name), learnt.Has(index) ? "learned" : granted.Has(index) ? "server" : "native");
         });
 
         if (!rejected.empty()) {
-            Framework::Logging::GetLogger(kLogger)->warn("Player '{}' progression digest rejected: {}", player->nickname, rejected);
+            Framework::Logging::GetLogger(kLogger)->warn("Player '{}' progression digest rejected: {}", nickname, rejected);
             Scripting::Events::PlayerProgressionRejected(playerNetworkId, rejected);
         }
     }
@@ -510,11 +527,15 @@ namespace KCDC::Features::Player {
     // --- Plumbing -------------------------------------------------------------
 
     bool Progression::SendOrder(Shared::Entities::HumanEntity *player, Shared::RPC::ProgressionOrder order, std::uint64_t boundQ7, std::uint64_t levelTotalQ7) {
+        return player != nullptr && SendOrder(player->GetNetworkID(), player->ownerGUID, order, boundQ7, levelTotalQ7);
+    }
+
+    bool Progression::SendOrder(std::uint64_t playerNetworkId, MafiaNet::PeerGuid owner, Shared::RPC::ProgressionOrder order, std::uint64_t boundQ7, std::uint64_t levelTotalQ7) {
         auto *net = Framework::CoreModules::GetNetworkPeer();
-        if (player == nullptr || net == nullptr) {
+        if (playerNetworkId == 0 || net == nullptr) {
             return false;
         }
-        PlayerProgression &state = StateOf(player);
+        PlayerProgression &state = StateOf(playerNetworkId, owner);
         order.sequence           = state.nextSequence;
         if (!order.IsSane()) {
             return false;
@@ -531,11 +552,11 @@ namespace KCDC::Features::Player {
         outstanding.perk         = order.perk;
         state.outstanding.push_back(outstanding);
 
-        net->SendRPC(order, MafiaNet::ToGuid(player->ownerGUID));
+        net->SendRPC(order, MafiaNet::ToGuid(owner));
         return true;
     }
 
-    void Progression::Refuse(Shared::Entities::HumanEntity *player, std::uint16_t perk, Shared::RPC::PerkRefusal reason) {
+    void Progression::Refuse(MafiaNet::PeerGuid owner, std::uint16_t perk, Shared::RPC::PerkRefusal reason) {
         auto *net = Framework::CoreModules::GetNetworkPeer();
         if (net == nullptr) {
             return;
@@ -543,7 +564,7 @@ namespace KCDC::Features::Player {
         Shared::RPC::PerkRefused refused;
         refused.perk   = perk;
         refused.reason = reason;
-        net->SendRPC(refused, MafiaNet::ToGuid(player->ownerGUID));
+        net->SendRPC(refused, MafiaNet::ToGuid(owner));
     }
 
     std::uint64_t Progression::ProjectedTotalQ7(const PlayerProgression &state, std::uint8_t track) const {
@@ -592,8 +613,12 @@ namespace KCDC::Features::Player {
     }
 
     Progression::PlayerProgression &Progression::StateOf(Shared::Entities::HumanEntity *player) {
-        PlayerProgression &state = _players[player->GetNetworkID()];
-        state.owner              = player->ownerGUID;
+        return StateOf(player->GetNetworkID(), player->ownerGUID);
+    }
+
+    Progression::PlayerProgression &Progression::StateOf(std::uint64_t playerNetworkId, MafiaNet::PeerGuid owner) {
+        PlayerProgression &state = _players[playerNetworkId];
+        state.owner              = owner;
         return state;
     }
 

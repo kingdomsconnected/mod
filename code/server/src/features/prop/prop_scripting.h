@@ -1,5 +1,6 @@
 #pragma once
 
+#include <networking/replication/world.h>
 #include <unordered_map>
 
 #include "shared/features/prop/prop_entity.h"
@@ -24,8 +25,8 @@ namespace KCDC::Scripting {
       public:
         Prop(std::uint64_t networkId): Framework::Scripting::Builtins::Entity(networkId) {}
 
-        // The live prop, or nullptr once it has been despawned.
-        Shared::Entities::PropEntity *ResolveProp() const;
+        // A write handle on the live prop, empty once it has been despawned.
+        Framework::Networking::Replication::Ref<Shared::Entities::PropEntity> ResolveProp() const;
 
         // Empty when this build's catalog does not have the prop's model.
         std::string GetModel() const;

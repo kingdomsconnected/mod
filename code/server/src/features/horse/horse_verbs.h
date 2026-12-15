@@ -7,6 +7,7 @@
 #include "shared/game/horse_gear_catalog.h"
 
 #include <mafianet/types.h>
+#include <networking/replication/world.h>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -20,12 +21,14 @@ namespace KCDC::Features::Horse {
     // Everything the server does to a horse. One place per verb, so the chat command, the mount RPC handler and the scripting binding are three callers of the same code -- and so the event a verb raises cannot be raised by one caller and forgotten by the next.
     //
     // No V8 here. What happened is reported through this feature's own KCDC::Scripting::Events, declared in horse_scripting.h, which is a notification seam rather than a binding: a server with no resources loaded runs all of this unchanged.
+    //
+    // A verb that takes a `HorseEntity *` is called with that horse's handle held and asks the world for nothing else. What has to wait for the handle -- the events, the delegation pin, the destruction -- is queued with `World::WhenNoneHeld` and runs, in order, once the caller lets go.
     class Horses final {
       public:
         // Spawns and replicates one. `soul` is a breed from `Shared::Game::g_HorseBreeds` (`pebbles`), a soul GUID, or empty for the generic riding horse. The horse is born wearing `gear` on every client, or without it the game's own tack for it (`DefaultGear`); an empty set is a bare horse. Raises `horseSpawn`.
-        static Shared::Entities::HorseEntity *Spawn(const std::string &soul, const glm::vec3 &position, const glm::quat &rotation, const std::string &name = std::string(), const Shared::Game::HorseGear *gear = nullptr);
+        static std::uint64_t Spawn(const std::string &soul, const glm::vec3 &position, const glm::quat &rotation, const std::string &name = std::string(), const Shared::Game::HorseGear *gear = nullptr);
 
-        // Despawns it everywhere, raising `horseDestroy` while the body can still be read. Anyone in the saddle is taken off it first, with a `horseDismount`; their own client drops them as the body goes.
+        // Despawns it everywhere, raising `horseDestroy` while the body can still be read: the event and the destruction both wait until the caller lets go of the horse. Anyone in the saddle is taken off it first, with a `horseDismount`; their own client drops them as the body goes.
         static void Destroy(Shared::Entities::HorseEntity *horse);
 
         // The one place the name is written. A rider keeps the name it mounted with until it dismounts: the field channel is withheld from an entity's owner, and the only way past that costs a pose warp.
@@ -34,17 +37,17 @@ namespace KCDC::Features::Horse {
         // Makes the horse `playerNetworkId`'s, or nobody's when that is 0. Every client re-possesses the body onto the new owner's soul from the replicated field. Moves no authority: who simulates a horse is its rider or the nearest player, whoever owns it. Raises `horseOwnerChanged` on an actual change. False, and nothing written, when the id names no player.
         static bool SetOwner(Shared::Entities::HorseEntity *horse, std::uint64_t playerNetworkId);
 
-        // What a disconnect does to the player's horses: each is destroyed unless a script cleared its `destroyWithOwner`, in which case it stays in the world with no owner.
+        // What a disconnect does to the player's horses (call with no handle held): each is destroyed unless a script cleared its `destroyWithOwner`, in which case it stays in the world with no owner.
         static void OwnerLeft(std::uint64_t playerNetworkId);
 
         // Seats `playerNetworkId` on the server's record, or empties the saddle when that is 0. A rider's client is pinned as the horse's simulator for the length of the ride; an empty saddle unpins it and the delegation election picks the nearest player again -- usually the one who just got off. Raises nothing, and moves nobody's body: the caller decides which events and which orders a change deserves.
         static void SetRider(Shared::Entities::HorseEntity *horse, std::uint64_t playerNetworkId, MafiaNet::PeerGuid riderGuid, bool seatedInstantly, std::uint8_t dismountSide);
 
-        // The horse this player is riding, or nullptr.
-        static Shared::Entities::HorseEntity *RiddenBy(std::uint64_t playerNetworkId);
+        // The id of the horse this player is riding, or 0. Walks the horses: call with no handle held.
+        static std::uint64_t RiddenBy(std::uint64_t playerNetworkId);
 
-        // Empties whatever saddle a player is sitting in, returning the horse it took them out of. Raises no event: the caller knows whether this was a dismount worth reporting or the teardown of a connection that is already gone.
-        static Shared::Entities::HorseEntity *UnseatPlayer(std::uint64_t playerNetworkId);
+        // Empties whatever saddle a player is sitting in, returning the id of the horse it took them out of (0 for none). Call with no handle held. Raises no event: the caller knows whether this was a dismount worth reporting or the teardown of a connection that is already gone.
+        static std::uint64_t UnseatPlayer(std::uint64_t playerNetworkId);
 
         // Takes whoever is in the saddle out of it and raises `horseDismount`. With `orderClient` their own client is told to get off too -- needed whenever the server is the one deciding, since only that client can move its player's body. Returns who was taken off, 0 for an empty saddle.
         static std::uint64_t TakeRiderOff(Shared::Entities::HorseEntity *horse, bool orderClient);
@@ -93,8 +96,9 @@ namespace KCDC::Features::Horse {
         // The one place gear is written: every copy is dressed in exactly `gear`, the simulator included, and `horseGearChanged` is raised with `playerNetworkId` as the one who changed it (0 for a script). False, and nothing written, when the set is not valid.
         static bool SetGear(Shared::Entities::HorseEntity *horse, const Shared::Game::HorseGear &gear, std::uint64_t playerNetworkId = 0);
 
-        // The rider's report of what their copy wears, `basedOnRevision` being the write it was dressed from. Accepted, or refused by the catalog, the lock or a `horseGearChanging` handler; a refusal is published anyway, so the copy that changed is put back.
-        static void ReportGear(Shared::Entities::HorseEntity *horse, std::uint64_t riderNetworkId, const std::string &packed, std::uint32_t basedOnRevision);
+        // The rider's report of what their copy wears, `basedOnRevision` being the write it was dressed from. Accepted, or refused by the catalog, the lock or a `horseGearChanging` handler; a refusal is published anyway, so the copy that changed is put back. Takes the horse by id and must be called with no handle held: the
+        // `horseGearChanging` handlers run synchronously, with the horse let go.
+        static void ReportGear(std::uint64_t horseNetworkId, std::uint64_t riderNetworkId, const std::string &packed, std::uint32_t basedOnRevision);
 
         // --- Buffs ---
         //

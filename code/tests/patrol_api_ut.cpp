@@ -1,6 +1,8 @@
 #include "core/server.h"
 #include "features/door/door_service.h"
 #include "features/npc/npc_verbs.h"
+#include "test_world.h"
+#include <core_modules.h>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -56,8 +58,8 @@ int RunPatrolApiSuite() {
             doors.Install("kutnohorsko");
             const auto &placement = *std::find_if(KCDC::Shared::Game::g_DoorPlacements.begin(), KCDC::Shared::Game::g_DoorPlacements.end(), [](const auto &door) { return std::string_view(door.level) == "kutnohorsko"; });
             const glm::vec3 approach(placement.positionX - placement.forwardX, placement.positionY - placement.forwardY, placement.positionZ);
-            auto *global   = doors.Resolve(placement.guid, MafiaNet::VIRTUAL_WORLD_GLOBAL);
-            auto *instance = doors.Resolve(placement.guid, 17);
+            auto *global   = KCDC::Tests::TestWorld::Find<KCDC::Shared::Entities::DoorEntity>(Framework::CoreModules::GetReplication(), doors.Resolve(placement.guid, MafiaNet::VIRTUAL_WORLD_GLOBAL));
+            auto *instance = KCDC::Tests::TestWorld::Find<KCDC::Shared::Entities::DoorEntity>(Framework::CoreModules::GetReplication(), doors.Resolve(placement.guid, 17));
             if (!global || !instance) {
                 throw std::runtime_error("door materialization");
             }

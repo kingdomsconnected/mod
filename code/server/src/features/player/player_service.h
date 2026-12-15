@@ -21,7 +21,8 @@ namespace KCDC::Features::Player {
       public:
         static void Install();
         void UpdateStats();
-        bool Revive(KCDC::Shared::Entities::HumanEntity *human);
+        // Takes the body and walks the carriers itself: call with no handle held.
+        bool Revive(std::uint64_t humanNetworkId);
         void OnPlayerDisconnect(MafiaNet::PeerGuid owner);
 
         // The spawn barrier released for this connection: `playerSpawned`
@@ -33,10 +34,12 @@ namespace KCDC::Features::Player {
         bool Place(KCDC::Shared::Entities::HumanEntity *player, const glm::vec3 &position, const glm::quat &rotation);
 
         // Orders a player's own client to carry an item: made straight in their hands, or taken up from `groundItem` with the game's pick-up. A carry the server ordered is not put to `playerCarryingItem` when it reports in -- the order was the decision. False when the player may not carry (`ItemCarryRefusal`), the stack is not theirs to take (`GroundItemService::CarryRefusal`), or there is no connection to ask.
-        bool OrderItemCarry(KCDC::Shared::Entities::HumanEntity *player, const KCDC::Shared::RPC::ItemClassId &itemClass, KCDC::Shared::Entities::GroundItemEntity *groundItem);
+        // Takes the player, and the stack when `groundItemNetworkId` is not 0, itself, after asking whether they ride: call with no handle held.
+        bool OrderItemCarry(std::uint64_t playerNetworkId, const KCDC::Shared::RPC::ItemClassId &itemClass, std::uint64_t groundItemNetworkId);
 
         // Ends the item carry `carrier` is recorded as holding: clears the record everyone else replays, puts the item down as a carryable prop when it went to the ground, and raises `playerPutDownItem`.
-        void EndItemCarry(KCDC::Shared::Entities::HumanEntity *carrier, bool dropped, const KCDC::Shared::RPC::PlayerCarryItem *report);
+        // Takes the carrier itself and puts the stack down with it let go: call with no handle held.
+        void EndItemCarry(std::uint64_t carrierNetworkId, bool dropped, const KCDC::Shared::RPC::PlayerCarryItem *report);
 
       private:
         struct StatSnapshot {
@@ -65,7 +68,8 @@ namespace KCDC::Features::Player {
         void ReportCarry(const KCDC::Shared::RPC::PlayerCarry &report, MafiaNet::PeerGuid owner);
 
         // Ends the carry `carrier` is recorded as holding: clears the record everyone else replays and raises `playerPutDown`. The carrier's client is told to let go too when `orderClient` -- when its own game is not the one that ended it.
-        static void EndCarry(KCDC::Shared::Entities::HumanEntity *carrier, bool orderClient);
+        // Takes the carrier itself: call with no handle held.
+        static void EndCarry(std::uint64_t carrierNetworkId, bool orderClient);
 
         // A carrier's own client took an item into their arms or stopped carrying one. The carrier is the sending connection.
         void ReportItemCarry(const KCDC::Shared::RPC::PlayerCarryItem &report, MafiaNet::PeerGuid owner);
@@ -76,8 +80,8 @@ namespace KCDC::Features::Player {
         // Answers a carry its client already started with a refusal: let go at once, and an item taken up from a stack goes back to it.
         void RefuseItemCarry(KCDC::Shared::Entities::HumanEntity *carrier, std::uint64_t groundItemNetworkId);
 
-        // What `ItemCarryRefusal` judges this player by.
-        static KCDC::Shared::Game::ItemCarryState CarryStateOf(KCDC::Shared::Entities::HumanEntity &player);
+        // What `ItemCarryRefusal` judges this player by. Whether they ride is asked beforehand, with nothing held: it walks the horses.
+        static KCDC::Shared::Game::ItemCarryState CarryStateOf(const KCDC::Shared::Entities::HumanEntity &player, bool mounted);
 
         /** A carry the server ordered and has not seen reported yet, by the carrier's network id. */
         struct ItemCarryOrder {

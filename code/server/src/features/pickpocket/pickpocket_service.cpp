@@ -1,6 +1,7 @@
 #include "features/pickpocket/pickpocket_service.h"
 
 #include "core/server.h"
+#include "core/tick_rpc.h"
 #include "features/pickpocket/pickpocket_scripting.h"
 #include "features/player/player_roster.h"
 #include "shared/features/player/player_entity.h"
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <iterator>
 #include <map>
+#include <string>
 #include <utility>
 
 namespace KCDC::Features::Pickpocket {
@@ -69,25 +71,24 @@ namespace KCDC::Features::Pickpocket {
         }
         _installed = true;
 
-        net->RegisterRPC<Shared::RPC::PickpocketRequest>([this](const Shared::RPC::PickpocketRequest &request, MafiaNet::Packet *packet) {
-            OnRequest(request, packet);
+        KCDC::Core::RegisterTickRPC<Shared::RPC::PickpocketRequest>([this](const Shared::RPC::PickpocketRequest &request, Framework::Networking::Sender sender) {
+            OnRequest(request, sender);
         });
-        net->RegisterRPC<Shared::RPC::PickpocketResult>([this](const Shared::RPC::PickpocketResult &result, MafiaNet::Packet *packet) {
-            OnResult(result, packet);
+        KCDC::Core::RegisterTickRPC<Shared::RPC::PickpocketResult>([this](const Shared::RPC::PickpocketResult &result, Framework::Networking::Sender sender) {
+            OnResult(result, sender);
         });
     }
 
-    void PickpocketService::OnRequest(const Shared::RPC::PickpocketRequest &request, MafiaNet::Packet *packet) {
+    void PickpocketService::OnRequest(const Shared::RPC::PickpocketRequest &request, const Framework::Networking::Sender &sender) {
         auto *replication = Framework::CoreModules::GetReplication();
         auto *net         = Framework::CoreModules::GetNetworkPeer();
-        if (packet == nullptr || !request.IsSane() || replication == nullptr || net == nullptr) {
+        if (!request.IsSane() || replication == nullptr || net == nullptr) {
             return;
         }
-        auto *thief = replication->GetViewerAs<Shared::Entities::HumanEntity>(MafiaNet::ToPeerGuid(packet->guid));
-        if (thief == nullptr) {
+        const std::uint64_t thiefId = sender.Avatar();
+        if (thiefId == 0 || !KCDC::Core::EntityWorld().Is<Shared::Entities::HumanEntity>(thiefId)) {
             return;
         }
-        const std::uint64_t thiefId = thief->GetNetworkID();
         const std::uint64_t now     = Now();
         auto [last, first]          = _lastRequestAt.try_emplace(thiefId, now);
         if (!first && now - last->second < kMinRequestIntervalMs) {
@@ -101,12 +102,28 @@ namespace KCDC::Features::Pickpocket {
             it = it->second.thiefId == thiefId ? _attempts.erase(it) : std::next(it);
         }
 
-        Shared::Entities::HumanEntity *victim = Player::Players::Find(request.victimNetworkId);
-        if (victim == nullptr || victim == thief || IsVictim(request.victimNetworkId)) {
+        const std::uint64_t victimId = Player::Players::Find(request.victimNetworkId);
+        if (victimId == 0 || victimId == thiefId || IsVictim(request.victimNetworkId)) {
             SendVerdict(thiefId, request.requestId, Shared::RPC::PickpocketRefusal::Unavailable, {});
             return;
         }
-        if (glm::distance(thief->position, victim->position) > kMaxReach) {
+        // Both bodies are read under one handle and let go before scripts are asked.
+        float distance = 0.0F;
+        std::string thiefName;
+        std::string victimName;
+        {
+            auto [thief, victim] = KCDC::Core::EntityWorld().Read<Shared::Entities::HumanEntity, Shared::Entities::HumanEntity>(thiefId, victimId);
+            if (!thief || !victim) {
+                thief.Reset();
+                victim.Reset();
+                SendVerdict(thiefId, request.requestId, Shared::RPC::PickpocketRefusal::Unavailable, {});
+                return;
+            }
+            distance   = glm::distance(thief->position, victim->position);
+            thiefName  = thief->nickname;
+            victimName = victim->nickname;
+        }
+        if (distance > kMaxReach) {
             SendVerdict(thiefId, request.requestId, Shared::RPC::PickpocketRefusal::TooFar, {});
             return;
         }
@@ -150,22 +167,22 @@ namespace KCDC::Features::Pickpocket {
             attempt.offer.push_back({line.itemClass, amount});
         }
 
-        Framework::Logging::GetLogger(kLogger)->info("'{}' is picking the pocket of '{}' (attempt {})", thief->nickname, victim->nickname, attempt.attemptId);
+        Framework::Logging::GetLogger(kLogger)->info("'{}' is picking the pocket of '{}' (attempt {})", thiefName, victimName, attempt.attemptId);
         _attempts.insert_or_assign(attempt.attemptId, std::move(attempt));
         SendVerdict(thiefId, request.requestId, Shared::RPC::PickpocketRefusal::None, stock);
     }
 
-    void PickpocketService::OnResult(const Shared::RPC::PickpocketResult &result, MafiaNet::Packet *packet) {
+    void PickpocketService::OnResult(const Shared::RPC::PickpocketResult &result, const Framework::Networking::Sender &sender) {
         auto *replication = Framework::CoreModules::GetReplication();
         auto *net         = Framework::CoreModules::GetNetworkPeer();
-        if (packet == nullptr || !result.IsSane() || replication == nullptr || net == nullptr) {
+        if (!result.IsSane() || replication == nullptr || net == nullptr) {
             return;
         }
-        auto *thief = replication->GetViewerAs<Shared::Entities::HumanEntity>(MafiaNet::ToPeerGuid(packet->guid));
-        if (thief == nullptr) {
+        const std::uint64_t thiefId = sender.Avatar();
+        if (thiefId == 0 || !KCDC::Core::EntityWorld().Is<Shared::Entities::HumanEntity>(thiefId)) {
             return;
         }
-        Attempt *found = FindByThief(thief->GetNetworkID(), result.requestId);
+        Attempt *found = FindByThief(thiefId, result.requestId);
         if (found == nullptr) {
             return;
         }
@@ -185,9 +202,13 @@ namespace KCDC::Features::Pickpocket {
     void PickpocketService::Settle(const Attempt &attempt, const std::vector<Shared::RPC::PickpocketItem> &claim, std::uint64_t now) {
         // The thief's own word that it stole: held against how long the
         // charge takes and where the two bodies are now.
-        const auto *thiefBody  = Player::Players::Find(attempt.thiefId);
-        const auto *victimBody = Player::Players::Find(attempt.victimId);
-        const auto refusal     = thiefBody == nullptr || victimBody == nullptr ? std::string("unavailable") : KCDC::Features::Inventory::InventoryGameplay::TheftRefusal(attempt.offeredAt, now, thiefBody->position, thiefBody->GetVirtualWorld(), victimBody->position, victimBody->GetVirtualWorld());
+        std::string refusal = "unavailable";
+        {
+            auto [thiefBody, victimBody] = KCDC::Core::EntityWorld().Read<Shared::Entities::HumanEntity, Shared::Entities::HumanEntity>(attempt.thiefId, attempt.victimId);
+            if (thiefBody && victimBody) {
+                refusal = KCDC::Features::Inventory::InventoryGameplay::TheftRefusal(attempt.offeredAt, now, thiefBody->position, thiefBody->GetVirtualWorld(), victimBody->position, victimBody->GetVirtualWorld());
+            }
+        }
         if (!refusal.empty()) {
             Framework::Logging::GetLogger(kLogger)->warn("Attempt {} theft refused: {}", attempt.attemptId, refusal);
             Scripting::Events::PlayerPickpocketed(attempt.thiefId, attempt.victimId, {});
@@ -239,16 +260,23 @@ namespace KCDC::Features::Pickpocket {
     }
 
     void PickpocketService::SendVerdict(std::uint64_t thiefId, std::uint32_t requestId, Shared::RPC::PickpocketRefusal refusal, const std::vector<Shared::RPC::PickpocketItem> &items) const {
-        auto *net                            = Framework::CoreModules::GetNetworkPeer();
-        Shared::Entities::HumanEntity *thief = Player::Players::Find(thiefId);
-        if (net == nullptr || thief == nullptr) {
+        auto *net = Framework::CoreModules::GetNetworkPeer();
+        if (net == nullptr) {
             return;
+        }
+        MafiaNet::PeerGuid owner = MafiaNet::UNASSIGNED_PEER_GUID;
+        {
+            auto thief = KCDC::Core::EntityWorld().Read<Shared::Entities::HumanEntity>(thiefId);
+            if (!thief) {
+                return;
+            }
+            owner = thief->ownerGUID;
         }
         Shared::RPC::PickpocketVerdict verdict;
         verdict.requestId = requestId;
         verdict.refusal   = static_cast<std::uint8_t>(refusal);
         verdict.items     = items;
-        net->SendRPC(verdict, MafiaNet::ToGuid(thief->ownerGUID), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        net->SendRPC(verdict, MafiaNet::ToGuid(owner), MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
     }
 
     PickpocketService::Attempt *PickpocketService::FindByThief(std::uint64_t thiefId, std::uint32_t requestId) {

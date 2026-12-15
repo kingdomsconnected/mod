@@ -1,5 +1,6 @@
 #pragma once
 
+#include <networking/replication/world.h>
 #include <unordered_map>
 
 #include "shared/features/cart/cart_entity.h"
@@ -26,7 +27,7 @@ namespace KCDC::Scripting {
         Cart(std::uint64_t networkId): Framework::Scripting::Builtins::Entity(networkId) {}
 
         // The live cart, or nullptr once it has been despawned.
-        Shared::Entities::CartEntity *ResolveCart() const;
+        Framework::Networking::Replication::Ref<Shared::Entities::CartEntity> ResolveCart() const;
 
         std::string GetBlueprint() const;
 

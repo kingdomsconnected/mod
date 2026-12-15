@@ -3,6 +3,7 @@
 #include "core/server.h"
 #include "features/npc/npc_inventory_module.h"
 #include "features/npc/npc_verbs.h"
+#include "test_world.h"
 
 #include <core_modules.h>
 #include <filesystem>
@@ -176,27 +177,27 @@ int RunNpcApiSuite() {
         )");
         auto *replication         = Framework::CoreModules::GetReplication();
         std::uint64_t destroyedId = 0;
-        replication->ForEach<KCDC::Shared::Entities::NpcEntity>([&](auto *npc) {
+        for (const std::uint64_t id : replication->GetWorld().IdsOf<KCDC::Shared::Entities::NpcEntity>()) {
             if (destroyedId == 0) {
-                destroyedId = npc->GetNetworkID();
+                destroyedId = id;
             }
-        });
+        }
         check("globalThis.stale = Npc.getById(" + std::to_string(destroyedId) + ");");
-        replication->DestroyEntity(replication->GetEntity<KCDC::Shared::Entities::NpcEntity>(destroyedId));
+        KCDC::Tests::TestWorld::Destroy(replication, KCDC::Tests::TestWorld::Find<KCDC::Shared::Entities::NpcEntity>(replication, destroyedId));
         check(R"(
             assert(Inventory.get(stale) === null && stale.getInventory() === null, "stale owners cannot read retained stock before the next tick");
             assert(!Inventory.add(stale, { item: meat, amount: 1 }).ok, "stale owners cannot mutate stock");
         )");
         std::vector<std::uint64_t> owned;
-        replication->ForEach<KCDC::Shared::Entities::NpcEntity>([&](auto *npc) {
-            owned.push_back(npc->GetNetworkID());
-        });
+        for (const std::uint64_t id : replication->GetWorld().IdsOf<KCDC::Shared::Entities::NpcEntity>()) {
+            owned.push_back(id);
+        }
         if (owned.empty() || !server.GetScriptingModule()->GetResourceManager()->StopResource("npc")) {
             throw std::runtime_error("resource teardown fixture failed");
         }
         KCDC::Features::Npc::NpcInventoryModule::Get().Update();
         for (const auto id : owned) {
-            if (replication->GetEntity<KCDC::Shared::Entities::NpcEntity>(id) != nullptr || KCDC::Features::Npc::NpcInventoryModule::Get().Find(id) != nullptr || !KCDC::Features::Npc::NpcInventoryModule::Get().ScriptGet(id).is_null()) {
+            if (KCDC::Tests::TestWorld::Find<KCDC::Shared::Entities::NpcEntity>(replication, id) != nullptr || KCDC::Features::Npc::NpcInventoryModule::Get().Find(id) != nullptr || !KCDC::Features::Npc::NpcInventoryModule::Get().ScriptGet(id).is_null()) {
                 throw std::runtime_error("resource teardown retained NPC stock");
             }
         }
