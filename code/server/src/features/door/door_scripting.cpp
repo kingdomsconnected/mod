@@ -15,6 +15,7 @@
 
 #include <core_modules.h>
 #include <networking/replication/replication_manager.h>
+#include <scripting/v8pp_types.h>
 
 #include <v8pp/convert.hpp>
 
