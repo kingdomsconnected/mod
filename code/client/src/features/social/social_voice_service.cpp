@@ -8,6 +8,7 @@
 #include "features/ui/ui_hud_elements.h"
 #include "common/module_support.h"
 #include "sdk/wh/c_wh_fmod_studio_wrapper.h"
+#include "sdk/wh/entitymodule/c_human.h"
 
 #include <core_modules.h>
 #include <networking/replication/client_entities.h>
@@ -17,6 +18,7 @@
 #include <voice/client/voice_client.h>
 
 #include <algorithm>
+#include <cmath>
 
 namespace KCDC::Features::Social {
     namespace {
@@ -355,8 +357,9 @@ namespace KCDC::Features::Social {
 
     void VoiceService::PublishWorld(const Framework::Voice::ListenerTransform &listener, const Framework::Voice::SpeakerPlacement *speakers, std::size_t count) {
         // Unused: FMOD already mixes against the listener the game pushed, and
-        // PublishListener hands that same pose back to the framework. Stating
-        // a listener of our own here would start a disagreement.
+        // PublishListener hands the framework the pose voice is heard from.
+        // Stating a listener of our own here would start a disagreement.
+        // In Character mode the talkers move instead, by `_earToCamera`.
         (void)listener;
 
         Framework::Voice::VoiceClient *voice = Framework::CoreModules::GetVoiceClient();
@@ -383,7 +386,7 @@ namespace KCDC::Features::Social {
                 continue;
             }
 
-            slot->Place(speakers[i].position, speakers[i].range, fullVolumeFraction, muffled[static_cast<std::size_t>(slot - _voices.data())]);
+            slot->Place(speakers[i].position + _earToCamera, speakers[i].range, fullVolumeFraction, muffled[static_cast<std::size_t>(slot - _voices.data())]);
             placed[static_cast<std::size_t>(slot - _voices.data())] = true;
         }
 
@@ -419,7 +422,32 @@ namespace KCDC::Features::Social {
         listener.forward  = FromFmod(attributes.forward);
         listener.up       = FromFmod(attributes.up);
 
+        // Character mode keeps the camera's orientation -- a camera behind the
+        // character looks the way they do -- and moves only the position. With
+        // no body yet, the camera is the only listener there is.
+        _earToCamera = glm::vec3(0.0f);
+        glm::vec3 eye;
+        if (_listenerMode == VoiceListenerMode::Character && LocalEye(eye)) {
+            _earToCamera      = listener.position - eye;
+            listener.position = eye;
+        }
+
         Framework::CoreModules::GetVoiceClient()->SetListenerTransform(listener);
+    }
+
+    bool VoiceService::LocalEye(glm::vec3 &eye) {
+        SDK::wh::entitymodule::C_Human *actor = KCDC::Common::LocalHumanActor();
+        if (actor == nullptr || actor->GetEntity() == nullptr) {
+            return false;
+        }
+
+        const SDK::Vec3 world = actor->GetEntity()->GetWorldTM().TransformPoint(actor->GetLocalEyePos());
+        if (!std::isfinite(world.x) || !std::isfinite(world.y) || !std::isfinite(world.z)) {
+            return false;
+        }
+
+        eye = glm::vec3(world.x, world.y, world.z);
+        return true;
     }
 
     void VoiceService::UpdateTransmit() {
