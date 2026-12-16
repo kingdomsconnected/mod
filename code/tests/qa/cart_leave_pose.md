@@ -17,8 +17,9 @@ Every fixture line goes to chat and to the server log with `[cartqa]`.
 1. Five seconds after the player is ready the fixture spawns a `cart_b` in
    front of them and seats them at the reins. On open ground (`/tp 900 3300`
    then `/cartqa setup`), trot for 20-30 s, stop and climb down at once.
-2. `driving` lines track the server's pose during the drive; the distance to
-   the player is the lead point's offset, a few metres.
+2. Check the `driving` lines. The lead point should stay within a few metres
+   of the player. Include a slope and check that the reported height changes
+   with the ground. Stay still for eight seconds after climbing down.
 3. `climbed down +0 s`, `+2.6 s` and `+8 s` must stay at that same few
    metres; before the fix a loaded server could report 6-19 m and never
    catch up. When the server's pose had fallen behind, the server log reads
@@ -29,5 +30,12 @@ Every fixture line goes to chat and to the server log with `[cartqa]`.
    and press E. The server seats you (`<name> entered seat ...`) though you
    stand metres from the lead point, as the distance is now measured from
    the cart's body.
+
+Repeat with `/cartqa setup wagon_b_covered`. To simulate stale uploads on
+either model, use `/cartqa churn` once seated, before setting off. This
+alternates the speed cap every 10 ms so the server can reject uploads from
+an earlier state. Confirm the logged distance grows beyond 8 m while
+driving, then stop and climb down. The same post-exit checks must pass.
+Churn stops on driver exit, on setup, or with `/cartqa churn off`.
 
 Stop the server and the game, and release both slots, when finished.
