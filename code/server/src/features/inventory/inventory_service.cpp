@@ -531,7 +531,9 @@ namespace KCDC::Features::Inventory {
             return;
         }
         std::vector<InventoryRow> spent;
-        const auto result = InventoryGameplay::Consume(session.inventory, kind, session.loaded, units, &spent);
+        // A break only changes inventory. It grants no item-use effects,
+        // ammunition recovery or permission to unlock the target.
+        const auto result = InventoryGameplay::Consume(session.inventory, kind, session.loaded, units, kind == InventoryConsumption::Lockpick ? nullptr : &spent);
         AnswerConsume(session, request, result.ok, result.code);
         if (!result.ok) {
             Framework::Logging::GetLogger(kLogger)->debug("Player {} spend refused: {}", session.playerId, result.code);

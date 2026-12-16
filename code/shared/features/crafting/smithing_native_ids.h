@@ -1,5 +1,7 @@
 #pragma once
 
+#include "shared/game/item_classes.h"
+
 #include <cstdint>
 
 namespace KCDC::Shared::Crafting {
@@ -23,6 +25,6 @@ namespace KCDC::Shared::Crafting {
         // ConsumeRecipeMaterials 0x1812C1950 removes, not returns, this share.
         static constexpr float kFailureMaterialLoss = 0.5F;
         // RPG slot 73 0x180B68718 grants 1..derived-189 of this class.
-        static constexpr const char *kLockpick = "8d76f58e-a521-4205-a7e8-9ac077eee5f0";
+        static constexpr const char *kLockpick = KCDC::Shared::Game::kPlayerLockpick;
     };
 } // namespace KCDC::Shared::Crafting

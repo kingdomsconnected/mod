@@ -22,6 +22,7 @@ namespace KCDC::Features::Inventory {
     enum class InventoryConsumption : std::uint8_t {
         Use,  // eating, drinking, potions and ointments
         Shot, // one fired arrow, bolt or ball
+        Lockpick,
     };
 
     /** One line of what a victim's pockets offer a thief: a class and how many of it. */
@@ -68,7 +69,7 @@ namespace KCDC::Features::Inventory {
          */
         static const char *UseKind(const std::string &itemClass);
 
-        /** `{ request, kind: "use" | "shot", units: [{ id, amount }] }` from the owner; a `revision` it sends is not read. */
+        /** `{ request, kind: "use" | "shot" | "lockpick", units: [{ id, amount }] }` from the owner; a `revision` it sends is not read. */
         static bool ReadConsume(const nlohmann::json &message, std::string &request, InventoryConsumption &kind, std::vector<InventoryUnit> &units);
         /**
          * `{ request, kind: "repair", equipment: [{ id, before, after, equipped }],
@@ -90,7 +91,7 @@ namespace KCDC::Features::Inventory {
          */
         static std::vector<InventoryCredit> Prepared(const Inventory &inventory, KCDC::Shared::Game::PreparationKind kind, const std::vector<InventoryUnit> &units);
         /**
-         * Spends what one native use or shot took, all or nothing; `spent`
+         * Spends one use, shot or broken pick atomically. `spent`
          * receives each unit's row as it was. Any revision is accepted: the
          * exact units bound what can leave. A shot spends only rows in
          * `loaded`, the ammunition that has been in the quiver: the game loads

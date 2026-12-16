@@ -117,6 +117,9 @@ namespace KCDC::Features::Inventory {
     }
 
     bool InventoryGameplay::IsConsumableClass(const std::string &itemClass, InventoryConsumption kind) {
+        if (kind == InventoryConsumption::Lockpick) {
+            return itemClass == KCDC::Shared::Game::kPlayerLockpick;
+        }
         const auto category = Category(itemClass);
         if (kind == InventoryConsumption::Shot) {
             return category == "Ammo";
@@ -144,11 +147,11 @@ namespace KCDC::Features::Inventory {
             return false;
         }
         const auto &name = message.at("kind").get_ref<const std::string &>();
-        if ((name != "use" && name != "shot") || !ReadOwnerUnits(message, units)) {
+        if ((name != "use" && name != "shot" && name != "lockpick") || !ReadOwnerUnits(message, units)) {
             return false;
         }
         request = message.at("request").get<std::string>();
-        kind    = name == "shot" ? InventoryConsumption::Shot : InventoryConsumption::Use;
+        kind    = name == "lockpick" ? InventoryConsumption::Lockpick : name == "shot" ? InventoryConsumption::Shot : InventoryConsumption::Use;
         return true;
     }
 
@@ -238,6 +241,9 @@ namespace KCDC::Features::Inventory {
         if (units.empty() || units.size() > kMaximumConsumedUnits) {
             return {false, "invalidItems"};
         }
+        if (kind == InventoryConsumption::Lockpick && (units.size() != 1 || units.front().amount != 1)) {
+            return {false, "invalidAmount"};
+        }
         const std::uint32_t limit = kind == InventoryConsumption::Shot ? kMaximumShotAmount : kMaximumUseAmount;
         std::uint32_t total       = 0;
         std::vector<InventoryRow> rows;
@@ -260,7 +266,7 @@ namespace KCDC::Features::Inventory {
         }
         // The named units bound the spend on their own: wear moves the revision
         // all through a fight, and the meal or the shot has already happened.
-        auto result = inventory.Remove(units, std::nullopt, kind == InventoryConsumption::Shot ? "shot" : "use");
+        auto result = inventory.Remove(units, std::nullopt, kind == InventoryConsumption::Lockpick ? "lockpick" : kind == InventoryConsumption::Shot ? "shot" : "use");
         if (result.ok && spent != nullptr) {
             *spent = std::move(rows);
         }

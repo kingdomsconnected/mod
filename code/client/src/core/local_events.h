@@ -62,7 +62,7 @@ namespace KCDC::Core {
         /** A drying rack, smokehouse or fire converted `count` units (negative: every unit) of the local player's `stacks`, now gone. Game thread, inside the conversion. */
         void NativeItemsPrepared(SDK::wh::entitymodule::E_PrepareFood::Type preparation, const std::vector<std::uint64_t> &stacks, std::int32_t count);
         /** The game added `item` to `holder`, moved it out, or took it away. Any thread. */
-        void NativeInventoryChanged(const SDK::wh::entitymodule::C_ItemHolder *holder, const SDK::wh::entitymodule::C_Item *item);
+        void NativeInventoryChanged(const SDK::wh::entitymodule::C_ItemHolder *holder, const SDK::wh::entitymodule::C_Item *item, bool lockpickRemoval = false);
         /** A native armor or weapon-slot mutation; sampled on the next tick. */
         void NativeEquipmentChanged(const SDK::wh::entitymodule::C_Item *item);
         /** A native drop of the local player's item; true when it was asked of the server instead. */
