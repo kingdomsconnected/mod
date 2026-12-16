@@ -33,6 +33,12 @@ name: Release
 # The tested Linux server is repackaged as the public GHCR image once the
 # release is published; nothing is compiled there. See docs/server-container.md.
 #
+# The Windows binaries are Authenticode-signed in build-windows, so a promoted
+# artifact is already signed, and re-verified in package-publish before anything
+# is published. Signing goes through the MafiaHub code signing relay with
+# `mafiahub-services sign`; the signing credentials live in MafiaHub Services,
+# not here.
+#
 # The scripting declarations are published to npm as @kingdomsconnected/types at
 # the release version (a prerelease under the `next` dist-tag), and the gamemode
 # shipped in each bundle depends on that exact version: `npm ci` inside it
@@ -45,7 +51,10 @@ name: Release
 #
 # Required repository secrets:
 #   KCDC_BUILD_UPLOAD_TOKEN   - MafiaHub build upload token, for publishing the
-#                               client bundle and the release archive.
+#                               client bundle and the release archive. Also
+#                               authorizes Authenticode signing through the
+#                               MafiaHub code signing relay; the mod must have
+#                               code signing enabled in MafiaHub Services.
 #   KCDC_BUILD_DOWNLOAD_TOKEN - MafiaHub build download token, compiled into the
 #                               launcher so it can patch an installation.
 #   SENTRY_AUTH_TOKEN         - Optional. Only used when SENTRY_ORG and
@@ -104,6 +113,14 @@ env:
   # an S3/R2 or NuGet store to get a cache that is actually shared across tags,
   # architectures and projects.
   VCPKG_BINARY_SOURCES: ${{ vars.VCPKG_BINARY_SOURCES || 'clear;x-gha,readwrite' }}
+  # Authenticode signing. The CLI pins jsign by the SHA-256 of its jar; it is
+  # pinned apart from scripting-api/services-cli.version so signing does not move
+  # the documentation tooling. The root is the Microsoft Identity Verification
+  # Root CA 2020 (DER, from Microsoft PKI): the Artifact Signing chain and its
+  # time stamps end there, and Ubuntu's trust store does not carry it.
+  SIGNING_CLI_VERSION: "0.11.0"
+  MS_SIGNING_ROOT_SHA256: "5367f20c7ade0e2bca790915056d086b720c33c1fa2a2661acf787e3292e1270"
+  CODE_SIGNED_FILES: "KCDCClient.dll KCDCLauncher.exe MafiaHubUpdater.exe FrameworkLoaderData.dll cef_subprocess.exe epic_sign_in.exe KCDCServer.exe"
 
 # The org's self-hosted fleet is Windows only, so the two MSVC builds are the
 # only jobs that leave GitHub's hosted runners. Everything Linux -- plan, the
@@ -640,6 +657,54 @@ jobs:
           }
           Write-Host "Client carries version $core."
 
+      - name: Set up Java (jsign)
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # One run over every file, so the relay sees one chain fetch and one signature
+      # per file. The CLI hands the token to jsign through its environment, never
+      # its arguments, and replaces any signature a file on the self-hosted
+      # runner's persistent build tree already carries. Signing comes before the
+      # symbols are collected and the bundles staged, so both carry signed files.
+      - name: Sign Windows binaries
+        shell: powershell
+        env:
+          MAFIAHUB_BUILD_UPLOAD_TOKEN: ${{ secrets.KCDC_BUILD_UPLOAD_TOKEN }}
+          KCDC_SERVICES_API_URL: ${{ vars.KCDC_SERVICES_API_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:MAFIAHUB_BUILD_UPLOAD_TOKEN) { throw 'KCDC_BUILD_UPLOAD_TOKEN is not set' }
+          if (-not $env:KCDC_SERVICES_API_URL)       { throw 'KCDC_SERVICES_API_URL is not set' }
+
+          $files = @($env:CODE_SIGNED_FILES -split '\s+' | Where-Object { $_ } | ForEach-Object { Join-Path 'build-windows/bin' $_ })
+          $missing = $files | Where-Object { -not (Test-Path -LiteralPath $_) }
+          if ($missing) { throw "Missing from build-windows/bin: $($missing -join ', ')" }
+
+          & npx --yes "@mafiahub/services-cli@$($env:SIGNING_CLI_VERSION)" sign --api-url $env:KCDC_SERVICES_API_URL @files
+          if ($LASTEXITCODE -ne 0) { throw "mafiahub-services sign failed with exit code $LASTEXITCODE" }
+
+      - name: Verify Windows signatures
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bad = @()
+          foreach ($f in ($env:CODE_SIGNED_FILES -split '\s+' | Where-Object { $_ })) {
+            $sig = Get-AuthenticodeSignature -FilePath (Join-Path 'build-windows/bin' $f)
+            if ($sig.Status -ne 'Valid') {
+              $bad += "${f}: status $($sig.Status)"
+            } elseif ($null -eq $sig.TimeStamperCertificate) {
+              $bad += "${f}: no timestamp"
+            } else {
+              Write-Host "${f}: signed by $($sig.SignerCertificate.Subject), timestamped"
+            }
+          }
+          if ($bad) {
+            $bad | ForEach-Object { Write-Host "::error::$_" }
+            throw "$($bad.Count) file(s) failed signature verification"
+          }
+
       # Collect debug files for private crash symbolication in Sentry. The
       # Windows server reports to the same project, so include its PDB too.
       - name: Collect client symbols
@@ -977,7 +1042,8 @@ jobs:
     # normally skip this job too. A status-check function in the condition
     # overrides that, so guard on failure explicitly.
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') }}
-    runs-on: ubuntu-latest
+    # Pinned: the signature check assumes the osslsigncode 2.8 that 24.04 ships.
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
       actions: read
@@ -1105,6 +1171,45 @@ jobs:
             echo "zip=${NAME}.zip"
             echo "size=$(du -h "${NAME}.zip" | cut -f1)"
           } >> "$GITHUB_OUTPUT"
+
+      # Whatever built the bundle, the Windows binaries must carry a valid
+      # signature and a time stamp before anything is published. -ignore-cdp
+      # skips the online CRL fetch so a slow Microsoft endpoint cannot fail a
+      # release; build-windows already did the full chain check.
+      - name: Verify release signatures
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y osslsigncode
+          CRT="${RUNNER_TEMP}/ms-identity-verification-root-2020.crt"
+          PEM="${RUNNER_TEMP}/ms-identity-verification-root-2020.pem"
+          curl -fsSL -o "${CRT}" "https://www.microsoft.com/pkiops/certs/Microsoft%20Identity%20Verification%20Root%20Certificate%20Authority%202020.crt"
+          ACTUAL="$(sha256sum "${CRT}" | cut -d' ' -f1)"
+          if [ "${ACTUAL}" != "${MS_SIGNING_ROOT_SHA256}" ]; then
+            echo "::error::The Microsoft root certificate hashes to ${ACTUAL}, expected ${MS_SIGNING_ROOT_SHA256}."
+            exit 1
+          fi
+          openssl x509 -inform DER -in "${CRT}" -out "${PEM}"
+
+          FAILED=0
+          for FILE in ${CODE_SIGNED_FILES}; do
+            if [ "${FILE}" = "KCDCServer.exe" ]; then
+              TARGET="${NAME}/server/${FILE}"
+            else
+              TARGET="${NAME}/client/${FILE}"
+            fi
+            # osslsigncode 2.8 osslsigncode.c:2692 prints this line once the timestamp countersignature verified
+            # against -TSA-CAfile, and :2700 prints "Timestamp is not available" when there is none.
+            if OUTPUT="$(osslsigncode verify -CAfile "${PEM}" -TSA-CAfile "${PEM}" -ignore-cdp -in "${TARGET}" 2>&1)" \
+              && grep -qxF "Timestamp Server Signature verification: ok" <<<"${OUTPUT}"; then
+              echo "${TARGET}: signature and timestamp verified"
+            else
+              echo "::error::${TARGET} failed signature or timestamp verification"
+              echo "${OUTPUT}"
+              FAILED=1
+            fi
+          done
+          exit "${FAILED}"
 
       - name: Set up Node
         uses: actions/setup-node@v5
