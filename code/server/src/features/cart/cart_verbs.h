@@ -2,6 +2,7 @@
 
 #include "shared/features/cart/cart_entity.h"
 #include "shared/features/cart/cart_seat.h"
+#include "shared/features/player/player_entity.h"
 #include "shared/game/cart_blueprints.h"
 
 #include <mafianet/virtual_world.h>
@@ -68,10 +69,19 @@ namespace KCDC::Features::Cart {
         // Asks the world for nothing, so the caller passes the cart it holds.
         static void MarkStage(Shared::Entities::CartEntity *cart, std::uint8_t seat, Shared::RPC::CartSeatRequest::Kind stage);
 
+        /**
+         * Stands the cart where its driver says they left it, when the
+         * request carries that and it is believable. Their client steps the
+         * cart; the server holds only the last upload it took, and would
+         * otherwise freeze that as the cart's pose once it takes it over.
+         */
+        static void StandWhereLeft(Shared::Entities::CartEntity *cart, const Shared::Entities::HumanEntity &player, std::uint64_t playerNetworkId, const Shared::RPC::CartSeatRequest &msg);
+
         // Takes a player out of whatever cart they are in, raising `cartExit`.
         // Their own client climbs down when it sees the seat go. False when
         // they were in none. Call it with no handle held.
-        static bool Unseat(std::uint64_t playerNetworkId);
+        // A client request applies only to the cart it names.
+        static bool Unseat(std::uint64_t playerNetworkId, const Shared::RPC::CartSeatRequest *request = nullptr);
 
         // Moves a cart somewhere else outright, standing, its body in line
         // with its lead; the forced state puts the driver's copy there too, and

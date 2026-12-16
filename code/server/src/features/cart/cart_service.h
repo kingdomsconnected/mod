@@ -1,8 +1,6 @@
 #pragma once
 
 #include "shared/features/cart/cart_entity.h"
-#include "shared/features/cart/cart_seat.h"
-#include "shared/features/player/player_entity.h"
 
 #include <glm/glm.hpp>
 
@@ -38,16 +36,8 @@ namespace KCDC::Features::Cart {
         bool IsBeingDestroyed(std::uint64_t cartNetworkId) const;
 
       private:
-        /** How far `point` is from the cart's body on the ground; from its lead point when its rig is unknown. */
+        /** How far `point` is from the cart's body in three dimensions; from its lead point when its rig is unknown. */
         static float BoardingDistance(const Shared::Entities::CartEntity &cart, const glm::vec3 &point);
-
-        /**
-         * Stands the cart where its driver says they left it, when the
-         * request carries that and it is believable. Their client steps the
-         * cart; the server holds only the last upload it took, and would
-         * otherwise freeze that as the cart's pose once it takes it over.
-         */
-        static void StandWhereLeft(Shared::Entities::CartEntity *cart, const Shared::Entities::HumanEntity &player, std::uint64_t playerNetworkId, const Shared::RPC::CartSeatRequest &msg);
 
         /** Whether `guid` may be answered again, taking the turn if so. */
         static bool TakeTurn(std::unordered_map<MafiaNet::PeerGuid, MafiaNet::Time> &turns, MafiaNet::PeerGuid guid, MafiaNet::Time interval);

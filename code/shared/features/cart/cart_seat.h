@@ -69,9 +69,17 @@ namespace KCDC::Shared::RPC {
 
         void Serialize(MafiaNet::BitStream *bs, bool write) {
             bs->Serialize(write, cartNetworkId);
-            bs->Serialize(write, kind);
+            // Bare requests retain their original encoding. The high bit
+            // marks the five extra floats. RPC framing can leave unread
+            // bytes after a bare request, so length alone is ambiguous.
+            constexpr std::uint8_t kDriveFlag = 0x80;
+            std::uint8_t encodedKind          = hasDrive ? static_cast<std::uint8_t>(kind | kDriveFlag) : kind;
+            bs->Serialize(write, encodedKind);
             bs->Serialize(write, seat);
-            bs->Serialize(write, hasDrive);
+            if (!write) {
+                hasDrive = (encodedKind & kDriveFlag) != 0;
+                kind     = static_cast<std::uint8_t>(encodedKind & ~kDriveFlag);
+            }
             if (hasDrive) {
                 bs->Serialize(write, lead.x);
                 bs->Serialize(write, lead.y);
@@ -82,7 +90,7 @@ namespace KCDC::Shared::RPC {
         }
 
         bool IsSane() const {
-            return kind <= static_cast<std::uint8_t>(Kind::Leaving);
+            return kind <= static_cast<std::uint8_t>(Kind::Leaving) && (!hasDrive || kind == static_cast<std::uint8_t>(Kind::Leave) || kind == static_cast<std::uint8_t>(Kind::Leaving));
         }
     };
 } // namespace KCDC::Shared::RPC

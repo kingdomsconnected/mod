@@ -421,18 +421,18 @@ namespace KCDC::Shared::Game {
     }
 
     /**
-     * How far `point` is from a cart, on the ground: from the line its body
+     * Distance in three dimensions from `point` to the line the cart body
      * covers, the lead point back past the trailing axle to the tail. A
      * covered wagon is long, and a player at its back is as near it as one
      * at its bench.
      */
-    inline float CartGroundDistance(const CartDrive &drive, float wheelbase, float tail, const glm::vec3 &point) {
+    inline float CartBodyDistance(const CartDrive &drive, float wheelbase, float tail, const glm::vec3 &point) {
         const glm::vec2 front = glm::vec2(drive.lead);
         const glm::vec2 back  = front - CartHeading(drive.bodyYaw) * (wheelbase + tail);
         const glm::vec2 along = back - front;
         const float length    = glm::dot(along, along);
         const float share     = length > 0.0F ? std::clamp(glm::dot(glm::vec2(point) - front, along) / length, 0.0F, 1.0F) : 0.0F;
-        return glm::distance(glm::vec2(point), front + along * share);
+        return glm::distance(point, glm::vec3(front + along * share, drive.lead.z));
     }
 
     /**
@@ -449,6 +449,6 @@ namespace KCDC::Shared::Game {
      * them.
      */
     inline bool IsBelievableLeavingDrive(const CartDrive &reported, float wheelbase, float tail, const glm::vec3 &driverPosition) {
-        return IsSaneCartDrive(reported) && CartGroundDistance(reported, wheelbase, tail, driverPosition) <= kCartDriverReach;
+        return IsSaneCartDrive(reported) && CartBodyDistance(reported, wheelbase, tail, driverPosition) <= kCartDriverReach;
     }
 } // namespace KCDC::Shared::Game
