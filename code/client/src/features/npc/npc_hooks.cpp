@@ -4,6 +4,7 @@
 
 #include <utils/hooking/hook_function.h>
 
+#include "core/application.h"
 #include "features/npc/npc_service.h"
 #include "features/player/native_player_module.h"
 #include "common/module_support.h"
@@ -24,8 +25,8 @@
 #include <limits>
 
 // Server-owned NPCs keep their general brain suppressed, except an animal's
-// while its simulator runs a native flee. Combat is admitted only for a
-// server-designated pair on its simulator.
+// while its simulator runs a native flee. Players can engage an attacker
+// without changing the target of its order.
 // Three more hand the game's own interaction menu over to the server: Talk on
 // the NPCs it lets players talk to, and Rob on none of its bodies. One more
 // keeps a stealth attack off them, since the pairing it needs is refused.
@@ -55,7 +56,7 @@ namespace KCDC::Features::Npc {
         }
 
         /** The entity a fighter belongs to, or 0 before its Init has run. */
-        SDK::EntityId FighterEntityId(SDK::wh::combatmodule::C_CombatActor *fighter) {
+        SDK::EntityId FighterEntityId(const SDK::wh::combatmodule::C_CombatActor *fighter) {
             if (fighter == nullptr || !fighter->IsInitialised()) {
                 return 0;
             }
@@ -108,8 +109,8 @@ namespace KCDC::Features::Npc {
         }
 
         /**
-         * Passive NPCs cannot acquire opponents. A server attack admits only
-         * its designated pair, in either direction so the victim can answer.
+         * Players may engage any active attacker. The reverse pairing
+         * still needs a server order, so assisting never redirects the NPC.
          * Null always clears a pairing during cancellation.
          *
          * Do not refuse GetOrCreateCombatActor instead: native callers can
@@ -118,10 +119,16 @@ namespace KCDC::Features::Npc {
         void __fastcall SetOpponent_Hook(SDK::wh::combatmodule::C_CombatActorOpponentManager *manager, SDK::IEntity *opponent) {
             // Null passes through untouched: it is how a pairing is cleared.
             if (manager != nullptr && opponent != nullptr) {
-                const SDK::EntityId fighterId = FighterEntityId(manager->GetCombatActor());
-                const bool opponentOwned      = NpcService::IsServerOwnedBody(opponent->GetId());
-                const bool fighterOwned       = !opponentOwned && NpcService::IsServerOwnedBody(fighterId);
-                if ((opponentOwned || fighterOwned) && !NpcService::IsCombatPair(fighterId, opponent->GetId())) {
+                const auto *fighter            = manager->GetCombatActor();
+                const SDK::EntityId fighterId  = FighterEntityId(fighter);
+                const SDK::EntityId opponentId = opponent->GetId();
+                if (KCDC::Core::gApplication != nullptr && KCDC::Core::gApplication->GetPlayerDuelService().CanEngageNpc(fighter, opponentId)) {
+                    g_setOpponentOriginal(manager, opponent);
+                    return;
+                }
+                const bool opponentOwned = NpcService::IsServerOwnedBody(opponentId);
+                const bool fighterOwned  = !opponentOwned && NpcService::IsServerOwnedBody(fighterId);
+                if ((opponentOwned || fighterOwned) && !NpcService::IsCombatPair(fighterId, opponentId)) {
                     // Asked to take one of these bodies, the call is dropped and
                     // the fighter keeps whatever it had; one of these bodies'
                     // own manager is stood down instead.

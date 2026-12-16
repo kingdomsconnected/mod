@@ -105,6 +105,9 @@ namespace KCDC::Features::Player {
         /** Whether `fighter` is a replicated player's body on this machine. */
         bool IsRemoteFighter(const SDK::wh::combatmodule::C_CombatActor *fighter) const;
 
+        /** Player against an active NPC, including replay on its simulator. */
+        bool CanEngageNpc(const SDK::wh::combatmodule::C_CombatActor *fighter, SDK::EntityId opponentId) const;
+
         /** Whether `fighter` is the local player's own. */
         bool IsLocalFighter(const SDK::wh::combatmodule::C_CombatActor *fighter) const;
 
@@ -173,7 +176,7 @@ namespace KCDC::Features::Player {
         /** Offers every remote body the picker may lock on to, after its own refresh. */
         void OfferRemoteCandidates(SDK::wh::combatmodule::C_CombatOpponentCandidates *candidates) const;
 
-        /** Whether the picker may treat `candidate` as hostile to the local fighter: a remote body it may weigh, or a server's NPC the two of them fight. */
+        /** Whether the local picker may weigh this player or attacking NPC as hostile. */
         bool IsHostileCandidate(const SDK::wh::combatmodule::C_CombatRPG *asker, const SDK::wh::combatmodule::C_CombatActor *candidate) const;
 
         /** Whether a remote body is one the picker should see; the scope below applies only to these. */

@@ -351,6 +351,10 @@ namespace KCDC::Features::Player {
                 return;
             }
             roster.AddNpc(fighter, npc->GetNetworkID(), npc->IsSimulating(), npc->spawnEpoch, npc->stateEpoch, npc->intentRevision, npc->maxHealth);
+            if (npc->IsAttacking() && npc->TargetActor() != nullptr) {
+                const bool candidate = localStanceUp && localEntity != nullptr && DistanceSq(npc->position, localPosition) < kCandidateRange * kCandidateRange;
+                roster.AddAttackingNpc(actor->GetEntityId(), candidate ? actor : nullptr);
+            }
             if (npc->alive && npc->combatStance && npc->combatStateRevision == npc->intentRevision) {
                 roster.HoldRemoteStance(fighter);
             }
@@ -598,6 +602,10 @@ namespace KCDC::Features::Player {
         return Current().IsRemote(fighter);
     }
 
+    bool PlayerDuelService::CanEngageNpc(const SDK::wh::combatmodule::C_CombatActor *fighter, SDK::EntityId opponentId) const {
+        return Current().CanEngageNpc(fighter, opponentId);
+    }
+
     bool PlayerDuelService::IsLocalFighter(const SDK::wh::combatmodule::C_CombatActor *fighter) const {
         return Current().IsLocal(fighter);
     }
@@ -761,16 +769,7 @@ namespace KCDC::Features::Player {
         if (asker == nullptr || candidate == nullptr) {
             return false;
         }
-        const Roster &roster                                = Current();
-        const SDK::wh::combatmodule::C_CombatActor *fighter = asker->GetCombatActor();
-        if (roster.IsHostileCandidate(fighter, candidate, candidate->GetOwner())) {
-            return true;
-        }
-        // A server's NPC fighting the local player: the game takes only a
-        // shared skirmish for hostility (0x180473864), which the NPC's brain
-        // would join and which never runs for it, so the picker would drop it
-        // as a target every frame.
-        return roster.IsLocal(fighter) && KCDC::Features::Npc::NpcService::IsCombatPair(fighter->GetOwner()->GetEntityId(), candidate->GetOwner()->GetEntityId());
+        return Current().IsHostileCandidate(asker->GetCombatActor(), candidate, candidate->GetOwner());
     }
 
     // --- The engine's choreography ------------------------------------------
