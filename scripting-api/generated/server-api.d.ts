@@ -768,6 +768,21 @@ declare global {
     consoleCommand: [command: string, args: string[]];
 
     /**
+     * Dispatched when a player starts speaking, as isPlayerTalking turns true.
+     */
+    playerVoiceStart: [player: Player];
+
+    /**
+     * Dispatched shortly after a player's last voice frame, as isPlayerTalking turns false. A player who disconnects while talking gets no stop, so clear them on disconnect too.
+     */
+    playerVoiceStop: [player: Player];
+
+    /**
+     * Dispatched when a player switches voice tier themselves: 0 whisper, 1 normal, 2 shout. setPlayerTier does not raise it.
+     */
+    playerVoiceTierChange: [player: Player, tier: number];
+
+    /**
      * Dispatched when a player asks to join, before the connection exists: they hold no player slot, are not counted as online, and are sent nothing -- no resource list, no download, no body. The request waits until every handler has returned and every Promise a handler returned has settled, then it is let in if a player slot is free (otherwise it is refused as full). `connection.reject()` turns it away instead, and so does a handler that throws or rejects, or handlers that have not settled within the server's admission timeout (30 seconds by default, restarted by every `connection.update()`). With no handler at all, every request is let in at once.
      */
     playerConnecting: [connection: PendingConnection];
@@ -9499,33 +9514,33 @@ declare global {
     listenerCount(eventName: string): number;
 
     /**
-     * Broadcasts a named event to every connected client's shared Events handlers.
+     * Broadcasts a named event to every connected client's shared Events handlers. Throws a RangeError when the name is over 1 KiB or the payload over 1 MiB.
      * @param eventName Client shared-event name.
-     * @param payload Optional string payload sent verbatim; other values are JSON-serialized.
+     * @param payload Optional payload. A string is sent as is and must already be JSON text: each client parses it and drops an event that does not parse. Other values are JSON-serialized. At most 1 MiB once serialized.
      */
     emitAllClients(eventName: string, payload?: unknown): void;
 
     /**
      * Registers a persistent server handler for events originating from clients; this namespace is isolated from native events.
      * @param eventName Case-sensitive event name.
-     * @param handler Resource-owned callback invoked with the emitted arguments.
+     * @param handler Resource-owned callback invoked with the sending player and the parsed payload, which is absent when the client sent none. The payload is untrusted.
      * @returns Function that removes this exact subscription.
      */
-    onClient(eventName: string, handler: EventHandler): Unsubscribe;
+    onClient(eventName: string, handler: (player: Player, payload?: unknown) => unknown | Promise<unknown>): Unsubscribe;
 
     /**
      * Registers a one-shot server handler for a client-originated event.
      * @param eventName Case-sensitive event name.
-     * @param handler Resource-owned callback invoked with the emitted arguments.
+     * @param handler Resource-owned callback invoked with the sending player and the parsed payload, which is absent when the client sent none. The payload is untrusted.
      */
-    onceClient(eventName: string, handler: EventHandler): void;
+    onceClient(eventName: string, handler: (player: Player, payload?: unknown) => unknown | Promise<unknown>): void;
 
     /**
      * Removes a matching client-originated event handler owned by the calling resource.
      * @param eventName Case-sensitive event name.
-     * @param handler Resource-owned callback invoked with the emitted arguments.
+     * @param handler Resource-owned callback invoked with the sending player and the parsed payload, which is absent when the client sent none. The payload is untrusted.
      */
-    offClient(eventName: string, handler: EventHandler): void;
+    offClient(eventName: string, handler: (player: Player, payload?: unknown) => unknown | Promise<unknown>): void;
   }
 
   /**
@@ -9811,13 +9826,18 @@ declare global {
   };
 
   /**
-   * A player asking to join, handed to `playerConnecting`. Every identifier is reported by the player's own client and is not verified by the server.
+   * A player asking to join, handed to `playerConnecting`. `accountId` is proven: the server checked the request was signed with that account's key before raising the event. Every other identifier is reported by the player's own client and is not verified by the server.
    */
   interface PendingConnection {
     /**
      * The name the player asked to join under.
      */
     readonly nickname: string;
+
+    /**
+     * The account the player proved, as `player.accountId` will read once they are in. Check bans and whitelists against it.
+     */
+    readonly accountId: string;
 
     /**
      * Steam identifier the client reported, or an empty string when it had none.
@@ -9928,6 +9948,132 @@ declare global {
   }
 
   /**
+   * Framework-owned base handle for a connected player, extended by each game or mod.
+   */
+  class BasePlayer {
+    /**
+     * Creates a wrapper for an existing connected player with this ID; it does not connect or spawn a player.
+     * @param id Network entity identifier.
+     */
+    constructor(id: number);
+
+    /**
+     * The account this player proved when they connected: 32 hex characters, the same on every server and in every session, that no other client can claim. Key saved data, ownership, bans and permissions on it. It stands for a key the player's client keeps on their computer, so a player who loses that file starts a new account. Empty once the player has left.
+     */
+    readonly accountId: string;
+
+    /**
+     * Steam identifier, or an empty string when unavailable. Reported by the player's client and not verified: a modified client can send anyone's. Show it or log it; never key ownership, bans or permissions on it, which is what `accountId` is for.
+     */
+    readonly steamId: string;
+
+    /**
+     * Epic Games account identifier, or an empty string when unavailable. Reported by the player's client and not verified: a modified client can send anyone's. Show it or log it; never key ownership, bans or permissions on it, which is what `accountId` is for.
+     */
+    readonly epicId: string;
+
+    /**
+     * Discord identifier, or an empty string when unavailable. Reported by the player's client and not verified: a modified client can send anyone's. Show it or log it; never key ownership, bans or permissions on it, which is what `accountId` is for. Discord ids are public.
+     */
+    readonly discordId: string;
+
+    /**
+     * Discord username, or an empty string when unavailable. Reported by the player's client and not verified: a modified client can send anyone's. Show it or log it; never key ownership, bans or permissions on it, which is what `accountId` is for.
+     */
+    readonly discordName: string;
+
+    /**
+     * Framework hardware identifier, or an empty string when unavailable. Reported by the player's client and not verified: a modified client can send anyone's. Show it or log it; never key ownership, bans or permissions on it, which is what `accountId` is for.
+     */
+    readonly hardwareId: string;
+
+    /**
+     * Current round-trip latency in milliseconds, or -1 when unavailable.
+     */
+    readonly ping: number;
+
+    /**
+     * Current remote network address, or an empty string when unavailable.
+     */
+    readonly ip: string;
+
+    /**
+     * Formats this player handle for logging and debugging.
+     * @returns Text containing the player's network entity ID.
+     */
+    toString(): string;
+
+    /**
+     * Checks whether this player's nametag is shown to other players.
+     * @returns True unless the nametag was hidden; false also when this game has no nametags.
+     */
+    isNametagVisible(): boolean;
+
+    /**
+     * Checks whether the health bar under this player's nametag is shown.
+     * @returns True unless the health bar was hidden; false also when this game has no nametags.
+     */
+    isNametagHealthVisible(): boolean;
+
+    /**
+     * Reads this player's nametag text override.
+     * @returns The override, or an empty string when the player's own name is drawn.
+     */
+    getNametagText(): string;
+
+    /**
+     * Reads this player's nametag color.
+     * @returns Packed 0xAARRGGBB color; opaque white when untinted.
+     */
+    getNametagColor(): number;
+
+    /**
+     * Disconnects this player from the server.
+     * @param reason Optional reason shown to the disconnected player; omitting it uses the generic kicked reason.
+     */
+    kick(reason?: string): void;
+
+    /**
+     * Emits a named script event to this player's client connection. Throws when the name is over 1 KiB or the payload over 1 MiB.
+     * @param eventName Client event name.
+     * @param payloadJson Optional JSON payload forwarded verbatim to the owning client, at most 1 MiB.
+     */
+    emit(eventName: string, payloadJson?: string): void;
+
+    /**
+     * Returns this player's current remote network address.
+     * @returns Address string, or an empty string when the player or peer is unavailable.
+     */
+    getIP(): string;
+
+    /**
+     * Shows or hides the name over this player's head for every other player. The health bar has its own switch, and each player can still hide all nametags locally.
+     * @param visible True to show this player's nametag to everyone, false to hide it.
+     */
+    setNametagVisible(visible: boolean): void;
+
+    /**
+     * Shows or hides the health bar under this player's nametag, leaving the name itself alone.
+     * @param visible True to show the health bar under this player's name, false to hide it.
+     */
+    setNametagHealthVisible(visible: boolean): void;
+
+    /**
+     * Overrides the text drawn on this player's nametag.
+     * @param text Text to show instead of the player's name, cut to 64 bytes; empty or omitted restores the name.
+     */
+    setNametagText(text?: string): void;
+
+    /**
+     * Tints the text on this player's nametag.
+     * @param color Packed 0xAARRGGBB color.
+     */
+    setNametagColor(color: number): void;
+  }
+
+  interface BasePlayer extends Entity {}
+
+  /**
    * Arbitrary key/value state attached to one replicated entity, reached as `entity.state`. Keys set on the server replicate to every client that can currently see the entity.
    */
   class StateBag {
@@ -9983,127 +10129,6 @@ declare global {
      */
     remove(key: string): boolean;
   }
-
-  /**
-   * Framework-owned base handle for a connected player, extended by each game or mod.
-   */
-  class BasePlayer {
-    /**
-     * Creates a wrapper for an existing connected player with this ID; it does not connect or spawn a player.
-     * @param id Network entity identifier.
-     */
-    constructor(id: number);
-
-    /**
-     * Authenticated Steam identifier, or an empty string when unavailable.
-     */
-    readonly steamId: string;
-
-    /**
-     * Epic Games account identifier the client reported, not verified by the server, or an empty string when unavailable.
-     */
-    readonly epicId: string;
-
-    /**
-     * Authenticated Discord identifier, or an empty string when unavailable.
-     */
-    readonly discordId: string;
-
-    /**
-     * Discord username the client reported, not verified by the server, or an empty string when unavailable.
-     */
-    readonly discordName: string;
-
-    /**
-     * Framework hardware identifier, or an empty string when unavailable.
-     */
-    readonly hardwareId: string;
-
-    /**
-     * Current round-trip latency in milliseconds, or -1 when unavailable.
-     */
-    readonly ping: number;
-
-    /**
-     * Current remote network address, or an empty string when unavailable.
-     */
-    readonly ip: string;
-
-    /**
-     * Formats this player handle for logging and debugging.
-     * @returns Text containing the player's network entity ID.
-     */
-    toString(): string;
-
-    /**
-     * Checks whether this player's nametag is shown to other players.
-     * @returns True unless the nametag was hidden; false also when this game has no nametags.
-     */
-    isNametagVisible(): boolean;
-
-    /**
-     * Checks whether the health bar under this player's nametag is shown.
-     * @returns True unless the health bar was hidden; false also when this game has no nametags.
-     */
-    isNametagHealthVisible(): boolean;
-
-    /**
-     * Reads this player's nametag text override.
-     * @returns The override, or an empty string when the player's own name is drawn.
-     */
-    getNametagText(): string;
-
-    /**
-     * Reads this player's nametag color.
-     * @returns Packed 0xAARRGGBB color; opaque white when untinted.
-     */
-    getNametagColor(): number;
-
-    /**
-     * Disconnects this player from the server.
-     * @param reason Optional reason shown to the disconnected player; omitting it uses the generic kicked reason.
-     */
-    kick(reason?: string): void;
-
-    /**
-     * Emits a named script event to this player's client connection.
-     * @param eventName Client event name.
-     * @param payloadJson Optional JSON payload forwarded verbatim to the owning client.
-     */
-    emit(eventName: string, payloadJson?: string): void;
-
-    /**
-     * Returns this player's current remote network address.
-     * @returns Address string, or an empty string when the player or peer is unavailable.
-     */
-    getIP(): string;
-
-    /**
-     * Shows or hides the name over this player's head for every other player. The health bar has its own switch, and each player can still hide all nametags locally.
-     * @param visible True to show this player's nametag to everyone, false to hide it.
-     */
-    setNametagVisible(visible: boolean): void;
-
-    /**
-     * Shows or hides the health bar under this player's nametag, leaving the name itself alone.
-     * @param visible True to show the health bar under this player's name, false to hide it.
-     */
-    setNametagHealthVisible(visible: boolean): void;
-
-    /**
-     * Overrides the text drawn on this player's nametag.
-     * @param text Text to show instead of the player's name, cut to 64 bytes; empty or omitted restores the name.
-     */
-    setNametagText(text?: string): void;
-
-    /**
-     * Tints the text on this player's nametag.
-     * @param color Packed 0xAARRGGBB color.
-     */
-    setNametagColor(color: number): void;
-  }
-
-  interface BasePlayer extends Entity {}
 
   /**
    * Calls a function once after a delay.
