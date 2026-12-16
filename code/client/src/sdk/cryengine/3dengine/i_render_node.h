@@ -22,7 +22,15 @@ namespace SDK {
         ERF_CASTSHADOWMAPS     = 1ULL << 3,
         ERF_HAS_CASTSHADOWMAPS = 1ULL << 30,
 
-        ERF_HIDDEN     = 1ULL << 8,
+        ERF_HIDDEN = 1ULL << 8,
+
+        /**
+         * No collider for this node. `CBrush::PhysicalizeOnHeap` (0x180530A3C)
+         * tests it first and returns without building one, which covers the
+         * physics-on-demand build of a cell the player walks into as well as
+         * `PhysicalizeNow`. `PhysicalizeNow` (0x180530A28) does not clear it:
+         * it clears only the brush's own bit 1 at +0xB0.
+         */
         ERF_NO_PHYSICS = 1ULL << 17,
 
         /**
@@ -209,6 +217,20 @@ namespace SDK {
          */
         void AddRenderFlagsBeforeRegistration(std::uint64_t flags) {
             m_renderFlags |= flags;
+        }
+
+        /**
+         * Sets or clears ERF_NO_PHYSICS. Only the flag: a collider the node
+         * already has stays until `Dephysicalize`, and clearing it builds
+         * nothing until `PhysicalizeNow`.
+         */
+        void SetNoPhysics(bool noPhysics) {
+            if (noPhysics) {
+                m_renderFlags |= ERF_NO_PHYSICS;
+            }
+            else {
+                m_renderFlags &= ~static_cast<std::uint64_t>(ERF_NO_PHYSICS);
+            }
         }
 
         /**
