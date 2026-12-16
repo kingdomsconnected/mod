@@ -102,13 +102,15 @@ namespace KCDC::Features::SmartObject {
             }
             _parts[index] = entity->GetId();
 
-            // Before it initialises, which is when its own `OnInit` and `OnReset` read them.
-            SDK::XmlNodeRef entityNode = KCDC::Common::LoadPrefabProperties(entity, {part.properties, part.propertyCount});
-            // Listed before it initialises, which is when the item slot hook asks; and the slot
-            // reads which item it holds from the node its spawn params carry into `InitEntity`.
+            // Before it initialises, which is when its own `OnInit` and `OnReset` read them. The node
+            // rides into `InitEntity` on its spawn params, as the level loader's does: the native
+            // proxies read their properties from it there, an item slot which item it holds and a
+            // `ParticleEffect` its effect (0x1804598F0) -- without it a smithy's anvil sparks,
+            // which the hammer restarts on every blow, have no effect to play.
+            spawn.entityNode = KCDC::Common::LoadPrefabProperties(entity, {part.properties, part.propertyCount});
+            // Listed before it initialises, which is when the item slot hook asks.
             if (part.fixture) {
                 SmartObjectModule::Get().AddFixture(spawn.guid);
-                spawn.entityNode = std::move(entityNode);
             }
         }
 
