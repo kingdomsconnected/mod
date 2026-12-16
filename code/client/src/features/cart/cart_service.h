@@ -141,7 +141,7 @@ namespace KCDC::Features::Cart {
         /** Reports the local player's own dismount, which only their game decides. */
         void ReportLocalLeave();
 
-        void SendSeatRequest(std::uint64_t cartNetworkId, Shared::RPC::CartSeatRequest::Kind kind, std::uint8_t seat = 0);
+        void SendSeatRequest(std::uint64_t cartNetworkId, Shared::RPC::CartSeatRequest::Kind kind, std::uint8_t seat = 0, std::optional<Shared::Game::CartDrive> drive = std::nullopt);
 
         /** What the engine last said about one body in a cart. */
         struct CartStay {

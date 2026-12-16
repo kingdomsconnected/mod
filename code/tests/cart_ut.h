@@ -2,6 +2,8 @@
 
 #include <array>
 
+#include "features/cart/cart_verbs.h"
+
 #include "shared/features/cart/cart_entity.h"
 #include "shared/features/cart/cart_seat.h"
 #include "shared/features/cart/cart_motion.h"
@@ -12,6 +14,7 @@
 #include <glm/glm.hpp>
 
 #include <cmath>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -360,6 +363,105 @@ MODULE(cart_protocol, {
 
         received.kind = 9;
         EQUALS(received.IsSane(), false);
+    });
+
+    IT("carries where a driver left the cart only when there is one", {
+        KCDC::Shared::RPC::CartSeatRequest sent;
+        sent.cartNetworkId = 4;
+        sent.kind          = static_cast<std::uint8_t>(KCDC::Shared::RPC::CartSeatRequest::Kind::Leave);
+        KCDC::Shared::Game::CartDrive drive;
+        drive.lead    = glm::vec3(100.0F, -20.0F, 31.5F);
+        drive.leadYaw = 0.5F;
+        drive.bodyYaw = 0.25F;
+        drive.speed   = 3.0F;
+        sent.SetDrive(drive);
+
+        MafiaNet::BitStream stream;
+        sent.Serialize(&stream, true);
+        KCDC::Shared::RPC::CartSeatRequest received;
+        received.Serialize(&stream, false);
+        EQUALS(received.hasDrive, true);
+        EQUALS(received.kind, sent.kind);
+        EQUALS(received.IsSane(), true);
+        EQUALS(received.Drive().lead == drive.lead, true);
+        EQUALS(received.Drive().leadYaw, 0.5F);
+        EQUALS(received.Drive().bodyYaw, 0.25F);
+        // A driver climbing down has stopped.
+        EQUALS(received.Drive().speed, 0.0F);
+
+        KCDC::Shared::RPC::CartSeatRequest bare;
+        bare.kind = static_cast<std::uint8_t>(KCDC::Shared::RPC::CartSeatRequest::Kind::Front);
+        MafiaNet::BitStream bareStream;
+        bare.Serialize(&bareStream, true);
+        KCDC::Shared::RPC::CartSeatRequest bareReceived;
+        bareReceived.Serialize(&bareStream, false);
+        EQUALS(bareReceived.hasDrive, false);
+        EQUALS(bareStream.GetNumberOfBitsUsed(), 80U);
+
+        // A legacy Leave ends at the seat byte. Reuse the receiver to
+        // ensure a previous drive cannot leak into this request.
+        bare.kind = static_cast<std::uint8_t>(KCDC::Shared::RPC::CartSeatRequest::Kind::Leave);
+        MafiaNet::BitStream legacy;
+        legacy.Write(bare.cartNetworkId);
+        legacy.Write(bare.kind);
+        legacy.Write(bare.seat);
+        legacy.Write(static_cast<std::uint8_t>(0)); // trailing RPC data
+        received.Serialize(&legacy, false);
+        EQUALS(received.hasDrive, false);
+        EQUALS(legacy.GetNumberOfUnreadBits(), 8U);
+        EQUALS(received.IsSane(), true);
+    });
+
+    IT("corrects a stale server pose only for the owning driver", {
+        KCDC::Shared::Entities::CartEntity cart;
+        cart.blueprint = "wagon_b_covered";
+        cart.seats[0]  = 5;
+        cart.seats[1]  = 6;
+        cart.position  = glm::vec3(100.0F, 100.0F, 10.0F);
+        cart.ownerGUID = MafiaNet::ToPeerGuid(MafiaNet::RakNetGUID(123));
+        KCDC::Shared::Entities::HumanEntity player;
+        player.position  = glm::vec3(113.0F, 99.0F, 17.0F);
+        player.ownerGUID = cart.ownerGUID;
+        KCDC::Shared::RPC::CartSeatRequest request;
+        request.kind     = static_cast<std::uint8_t>(KCDC::Shared::RPC::CartSeatRequest::Kind::Leaving);
+        request.hasDrive = true;
+        request.lead     = glm::vec3(114.0F, 100.0F, 16.0F);
+        request.leadYaw  = 0.3F;
+        request.bodyYaw  = 0.2F;
+
+        KCDC::Features::Cart::Carts::StandWhereLeft(&cart, player, 6, request);
+        EQUALS(cart.position.x, 100.0F);
+        player.ownerGUID = MafiaNet::ToPeerGuid(MafiaNet::RakNetGUID(456));
+        KCDC::Features::Cart::Carts::StandWhereLeft(&cart, player, 5, request);
+        EQUALS(cart.position.x, 100.0F);
+        player.ownerGUID = cart.ownerGUID;
+        KCDC::Features::Cart::Carts::StandWhereLeft(&cart, player, 5, request);
+        EQUALS(cart.position == request.lead, true);
+        EQUALS(cart.bodyYaw, request.bodyYaw);
+        EQUALS(std::fabs(cart.GetDrive().leadYaw - request.leadYaw) < 0.001F, true);
+        EQUALS(cart.speed, 0.0F);
+    });
+
+    IT("measures a player's distance from the cart's body, not its lead point", {
+        KCDC::Shared::Game::CartDrive drive;
+        drive.lead    = glm::vec3(0.0F, 0.0F, 0.0F);
+        drive.bodyYaw = 0.0F; // facing +Y, so the body runs back along -Y
+        // Beside the tail of a long wagon: far from the lead, right next to the body.
+        EQUALS(KCDC::Shared::Game::CartBodyDistance(drive, 4.0F, 1.5F, glm::vec3(1.0F, -5.0F, 0.0F)) < 1.01F, true);
+        // Past the tail, from its end.
+        EQUALS(std::fabs(KCDC::Shared::Game::CartBodyDistance(drive, 4.0F, 1.5F, glm::vec3(0.0F, -8.5F, 0.0F)) - 3.0F) < 0.01F, true);
+        // A player on another level is outside boarding range.
+        EQUALS(std::fabs(KCDC::Shared::Game::CartBodyDistance(drive, 4.0F, 1.5F, glm::vec3(0.0F, 0.0F, 9.0F)) - 9.0F) < 0.01F, true);
+    });
+
+    IT("believes a driver's leaving pose only beside the driver", {
+        KCDC::Shared::Game::CartDrive drive;
+        drive.lead = glm::vec3(10.0F, 10.0F, 0.0F);
+        EQUALS(KCDC::Shared::Game::IsBelievableLeavingDrive(drive, 3.0F, 1.5F, glm::vec3(11.0F, 9.0F, 0.0F)), true);
+        EQUALS(KCDC::Shared::Game::IsBelievableLeavingDrive(drive, 3.0F, 1.5F, glm::vec3(30.0F, 10.0F, 0.0F)), false);
+        EQUALS(KCDC::Shared::Game::IsBelievableLeavingDrive(drive, 3.0F, 1.5F, glm::vec3(10.0F, 10.0F, 10.0F)), false);
+        drive.lead.x = std::numeric_limits<float>::quiet_NaN();
+        EQUALS(KCDC::Shared::Game::IsBelievableLeavingDrive(drive, 3.0F, 1.5F, glm::vec3(11.0F, 9.0F, 0.0F)), false);
     });
 
     IT("hands a late joiner the blueprint, the body's heading and the seats with the construction", {

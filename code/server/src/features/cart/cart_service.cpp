@@ -22,9 +22,7 @@
 
 namespace KCDC::Features::Cart {
     namespace {
-        // How far from a cart a player may be to ask for a seat in it. The
-        // game's own prompt is raised from a couple of metres off the bench;
-        // this is the length of a wagon on top.
+        // Measure from the nearest point along the body, including height.
         constexpr float kMaxBoardingDistance = 8.0F;
 
         /** How often one peer's seat requests are answered. The client asks at most once a second on its own. */
@@ -62,6 +60,15 @@ namespace KCDC::Features::Cart {
         return _destroying.contains(cartNetworkId);
     }
 
+    float CartService::BoardingDistance(const Shared::Entities::CartEntity &cart, const glm::vec3 &point) {
+        const Shared::Game::CartBlueprint *blueprint   = Shared::Game::FindCartBlueprint(cart.blueprint);
+        const std::optional<Shared::Game::CartRig> rig = blueprint != nullptr ? Shared::Game::BuildCartRig(*blueprint) : std::nullopt;
+        if (!rig) {
+            return glm::distance(cart.position, point);
+        }
+        return Shared::Game::CartBodyDistance(cart.GetDrive(), rig->wheelbase, rig->tail, point);
+    }
+
     void CartService::Install() {
         if (KCDC::Core::GetNetworkServer() == nullptr) {
             return;
@@ -81,23 +88,18 @@ namespace KCDC::Features::Cart {
 
             const auto kind = static_cast<Shared::RPC::CartSeatRequest::Kind>(msg.kind);
             switch (kind) {
-            case Shared::RPC::CartSeatRequest::Kind::Leave: {
-                bool seated = false;
-                {
-                    auto [cart, player] = KCDC::Core::EntityWorld().Read<Shared::Entities::CartEntity, Shared::Entities::HumanEntity>(msg.cartNetworkId, playerNetworkId);
-                    seated              = cart && player && cart->SeatOf(playerNetworkId) < Shared::Entities::CartEntity::kSeatCount;
-                }
-                // Unseat walks the carts: after this one is let go of.
-                if (seated) {
-                    Carts::Unseat(playerNetworkId);
-                }
+            case Shared::RPC::CartSeatRequest::Kind::Leave:
+                Carts::Unseat(playerNetworkId, &msg);
                 return;
-            }
             case Shared::RPC::CartSeatRequest::Kind::Boarding:
             case Shared::RPC::CartSeatRequest::Kind::Seated:
             case Shared::RPC::CartSeatRequest::Kind::Leaving: {
                 auto [cart, player] = KCDC::Core::EntityWorld().Write<Shared::Entities::CartEntity, Shared::Entities::HumanEntity>(msg.cartNetworkId, playerNetworkId);
                 if (cart && player && msg.seat < Shared::Entities::CartEntity::kSeatCount && cart->seats[msg.seat] == playerNetworkId) {
+                    if (kind == Shared::RPC::CartSeatRequest::Kind::Leaving) {
+                        // Written before MarkStage forces the state, so the force carries where the driver stopped.
+                        Carts::StandWhereLeft(&*cart, *player, playerNetworkId, msg);
+                    }
                     Carts::MarkStage(&*cart, msg.seat, kind);
                 }
                 return;
@@ -112,7 +114,7 @@ namespace KCDC::Features::Cart {
                 if (!cart || !player) {
                     return;
                 }
-                if (!TakeTurn(_nextSeatRequest, player->ownerGUID, kSeatRequestIntervalMs) || !MafiaNet::VirtualWorldsCanSee(cart->GetVirtualWorld(), player->GetVirtualWorld()) || glm::distance(cart->position, player->position) > kMaxBoardingDistance) {
+                if (!TakeTurn(_nextSeatRequest, player->ownerGUID, kSeatRequestIntervalMs) || !MafiaNet::VirtualWorldsCanSee(cart->GetVirtualWorld(), player->GetVirtualWorld()) || BoardingDistance(*cart, player->position) > kMaxBoardingDistance) {
                     return;
                 }
                 // The side they stand on, across the body's heading from the lead point.

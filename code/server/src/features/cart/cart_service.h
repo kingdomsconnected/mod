@@ -1,5 +1,9 @@
 #pragma once
 
+#include "shared/features/cart/cart_entity.h"
+
+#include <glm/glm.hpp>
+
 #include <mafianet/get_time.h>
 #include <mafianet/types.h>
 
@@ -32,6 +36,9 @@ namespace KCDC::Features::Cart {
         bool IsBeingDestroyed(std::uint64_t cartNetworkId) const;
 
       private:
+        /** How far `point` is from the cart's body in three dimensions; from its lead point when its rig is unknown. */
+        static float BoardingDistance(const Shared::Entities::CartEntity &cart, const glm::vec3 &point);
+
         /** Whether `guid` may be answered again, taking the turn if so. */
         static bool TakeTurn(std::unordered_map<MafiaNet::PeerGuid, MafiaNet::Time> &turns, MafiaNet::PeerGuid guid, MafiaNet::Time interval);
 

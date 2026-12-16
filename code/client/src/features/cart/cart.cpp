@@ -251,6 +251,12 @@ namespace KCDC::Features::Cart {
      * stream like any other pose.
      */
     void Cart::OnStateForced() {
+        // The driver runs the cart: a forced state that only echoes back a
+        // pose they uploaded is behind where they have stepped it since, and
+        // taking it would pull the cart back. Only a move is taken.
+        if (IsOwner() && !WasPoseForced()) {
+            SetDrive(_drive);
+        }
         _drive = GetDrive();
         _snapshots.Clear();
     }
@@ -308,6 +314,12 @@ namespace KCDC::Features::Cart {
             Follow();
         }
         Present(_drive, frameTime);
+        // StepCart moves in the horizontal plane. Upload the height we
+        // actually found under the lead, including on the last driving frame.
+        if (_driving && _leadGround && std::isfinite(*_leadGround)) {
+            _drive.lead.z = *_leadGround;
+            position.z    = *_leadGround;
+        }
         StepTeamGait(_drive.speed, frameTime);
     }
 
@@ -894,9 +906,9 @@ namespace KCDC::Features::Cart {
             return;
         }
 
-        // The drive's height changes only when the cart is put somewhere --
-        // spawned or teleported: the ground there is looked for afresh.
-        if (_posed && drive.lead.z != _posedDrive.lead.z) {
+        // Keep easing over slopes. Seek fresh ground after a height jump
+        // outside the reach of the usual probe.
+        if (_posed && (drive.lead.z > _posedDrive.lead.z + kGroundProbeUp || drive.lead.z < _posedDrive.lead.z - kGroundProbeDown)) {
             _leadGround.reset();
             _axleGround.reset();
             _horseGround = {};

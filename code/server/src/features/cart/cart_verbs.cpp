@@ -254,18 +254,45 @@ namespace KCDC::Features::Cart {
         cart->ForceState();
     }
 
-    bool Carts::Unseat(std::uint64_t playerNetworkId) {
+    void Carts::StandWhereLeft(Shared::Entities::CartEntity *cart, const Shared::Entities::HumanEntity &player, std::uint64_t playerNetworkId, const Shared::RPC::CartSeatRequest &msg) {
+        constexpr float kLoggedCorrection = 1.0F;
+        if (!msg.hasDrive || cart->Driver() != playerNetworkId || cart->ownerGUID != player.ownerGUID) {
+            return;
+        }
+        const Shared::Game::CartBlueprint *blueprint   = Shared::Game::FindCartBlueprint(cart->blueprint);
+        const std::optional<Shared::Game::CartRig> rig = blueprint != nullptr ? Shared::Game::BuildCartRig(*blueprint) : std::nullopt;
+        const Shared::Game::CartDrive reported         = msg.Drive();
+        if (!rig || !Shared::Game::IsBelievableLeavingDrive(reported, rig->wheelbase, rig->tail, player.position)) {
+            Framework::Logging::GetLogger(kLogger)->warn("Cart {}: the pose its driver left it at is not believable; it keeps the last one uploaded", cart->GetNetworkID());
+            return;
+        }
+        const float moved = glm::distance(cart->position, reported.lead);
+        cart->SetDrive(reported);
+        if (moved > kLoggedCorrection) {
+            Framework::Logging::GetLogger(kLogger)->info("Cart {} stands where its driver left it, {:.1f} m from the last pose uploaded", cart->GetNetworkID(), moved);
+        }
+    }
+
+    bool Carts::Unseat(std::uint64_t playerNetworkId, const Shared::RPC::CartSeatRequest *request) {
         std::size_t seat                  = Shared::Entities::CartEntity::kSeatCount;
-        const std::uint64_t cartNetworkId = Occupied(playerNetworkId, seat);
+        const std::uint64_t cartNetworkId = request ? request->cartNetworkId : Occupied(playerNetworkId, seat);
         if (cartNetworkId == 0) {
             return false;
         }
 
         {
-            // Found by a walk that has let go of it since: the seat is checked again under this handle.
-            auto cart = KCDC::Core::EntityWorld().Write<Shared::Entities::CartEntity>(cartNetworkId);
-            if (!cart || cart->seats[seat] != playerNetworkId) {
+            auto [cart, player] = KCDC::Core::EntityWorld().Write<Shared::Entities::CartEntity, Shared::Entities::HumanEntity>(cartNetworkId, playerNetworkId);
+            if (!cart || (request && !player)) {
                 return false;
+            }
+            seat = cart->SeatOf(playerNetworkId);
+            if (seat == Shared::Entities::CartEntity::kSeatCount) {
+                return false;
+            }
+            // Keep the final pose and ForceState under the same lock so an
+            // older transform cannot arrive between them on the packet thread.
+            if (request) {
+                StandWhereLeft(&*cart, *player, playerNetworkId, *request);
             }
 
             cart->seats[seat]             = 0;

@@ -443,7 +443,7 @@ namespace KCDC::Features::Cart {
         return true;
     }
 
-    void CartService::SendSeatRequest(std::uint64_t cartNetworkId, Shared::RPC::CartSeatRequest::Kind kind, std::uint8_t seat) {
+    void CartService::SendSeatRequest(std::uint64_t cartNetworkId, Shared::RPC::CartSeatRequest::Kind kind, std::uint8_t seat, std::optional<Shared::Game::CartDrive> drive) {
         auto *net = KCDC::Common::GetNetworkClient();
         if (net == nullptr) {
             return;
@@ -452,6 +452,9 @@ namespace KCDC::Features::Cart {
         request.cartNetworkId = cartNetworkId;
         request.kind          = static_cast<std::uint8_t>(kind);
         request.seat          = seat;
+        if (drive) {
+            request.SetDrive(*drive);
+        }
         net->BroadcastRPC(request);
     }
 
@@ -584,7 +587,8 @@ namespace KCDC::Features::Cart {
             return;
         }
         _nextStageReport = now + kStageReportRetryMs;
-        SendSeatRequest(cart.GetNetworkID(), stage, seat);
+        // The climb down carries where we stopped the cart, while we run it.
+        SendSeatRequest(cart.GetNetworkID(), stage, seat, stage == Shared::RPC::CartSeatRequest::Kind::Leaving ? cart.GetOwnedDrive() : std::nullopt);
     }
 
     void CartService::ReportLocalLeave() {
@@ -598,7 +602,7 @@ namespace KCDC::Features::Cart {
         }
         // Our own climb down, or a climb that fell through: either way the
         // server still has us in the seat, and only we can say we are out.
-        SendSeatRequest(cart->GetNetworkID(), Shared::RPC::CartSeatRequest::Kind::Leave);
+        SendSeatRequest(cart->GetNetworkID(), Shared::RPC::CartSeatRequest::Kind::Leave, 0, cart->GetOwnedDrive());
         _leftCartNetworkId = cart->GetNetworkID();
         Framework::Logging::GetLogger(kLogger)->info("The local player got out of cart {}", cart->GetNetworkID());
     }
