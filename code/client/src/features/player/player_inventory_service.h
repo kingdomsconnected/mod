@@ -12,7 +12,10 @@
 
 #include <nlohmann/json.hpp>
 
+#include "sdk/wh/entitymodule/c_equipment_manager.h"
 #include "sdk/wh/entitymodule/c_item.h"
+#include "sdk/wh/playermodule/c_outfit_manager.h"
+#include "shared/features/inventory/inventory_outfits.h"
 
 #include <array>
 #include <atomic>
@@ -259,8 +262,17 @@ namespace KCDC::Features::Player {
         std::map<std::string, std::uint32_t> NativeEquipment() const;
         /** What the body wears, plus the recorded pieces the game could not make. */
         std::map<std::string, std::uint32_t> RecordedEquipment() const;
+        /** The native assignments of one outfit, keeping `preferred` rows where several share a stack. */
+        Shared::Inventory::Quickslots QuickslotsOf(const SDK::wh::playermodule::OutfitStateLayout &state, const Shared::Inventory::Quickslots *preferred) const;
         std::optional<Shared::Inventory::Quickslots> RecordedQuickslots() const;
-        void RestoreQuickslots(const std::vector<std::uint64_t> &wanted);
+        /** The game's saved outfits; the active entry is left empty, the server mirrors the body into it. */
+        std::optional<Shared::Inventory::Outfits> RecordedOutfits() const;
+        void RestoreQuickslots(SDK::wh::playermodule::OutfitStateLayout &state, const Shared::Inventory::Quickslots &desired, const std::vector<std::uint64_t> &wanted, bool rebuild);
+        /** Takes off what the body wears and `wanted` does not name. */
+        void UndressStale(SDK::wh::entitymodule::C_EquipmentManager &manager, const std::vector<std::uint64_t> &wanted);
+        void OrderContainersFirst(std::vector<std::uint64_t> &wanted) const;
+        /** Dresses the inactive saved outfits through the game's own outfit switch, then switches to the active one. */
+        void RestoreSavedOutfits();
         void Project();
         void ShowInventoryNotifications();
         /** Logs and announces the rows the last apply could not show that it had not reported already. */
@@ -335,6 +347,10 @@ namespace KCDC::Features::Player {
         // contested piece is not put back, so the first pass decides. Cleared with each record.
         std::set<std::uint64_t> _wornAfterDress;
         std::set<std::uint64_t> _contested;
+        // The saved outfits of the last restore; inactive ones are dressed once per restore.
+        std::optional<Shared::Inventory::Outfits> _desiredOutfits;
+        std::optional<Shared::Inventory::Outfits> _sentOutfits;
+        bool _outfitsPending = false;
         KCDC::Features::Items::InventoryProjectionRetry _projectionRetry;
         KCDC::Features::Items::NativeInventoryProjection _projection;
     };

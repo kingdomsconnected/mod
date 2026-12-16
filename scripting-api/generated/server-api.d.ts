@@ -2338,6 +2338,31 @@ declare global {
      * The current native outfit's quick-access assignments and selections, using row IDs. Null until reported or restored. Save with items and pass both to Inventory.set.
      */
     quickslots: InventoryQuickslots | null;
+
+    /**
+     * Players only: the game's three saved outfits (the shield buttons under the inventory, A, B and C), using row IDs. The active one repeats what the body wears and `quickslots`. Null until reported or restored. Save with items and pass to Inventory.set with `activeOutfit`.
+     */
+    outfits: InventoryOutfit[] | null;
+
+    /**
+     * Players only: the outfit the body wears, 0 through 2. Null when `outfits` is.
+     */
+    activeOutfit: number | null;
+  }
+
+  /**
+   * One of the game's saved outfits.
+   */
+  interface InventoryOutfit {
+    /**
+     * The rows the outfit wears, at most 48. For the active outfit, the rows with a non-zero `equipped` count.
+     */
+    items: string[];
+
+    /**
+     * The outfit's own quick-access assignments and selections.
+     */
+    quickslots: InventoryQuickslots;
   }
 
   /**
@@ -2446,9 +2471,9 @@ declare global {
     setProperties(owner: Player | Npc, request: { id: string; metadata: Record<string, unknown>; revision?: number }): InventoryResult;
 
     /**
-     * Replaces an owner's whole inventory, which is how a saved one comes back. It is never announced in the player's game. Rows keep the ids they are given (letters, digits and `-_:.`, up to 64) and get new ones when they have none. `equipped` is how many units of a gear row the body wears, up to 48 in all; their game dresses in them. Optional quickslots restores assignments and selected slots in the current native outfit; every referenced ID must occur in items. Invalid shape or missing references returns invalidQuickslots before changing anything. Omitted or null quickslots leaves assignment to the game's normal equipment handling. Native item eligibility and slot capacity still apply. An empty list clears the inventory.
+     * Replaces an owner's whole inventory, which is how a saved one comes back. It is never announced in the player's game. Rows keep the ids they are given (letters, digits and `-_:.`, up to 64) and get new ones when they have none. `equipped` is how many units of a gear row the body wears, up to 48 in all; their game dresses in them. Optional quickslots restores assignments and selected slots in the current native outfit; every referenced ID must occur in items. Invalid shape or missing references returns invalidQuickslots before changing anything. Omitted or null quickslots leaves assignment to the game's normal equipment handling. For a player, optional outfits with activeOutfit restore the game's three saved outfits: the game switches to the active one, whose body is the rows' `equipped` counts and whose quickslots are `quickslots` (or, when that is omitted, its saved ones). Every referenced ID must occur in items; otherwise invalidOutfits is returned before changing anything. Omitted outfits leave the inactive outfits to the game. Native item eligibility and slot capacity still apply. An empty list clears the inventory.
      */
-    set(owner: Player | Npc, request: { items: { id?: string; item: string; amount: number; metadata?: Record<string, unknown>; equipped?: number }[]; quickslots?: InventoryQuickslots | null; revision?: number; harvested?: boolean }): InventoryResult;
+    set(owner: Player | Npc, request: { items: { id?: string; item: string; amount: number; metadata?: Record<string, unknown>; equipped?: number }[]; quickslots?: InventoryQuickslots | null; outfits?: InventoryOutfit[] | null; activeOutfit?: number; revision?: number; harvested?: boolean }): InventoryResult;
 
     /**
      * Moves exact units between players or NPCs with their properties, all or nothing. They join matching rows in the target, so the target's row ids are the ones in the result's `items`. The script decides access, distance and consent. Players' games announce what they lost and gained unless `notify` is false.

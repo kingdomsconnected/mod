@@ -284,6 +284,9 @@ namespace KCDC::Features::Player {
         _equipment.Reset();
         _wornAfterDress.clear();
         _contested.clear();
+        _desiredOutfits.reset();
+        _sentOutfits.reset();
+        _outfitsPending    = false;
         _nextEquipmentPoll = 0;
         _projectionRetry.Reset();
 
@@ -417,7 +420,22 @@ namespace KCDC::Features::Player {
                             continue;
                         }
                     }
+                    std::optional<Shared::Inventory::Outfits> outfits;
+                    if (const auto saved = message.find("outfits"); saved != message.end()) {
+                        outfits.emplace();
+                        if (!Shared::Inventory::Outfits::Read(*saved, message.value("activeOutfit", nlohmann::json()), *outfits)) {
+                            _awaitingFullSync = true;
+                            Acknowledge(false, true);
+                            continue;
+                        }
+                    }
                     _equipment.Receive(std::move(record), restore, NowMs(), std::move(quickslots));
+                    // Only a new restore dresses the saved outfits; an echo of
+                    // this client's own report describes what it already has.
+                    if (newRestore) {
+                        _outfitsPending = outfits.has_value();
+                    }
+                    _desiredOutfits = std::move(outfits);
                     // Every publication carries the outfit; only a new restore starts the layering
                     // contest again, or one unrelated change would let a declined piece back on.
                     if (newRestore) {
@@ -1021,17 +1039,9 @@ namespace KCDC::Features::Player {
         return rows;
     }
 
-    std::optional<Shared::Inventory::Quickslots> PlayerInventoryService::RecordedQuickslots() const {
-        const auto runtime    = ResolveLocalRuntime();
-        auto *playerInventory = runtime.inventory != nullptr ? runtime.runtime->GetPlayerInventorySoul() : nullptr;
-        auto *outfits         = playerInventory != nullptr ? playerInventory->GetOutfitManager() : nullptr;
-        const auto *state     = outfits != nullptr ? outfits->GetOutfitState(outfits->GetCurrentOutfitId()) : nullptr;
-        if (state == nullptr) {
-            return std::nullopt;
-        }
+    Shared::Inventory::Quickslots PlayerInventoryService::QuickslotsOf(const SDK::wh::playermodule::OutfitStateLayout &state, const Shared::Inventory::Quickslots *preferred) const {
         Shared::Inventory::Quickslots result;
-        const auto &desired  = _equipment.DesiredQuickslots();
-        const auto reference = [&](SDK::wh::entitymodule::C_Item *item, const std::string &preferred) {
+        const auto reference = [&](SDK::wh::entitymodule::C_Item *item, const std::string &wanted) {
             if (item == nullptr) {
                 return std::string {};
             }
@@ -1039,7 +1049,7 @@ namespace KCDC::Features::Player {
             // Several persistent rows can project to the same native stack.
             // Retain the saved reference as long as that row is still present.
             for (const auto &unit : units) {
-                if (unit.id == preferred && unit.amount != 0) {
+                if (unit.id == wanted && unit.amount != 0) {
                     return unit.id;
                 }
             }
@@ -1051,7 +1061,7 @@ namespace KCDC::Features::Player {
             return std::string {};
         };
         for (std::uint32_t group = 0; group < 2; ++group) {
-            const auto *manager = state->GetQuickAccessManager(group);
+            const auto *manager = state.GetQuickAccessManager(group);
             auto &active        = group == 0 ? result.activeWeapon : result.activeItem;
             active              = std::min(manager->GetActiveSlotIndex(), 3U);
             for (std::uint32_t slot = 0; slot < Shared::Inventory::Quickslots::kSlotCount; ++slot) {
@@ -1061,44 +1071,105 @@ namespace KCDC::Features::Player {
                 }
                 if (group == 0) {
                     for (std::uint32_t part = 0; part < 2; ++part) {
-                        result.weapons[slot][part] = reference(nativeSlot->GetItem(part), desired ? desired->weapons[slot][part] : std::string {});
+                        result.weapons[slot][part] = reference(nativeSlot->GetItem(part), preferred != nullptr ? preferred->weapons[slot][part] : std::string {});
                     }
                 }
                 else {
-                    result.items[slot] = reference(nativeSlot->GetItem(0), desired ? desired->items[slot] : std::string {});
+                    result.items[slot] = reference(nativeSlot->GetItem(0), preferred != nullptr ? preferred->items[slot] : std::string {});
                 }
             }
         }
-        return _equipment.RecordQuickslots(std::move(result), [&](const std::string &id) {
+        return result;
+    }
+
+    std::optional<Shared::Inventory::Quickslots> PlayerInventoryService::RecordedQuickslots() const {
+        const auto runtime    = ResolveLocalRuntime();
+        auto *playerInventory = runtime.inventory != nullptr ? runtime.runtime->GetPlayerInventorySoul() : nullptr;
+        auto *outfits         = playerInventory != nullptr ? playerInventory->GetOutfitManager() : nullptr;
+        const auto *state     = outfits != nullptr ? outfits->GetOutfitState(outfits->GetCurrentOutfitId()) : nullptr;
+        if (state == nullptr) {
+            return std::nullopt;
+        }
+        const auto &desired = _equipment.DesiredQuickslots();
+        return _equipment.RecordQuickslots(QuickslotsOf(*state, desired ? &*desired : nullptr), [&](const std::string &id) {
             return _unshown.contains(id);
         });
     }
 
-    void PlayerInventoryService::RestoreQuickslots(const std::vector<std::uint64_t> &wanted) {
-        const auto &desired = _equipment.DesiredQuickslots();
-        if (!desired) {
-            return;
+    std::optional<Shared::Inventory::Outfits> PlayerInventoryService::RecordedOutfits() const {
+        const auto runtime    = ResolveLocalRuntime();
+        auto *playerInventory = runtime.inventory != nullptr ? runtime.runtime->GetPlayerInventorySoul() : nullptr;
+        const auto *outfits   = playerInventory != nullptr ? playerInventory->GetOutfitManager() : nullptr;
+        if (outfits == nullptr) {
+            return std::nullopt;
         }
-        const bool rebuild = RecordedQuickslots() != desired;
+        // Until the restore has dressed them, the native outfits are not the owner's.
+        if (_outfitsPending) {
+            return _desiredOutfits;
+        }
+        Shared::Inventory::Outfits result;
+        result.active = static_cast<std::uint32_t>(outfits->GetCurrentOutfitId());
+        if (result.active >= Shared::Inventory::Outfits::kOutfitCount) {
+            return std::nullopt;
+        }
+        for (std::uint32_t index = 0; index < Shared::Inventory::Outfits::kOutfitCount; ++index) {
+            if (index == result.active) {
+                continue;
+            }
+            const auto *state = outfits->GetOutfitState(static_cast<SDK::wh::playermodule::E_OutfitId::Type>(index));
+            if (state == nullptr || state->m_pItemIndexer == nullptr) {
+                return std::nullopt;
+            }
+            const auto *desired = _desiredOutfits ? &_desiredOutfits->outfits[index] : nullptr;
+            auto &outfit        = result.outfits[index];
+            const auto keep     = [&](const std::string &id) {
+                if (outfit.items.size() < Shared::Inventory::Outfits::kMaximumItems && std::find(outfit.items.begin(), outfit.items.end(), id) == outfit.items.end()) {
+                    outfit.items.push_back(id);
+                }
+            };
+            // The game's own record of what the outfit wears; one native stack can carry several rows.
+            for (auto *const *item = state->m_pItemIndexer->GetIndexedItemsBegin(); item != state->m_pItemIndexer->GetIndexedItemsEnd(); ++item) {
+                if (*item == nullptr || !IsRecordableClass(**item)) {
+                    continue;
+                }
+                for (const auto &unit : _projection.UnitsOf((*item)->GetId())) {
+                    if (unit.amount != 0) {
+                        keep(unit.id);
+                    }
+                }
+            }
+            // A saved piece the game could not make is still the outfit's.
+            if (desired != nullptr) {
+                for (const auto &id : desired->items) {
+                    if (_unshown.contains(id)) {
+                        keep(id);
+                    }
+                }
+            }
+            outfit.quickslots = QuickslotsOf(*state, desired != nullptr ? &desired->quickslots : nullptr);
+        }
+        return result;
+    }
+
+    void PlayerInventoryService::RestoreQuickslots(SDK::wh::playermodule::OutfitStateLayout &state, const Shared::Inventory::Quickslots &desired, const std::vector<std::uint64_t> &wanted, bool rebuild) {
         const auto runtime    = ResolveLocalRuntime();
         auto *playerInventory = runtime.inventory != nullptr ? runtime.runtime->GetPlayerInventorySoul() : nullptr;
         auto *outfits         = playerInventory != nullptr ? playerInventory->GetOutfitManager() : nullptr;
-        auto *state           = outfits != nullptr ? outfits->GetOutfitState(outfits->GetCurrentOutfitId()) : nullptr;
-        if (state == nullptr) {
+        if (outfits == nullptr) {
             return;
         }
         // Validate native eligibility and capacity before changing either menu.
         // The native setters assume valid indices and compatible item classes.
         for (std::uint32_t group = 0; group < 2; ++group) {
-            auto *manager        = state->GetQuickAccessManager(group);
-            const auto active    = group == 0 ? desired->activeWeapon : desired->activeItem;
-            const auto &selected = group == 0 ? desired->weapons[active][0] : desired->items[active];
+            auto *manager        = state.GetQuickAccessManager(group);
+            const auto active    = group == 0 ? desired.activeWeapon : desired.activeItem;
+            const auto &selected = group == 0 ? desired.weapons[active][0] : desired.items[active];
             if (manager->GetSlot(active) == nullptr && active != 0 && !_unshown.contains(selected)) {
                 return;
             }
             for (std::uint32_t slot = 0; slot < Shared::Inventory::Quickslots::kSlotCount; ++slot) {
                 for (std::uint32_t part = 0; part < (group == 0 ? 2U : 1U); ++part) {
-                    const auto &id = group == 0 ? desired->weapons[slot][part] : desired->items[slot];
+                    const auto &id = group == 0 ? desired.weapons[slot][part] : desired.items[slot];
                     if (id.empty() || _unshown.contains(id)) {
                         continue;
                     }
@@ -1123,11 +1194,11 @@ namespace KCDC::Features::Player {
             }
         }
         for (std::uint32_t group = 0; rebuild && group < 2; ++group) {
-            auto *manager = state->GetQuickAccessManager(group);
+            auto *manager = state.GetQuickAccessManager(group);
             manager->ClearAllSlots();
             for (std::uint32_t slot = 0; slot < Shared::Inventory::Quickslots::kSlotCount; ++slot) {
                 for (std::uint32_t part = 0; part < (group == 0 ? 2U : 1U); ++part) {
-                    const auto &id = group == 0 ? desired->weapons[slot][part] : desired->items[slot];
+                    const auto &id = group == 0 ? desired.weapons[slot][part] : desired.items[slot];
                     if (id.empty() || _unshown.contains(id)) {
                         continue;
                     }
@@ -1138,7 +1209,7 @@ namespace KCDC::Features::Player {
                     }
                 }
             }
-            const auto active = group == 0 ? desired->activeWeapon : desired->activeItem;
+            const auto active = group == 0 ? desired.activeWeapon : desired.activeItem;
             if (manager->GetSlot(active) != nullptr) {
                 manager->SelectSlot(active, true);
             }
@@ -1162,18 +1233,112 @@ namespace KCDC::Features::Player {
         }
         auto current    = RecordedEquipment();
         auto quickslots = RecordedQuickslots();
-        if (!quickslots || (current == _equipment.Sent() && quickslots == _equipment.SentQuickslots())) {
+        auto outfits    = RecordedOutfits();
+        if (!quickslots || (current == _equipment.Sent() && quickslots == _equipment.SentQuickslots() && outfits == _sentOutfits)) {
             return;
         }
         KCDC::Shared::RPC::InventoryEquipment message;
         nlohmann::json body {{"revision", _revision}, {"items", current}};
         body["quickslots"] = quickslots->Encode();
+        if (outfits) {
+            body["outfits"]      = outfits->Encode();
+            body["activeOutfit"] = outfits->active;
+        }
         if (const auto restore = _equipment.Restore()) {
             body["equipmentRestore"] = *restore;
         }
         message.body = body.dump();
         net->BroadcastRPC(message, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
         _equipment.Reported(std::move(current), NowMs(), std::move(quickslots));
+        _sentOutfits = std::move(outfits);
+    }
+
+    void PlayerInventoryService::UndressStale(SDK::wh::entitymodule::C_EquipmentManager &manager, const std::vector<std::uint64_t> &wanted) {
+        const InventoryRuntime runtime = ResolveLocalRuntime();
+        if (runtime.inventory == nullptr) {
+            return;
+        }
+        std::vector<std::uint64_t> stale;
+        ForEachWorn(manager, [&](SDK::wh::entitymodule::C_Item *item) {
+            if (_projection.ManagesNativeItem(item) && IsRecordableClass(*item) && std::find(wanted.begin(), wanted.end(), item->GetId()) == wanted.end()) {
+                stale.push_back(item->GetId());
+            }
+        });
+        // The raw armor helper's default policy removes the item from the
+        // inventory, including during nested slot notifications. A listener
+        // can then resolve a deleted item and crash. The player's funnel
+        // retains ownership and handles both armor and weapon slots.
+        // Resolve each id again: an earlier unequip can also affect its peers.
+        for (const auto id : stale) {
+            auto *item = runtime.inventory->FindOwnedItemById(id);
+            if (item != nullptr && IsWornBy(manager, item)) {
+                manager.InvokeUnequipPlayersItem(SDK::wh::entitymodule::CreateItemReferenceDescriptor(item));
+            }
+        }
+    }
+
+    void PlayerInventoryService::OrderContainersFirst(std::vector<std::uint64_t> &wanted) const {
+        const InventoryRuntime runtime = ResolveLocalRuntime();
+        if (runtime.inventory == nullptr) {
+            return;
+        }
+        // Containers establish quick-access capacity before weapons are assigned.
+        std::stable_partition(wanted.begin(), wanted.end(), [&](const auto id) {
+            const auto *item = runtime.inventory->FindOwnedItemById(id);
+            if (item == nullptr) {
+                return false;
+            }
+            const auto itemClass = item->InvokeGetItemClassRaw();
+            const auto *entry    = Shared::Game::FindItemClass(Shared::Game::CryGuidToString(itemClass.m_low, itemClass.m_high));
+            return entry != nullptr && entry->category == "QuickSlotContainer";
+        });
+    }
+
+    void PlayerInventoryService::RestoreSavedOutfits() {
+        _outfitsPending                = false;
+        const InventoryRuntime runtime = ResolveLocalRuntime();
+        auto *manager                  = runtime.runtime != nullptr ? runtime.runtime->GetEquipmentManager() : nullptr;
+        auto *playerInventory          = runtime.inventory != nullptr ? runtime.runtime->GetPlayerInventorySoul() : nullptr;
+        auto *outfits                  = playerInventory != nullptr ? playerInventory->GetOutfitManager() : nullptr;
+        if (manager == nullptr || outfits == nullptr || !_desiredOutfits) {
+            return;
+        }
+        // The game keeps an outfit's record only by wearing it: each inactive
+        // outfit is switched to, dressed and assigned while it is current, as
+        // the player would by hand. The outfit manager's equip listener files
+        // every piece into that outfit's indexer.
+        std::size_t dressed = 0;
+        for (std::uint32_t index = 0; index < Shared::Inventory::Outfits::kOutfitCount; ++index) {
+            if (index == _desiredOutfits->active) {
+                continue;
+            }
+            const auto outfitId = static_cast<SDK::wh::playermodule::E_OutfitId::Type>(index);
+            auto *state         = outfits->GetOutfitState(outfitId);
+            if (state == nullptr) {
+                continue;
+            }
+            outfits->SwitchOutfit(outfitId);
+            const auto &desired = _desiredOutfits->outfits[index];
+            std::vector<std::uint64_t> wanted;
+            for (const auto &row : desired.items) {
+                auto *item = runtime.inventory->FindOwnedItemById(_projection.NativeIdOf(row));
+                if (item != nullptr && std::find(wanted.begin(), wanted.end(), item->GetId()) == wanted.end()) {
+                    wanted.push_back(item->GetId());
+                }
+            }
+            UndressStale(*manager, wanted);
+            OrderContainersFirst(wanted);
+            for (const auto id : wanted) {
+                auto *item = runtime.inventory->FindOwnedItemById(id);
+                if (item != nullptr && !IsWornBy(*manager, item)) {
+                    manager->InvokeEquipPlayersItem(SDK::wh::entitymodule::CreateItemReferenceDescriptor(item));
+                }
+            }
+            RestoreQuickslots(*state, desired.quickslots, wanted, QuickslotsOf(*state, &desired.quickslots) != desired.quickslots);
+            ++dressed;
+        }
+        outfits->SwitchOutfit(static_cast<SDK::wh::playermodule::E_OutfitId::Type>(_desiredOutfits->active));
+        Framework::Logging::GetLogger(kLogger)->info("Restored {} saved outfit(s); outfit {} is worn", dressed, _desiredOutfits->active);
     }
 
     void PlayerInventoryService::DressFromServer() {
@@ -1191,33 +1356,8 @@ namespace KCDC::Features::Player {
         }
         // What the record does not name comes off first, so a recorded piece
         // never contends with a stale one for its slot.
-        std::vector<std::uint64_t> stale;
-        ForEachWorn(*manager, [&](SDK::wh::entitymodule::C_Item *item) {
-            if (_projection.ManagesNativeItem(item) && IsRecordableClass(*item) && std::find(wanted.begin(), wanted.end(), item->GetId()) == wanted.end()) {
-                stale.push_back(item->GetId());
-            }
-        });
-        // The raw armor helper's default policy removes the item from the
-        // inventory, including during nested slot notifications. A listener
-        // can then resolve a deleted item and crash. The player's funnel
-        // retains ownership and handles both armor and weapon slots.
-        // Resolve each id again: an earlier unequip can also affect its peers.
-        for (const auto id : stale) {
-            auto *item = runtime.inventory->FindOwnedItemById(id);
-            if (item != nullptr && IsWornBy(*manager, item)) {
-                manager->InvokeUnequipPlayersItem(SDK::wh::entitymodule::CreateItemReferenceDescriptor(item));
-            }
-        }
-        // Containers establish quick-access capacity before weapons are assigned.
-        std::stable_partition(wanted.begin(), wanted.end(), [&](const auto id) {
-            const auto *item = runtime.inventory->FindOwnedItemById(id);
-            if (item == nullptr) {
-                return false;
-            }
-            const auto itemClass = item->InvokeGetItemClassRaw();
-            const auto *entry    = Shared::Game::FindItemClass(Shared::Game::CryGuidToString(itemClass.m_low, itemClass.m_high));
-            return entry != nullptr && entry->category == "QuickSlotContainer";
-        });
+        UndressStale(*manager, wanted);
+        OrderContainersFirst(wanted);
         // A piece the game took off after a pass put it on is not put back: the first pass decides.
         for (const auto id : _wornAfterDress) {
             auto *item = runtime.inventory->FindOwnedItemById(id);
@@ -1249,7 +1389,14 @@ namespace KCDC::Features::Player {
                 refused += (refused.empty() ? "" : ", ") + (entry != nullptr ? std::string(entry->name) : Shared::Game::CryGuidToString(itemClass.m_low, itemClass.m_high));
             }
         }
-        RestoreQuickslots(wanted);
+        if (const auto &desired = _equipment.DesiredQuickslots()) {
+            auto *playerInventory = runtime.runtime->GetPlayerInventorySoul();
+            auto *outfits         = playerInventory != nullptr ? playerInventory->GetOutfitManager() : nullptr;
+            auto *state           = outfits != nullptr ? outfits->GetOutfitState(outfits->GetCurrentOutfitId()) : nullptr;
+            if (state != nullptr) {
+                RestoreQuickslots(*state, *desired, wanted, RecordedQuickslots() != desired);
+            }
+        }
         Framework::Logging::GetLogger(kLogger)->info("Dressed {} of {} recorded equipment item(s); awaiting verification{}{}", dressed, _equipment.Desired().size(), refused.empty() ? "" : "; the game declined ", refused);
     }
 
@@ -1268,6 +1415,11 @@ namespace KCDC::Features::Player {
         }
         // Consume only events preceding this observation. A worker changing
         // equipment during the check must leave its notification armed.
+        // The inactive outfits are dressed before the active one is verified:
+        // the last switch puts on the outfit the verification checks.
+        if (_outfitsPending) {
+            RestoreSavedOutfits();
+        }
         const bool changed = _equipmentDirty.exchange(false);
         switch (_equipment.Poll(now, RecordedEquipment(), RecordedQuickslots())) {
         case KCDC::Features::Items::InventoryEquipmentReconciliation::Action::Dress: DressFromServer(); break;
