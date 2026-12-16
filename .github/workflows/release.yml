@@ -1173,9 +1173,10 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # Whatever built the bundle, the Windows binaries must carry a valid
-      # signature and a time stamp before anything is published. -ignore-cdp
-      # skips the online CRL fetch so a slow Microsoft endpoint cannot fail a
-      # release; build-windows already did the full chain check.
+      # signature and a time stamp before anything is published. osslsigncode
+      # fetches Microsoft's CRLs online: with -ignore-cdp and no -CRLfile it
+      # fails every Artifact Signing signature, since their certificates name a
+      # CRL distribution point.
       - name: Verify release signatures
         run: |
           set -euo pipefail
@@ -1200,7 +1201,7 @@ jobs:
             fi
             # osslsigncode 2.8 osslsigncode.c:2692 prints this line once the timestamp countersignature verified
             # against -TSA-CAfile, and :2700 prints "Timestamp is not available" when there is none.
-            if OUTPUT="$(osslsigncode verify -CAfile "${PEM}" -TSA-CAfile "${PEM}" -ignore-cdp -in "${TARGET}" 2>&1)" \
+            if OUTPUT="$(osslsigncode verify -CAfile "${PEM}" -TSA-CAfile "${PEM}" -in "${TARGET}" 2>&1)" \
               && grep -qxF "Timestamp Server Signature verification: ok" <<<"${OUTPUT}"; then
               echo "${TARGET}: signature and timestamp verified"
             else
