@@ -30,6 +30,13 @@ interface InventoryState {
     items: InventoryRow[];
     harvested: boolean | undefined; // NPC carcass state
     quickslots: InventoryQuickslots | null;
+    outfits: InventoryOutfit[] | null; // players: the game's saved outfits A, B, C
+    activeOutfit: number | null;       // 0..2, the outfit the body wears
+}
+
+interface InventoryOutfit {
+    items: string[];                 // row IDs the outfit wears
+    quickslots: InventoryQuickslots; // the outfit's own assignments
 }
 
 interface InventoryQuickslots {
@@ -75,8 +82,13 @@ slots. Both arrays always have four entries, ordered from slot 0 to slot 3.
 References are inventory row IDs, with `null` for empty slots. Weapon slots
 hold a primary and secondary item; an item can appear in several slots.
 `activeWeapon` and `activeItem` are indices from 0 to 3. The snapshot is
-`null` until the client reports it or a script restores it. Inactive native
-outfits are not included.
+`null` until the client reports it or a script restores it.
+
+`outfits` holds the game's three saved outfits, the shield buttons under the
+inventory, and `activeOutfit` the one the body wears. Each outfit lists the
+rows it wears and its own quickslots. The active entry repeats `equipped` and
+`quickslots`, which remain authoritative for it. Both fields are `null` until
+the client reports them or a script restores them.
 
 Save `items` and `quickslots` together and restore them with
 `Inventory.set(player, { items, quickslots })`. Referenced rows must retain
@@ -93,6 +105,14 @@ game's current selection once restoration finishes.
 Omitting `quickslots`, or passing `null`, leaves assignments to the game's
 normal equipment handling. Pass a snapshot with all references `null` and
 both selections `0` to clear the menus explicitly.
+
+Pass `outfits` with `activeOutfit` to restore the inactive outfits as well.
+The client dresses each one through the game's own outfit switch, then
+switches to `activeOutfit`, whose body follows the rows' `equipped` counts.
+When `quickslots` is omitted, the active outfit's saved quickslots apply.
+Every referenced row must be in `items`; otherwise `set` returns
+`invalidOutfits` and changes nothing. Omitting `outfits` leaves the inactive
+outfits to the game, as before.
 
 ## Changing
 
@@ -112,7 +132,7 @@ interface InventoryResult {
 | `Inventory.add(player, { item, amount, metadata? })` | Gives 1..10000 of a class, named by GUID or by the exact name the item tables use. Omitted properties mean quality 1 at full condition; `metadata.quality` gives a higher tier, up to the class's own maximum. Joins the row already holding that kind of item.                                                                                  |
 | `Inventory.remove(player, { units })`                | Takes exact units from named rows, all or none.                                                                                                                                                                                                                                                                                                  |
 | `Inventory.setProperties(player, { id, metadata })`  | Replaces one row's properties; id and amount stay.                                                                                                                                                                                                                                                                                               |
-| `Inventory.set(player, { items, quickslots? })`      | Replaces the whole inventory. Rows keep the `id` they are given (letters, digits, `-_:.`, up to 64 characters) and get one when they have none. A row's `equipped` count (gear including belts and pouches, 48 rows in all) dresses the body in it. Optional `quickslots` restores assignments and selections. `items: []` clears the inventory. |
+| `Inventory.set(player, { items, quickslots?, outfits?, activeOutfit? })` | Replaces the whole inventory. Rows keep the `id` they are given (letters, digits, `-_:.`, up to 64 characters) and get one when they have none. A row's `equipped` count (gear including belts and pouches, 48 rows in all) dresses the body in it. Optional `quickslots` restores assignments and selections; optional `outfits` with `activeOutfit` restore the three saved outfits. `items: []` clears the inventory. |
 | `Inventory.transfer(source, target, { units })`      | Moves exact units with their properties, all or none. The target's rows are in `result.items`.                                                                                                                                                                                                                                                   |
 | `player.giveItem(item, amount?)`                     | `add` with default properties; returns `ok`.                                                                                                                                                                                                                                                                                                     |
 | `player.takeItem(item, amount?)`                     | Takes a class across rows, all or none; the returned promise is already settled.                                                                                                                                                                                                                                                                 |
@@ -410,7 +430,7 @@ Events.on("playerConnect", (player) => {
 
 Events.on("playerDisconnect", (player) => {
     const state = player.getInventory();
-    if (state) db.save(player.nickname, { items: state.items, quickslots: state.quickslots });
+    if (state) db.save(player.nickname, { items: state.items, quickslots: state.quickslots, outfits: state.outfits, activeOutfit: state.activeOutfit });
 });
 ```
 
@@ -419,7 +439,7 @@ Save as things change instead, if a crash must not lose a session:
 ```ts
 Events.on("playerInventoryChanged", (player) => {
     const state = Inventory.get(player);
-    if (state) db.save(player.nickname, { items: state.items, quickslots: state.quickslots });
+    if (state) db.save(player.nickname, { items: state.items, quickslots: state.quickslots, outfits: state.outfits, activeOutfit: state.activeOutfit });
 });
 ```
 

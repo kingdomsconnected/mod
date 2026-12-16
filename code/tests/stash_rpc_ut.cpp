@@ -1,5 +1,6 @@
 #include "core/server.h"
 #include "shared/features/inventory/inventory_message.h"
+#include "shared/features/inventory/inventory_outfits.h"
 #include "shared/features/stash/stash_inventory_message.h"
 #include "shared/features/stash/stash_rpc.h"
 #include "shared/features/world/world_entity.h"
@@ -325,6 +326,47 @@ namespace {
         Require(service.ScriptGet(playerId).at("quickslots").at("items")[3].is_null(), "scripts never see dangling references after a row is removed");
     }
 
+    void InventoryOutfitsPersistAndValidate(StashRPCFixture &fixture) {
+        auto &service       = fixture.server.GetInventory();
+        const auto playerId = fixture.holder.player->GetNetworkID();
+        KCDC::Shared::Inventory::Outfits outfits;
+        outfits.active                              = 0;
+        outfits.outfits[1].items                    = {"belt", "sword"};
+        outfits.outfits[1].quickslots.weapons[1][0] = "sword";
+        outfits.outfits[1].quickslots.activeWeapon  = 1;
+        outfits.outfits[2].items                    = {"belt"};
+        outfits.outfits[2].quickslots.items[0]      = "potion";
+        const nlohmann::json items {{{"id", "belt"}, {"item", "7da54a04-67c4-4767-8b40-ee9211cc465c"}, {"amount", 1U}, {"equipped", 1U}}, {{"id", "sword"}, {"item", "ce1953df-9f10-4138-8fb1-393a11474553"}, {"amount", 1U}}, {{"id", "potion"}, {"item", "9872a67f-e235-4641-913a-737681f52870"}, {"amount", 3U}}};
+        Require(service.ScriptSet(playerId, {{"items", items}, {"outfits", outfits.Encode()}, {"activeOutfit", 0U}}).at("ok").get<bool>(), "restore accepts the three saved outfits");
+        const auto saved = service.ScriptGet(playerId);
+        Require(saved.at("activeOutfit") == 0U && saved.at("outfits")[1] == outfits.Encode()[1] && saved.at("outfits")[2] == outfits.Encode()[2], "the inactive outfits read back as restored");
+        Require(saved.at("outfits")[0].at("items") == nlohmann::json {"belt"} && saved.at("outfits")[0].at("quickslots") == saved.at("quickslots"), "the active outfit mirrors the body and its quickslots");
+        fixture.Wait([&] {
+            return fixture.holder.inventorySync.contains("outfits") && fixture.holder.inventorySync.at("outfits") == saved.at("outfits") && fixture.holder.inventorySync.at("activeOutfit") == 0U;
+        });
+        auto invalid           = outfits.Encode();
+        invalid[2]["items"][0] = "another-player-row";
+        Require(service.ScriptSet(playerId, {{"items", items}, {"outfits", invalid}, {"activeOutfit", 0U}}).at("code") == "invalidOutfits", "a bad outfit reference refuses the replacement");
+        Require(service.ScriptSet(playerId, {{"items", items}, {"outfits", outfits.Encode()}}).at("code") == "invalidOutfits", "outfits need their active index");
+        Require(service.ScriptGet(playerId).at("outfits") == saved.at("outfits"), "a refused restore changes nothing");
+        // The player switched to outfit B: the body is now what B wore, and A is filed away.
+        auto switched             = outfits;
+        switched.active           = 1;
+        switched.outfits[0].items = {"belt"};
+        switched.outfits[1]       = {};
+        KCDC::Shared::RPC::InventoryEquipment report;
+        report.body = nlohmann::json {{"revision", saved.at("revision")}, {"equipmentRestore", fixture.holder.inventorySync.at("equipmentRestore")}, {"items", {{"belt", 1U}, {"sword", 1U}}}, {"quickslots", outfits.outfits[1].quickslots.Encode()}, {"outfits", switched.Encode()}, {"activeOutfit", 1U}}.dump();
+        fixture.holder.peer.BroadcastRPC(report, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered);
+        fixture.Wait([&] {
+            return service.ScriptGet(playerId).at("activeOutfit") == 1U;
+        });
+        const auto reported = service.ScriptGet(playerId);
+        Require(reported.at("outfits")[0].at("items") == nlohmann::json {"belt"} && reported.at("outfits")[1].at("items") == nlohmann::json {"belt", "sword"} && reported.at("outfits")[1].at("quickslots") == outfits.outfits[1].quickslots.Encode(), "a switch reported by the game moves the body into the new active outfit");
+        Require(service.ScriptRemove(playerId, {{"units", {{{"id", "potion"}, {"amount", 3U}}}}}).at("ok").get<bool>(), "consume a row an inactive outfit assigns");
+        Require(service.ScriptGet(playerId).at("outfits")[2].at("quickslots").at("items")[0].is_null(), "scripts never see dangling outfit references");
+        Require(service.ScriptSet(playerId, {{"items", nlohmann::json::array()}}).at("ok").get<bool>() && service.ScriptGet(playerId).at("outfits").is_null(), "a restore without outfits leaves them to the game");
+    }
+
     void VirtualRowsArePrivate(StashRPCFixture &fixture) {
         auto &service = fixture.server.GetStashes();
         auto *stash   = KCDC::Tests::TestWorld::Find<KCDC::Shared::Entities::StashEntity>(Framework::CoreModules::GetReplication(), service.CreateVirtual(MafiaNet::VIRTUAL_WORLD_GLOBAL));
@@ -526,6 +568,7 @@ int RunStashRpcSuite() {
     try {
         StashRPCFixture fixture;
         InventoryQuickslotsPersistAndValidate(fixture);
+        InventoryOutfitsPersistAndValidate(fixture);
         VirtualRowsArePrivate(fixture);
         PhysicalGrantsDoNotAuthorizeTransfers(fixture);
         PeriodicAccessChecksRevokeViews(fixture);

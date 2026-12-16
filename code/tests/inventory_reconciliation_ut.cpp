@@ -1,5 +1,6 @@
 #include "features/inventory/inventory_gameplay.h"
 #include "features/items/inventory_reconciliation.h"
+#include "shared/features/inventory/inventory_outfits.h"
 
 #include <stdexcept>
 
@@ -233,10 +234,45 @@ namespace {
         RequireReconciliation(!equipment.NeedsPoll(9000) && !equipment.NeedsPoll(9000, true) && equipment.CanReport() && equipment.Desired().empty(), "an exhausted restore settles on the bare body and issues no more native attempts");
         RequireReconciliation(equipment.Poll(9000, {{"helmet", 1}}) == KCDC::Features::Items::InventoryEquipmentReconciliation::Action::None && equipment.CanReport(), "a piece the body takes later is reported like any local change, not verified as the old restore");
     }
+
+    void OutfitsRoundTripAndRejectMalformedShapes() {
+        KCDC::Shared::Inventory::Outfits saved;
+        saved.active                              = 1;
+        saved.outfits[0].items                    = {"gambeson", "sword"};
+        saved.outfits[0].quickslots.weapons[0][0] = "sword";
+        saved.outfits[2].items                    = {"hood"};
+        saved.outfits[2].quickslots.items[1]      = "potion";
+        saved.outfits[2].quickslots.activeItem    = 1;
+        KCDC::Shared::Inventory::Outfits decoded;
+        RequireReconciliation(KCDC::Shared::Inventory::Outfits::Read(saved.Encode(), 1U, decoded) && decoded == saved, "every outfit keeps its rows, its quickslots and the active index");
+        RequireReconciliation(!KCDC::Shared::Inventory::Outfits::Read(saved.Encode(), 3U, decoded) && decoded == saved, "an out-of-range active outfit is refused atomically");
+        RequireReconciliation(!KCDC::Shared::Inventory::Outfits::Read(saved.Encode(), nlohmann::json(), decoded), "the active outfit is required with the outfits");
+        auto invalid = saved.Encode();
+        invalid.erase(2);
+        RequireReconciliation(!KCDC::Shared::Inventory::Outfits::Read(invalid, 1U, decoded), "all three outfits are required");
+        invalid                = saved.Encode();
+        invalid[0]["items"][1] = "gambeson";
+        RequireReconciliation(!KCDC::Shared::Inventory::Outfits::Read(invalid, 1U, decoded), "a row is worn once per outfit");
+        invalid             = saved.Encode();
+        invalid[1]["items"] = nlohmann::json::array();
+        for (std::size_t index = 0; index <= KCDC::Shared::Inventory::Outfits::kMaximumItems; ++index) {
+            invalid[1]["items"].push_back("row-" + std::to_string(index));
+        }
+        RequireReconciliation(!KCDC::Shared::Inventory::Outfits::Read(invalid, 1U, decoded), "an outfit wears at most what the equipment record holds");
+        RequireReconciliation(!saved.ReferencesExist([](const std::string &id) {
+            return id != "potion";
+        }),
+            "a quickslot reference of an inactive outfit must resolve");
+        saved.RetainReferences([](const std::string &id) {
+            return id != "sword" && id != "potion";
+        });
+        RequireReconciliation(saved.outfits[0].items == std::vector<std::string> {"gambeson"} && saved.outfits[0].quickslots.weapons[0][0].empty() && saved.outfits[2].quickslots.items[1].empty() && saved.outfits[2].items.size() == 1, "removing a row drops it from every outfit and its quickslots");
+    }
 } // namespace
 
 void InventoryReconciliationTests() {
     QuickslotsRoundTripAndRejectMalformedReferences();
+    OutfitsRoundTripAndRejectMalformedShapes();
     QuickslotRestoreVerifiesAssignmentsAndIgnoresOldEchoes();
     UnshownQuickslotsKeepIntentWithoutBlockingEquipmentReports();
     ProjectionRetriesWithoutAnotherSync();

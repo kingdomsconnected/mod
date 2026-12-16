@@ -4,6 +4,7 @@
 #include "inventory_gameplay.h"
 #include "shared/features/inventory/inventory_gameplay_message.h"
 #include "shared/features/inventory/inventory_message.h"
+#include "shared/features/inventory/inventory_outfits.h"
 #include "shared/features/inventory/inventory_quickslots.h"
 #include "shared/features/inventory/item_stats_message.h"
 #include "shared/game/clothing_presets.h"
@@ -162,6 +163,8 @@ namespace KCDC::Features::Inventory {
             bool flooding = false;
             std::map<std::string, std::uint32_t> equipped;
             std::optional<Shared::Inventory::Quickslots> quickslots;
+            // The game's three saved outfits; the active one mirrors `equipped` and `quickslots`.
+            std::optional<Shared::Inventory::Outfits> outfits;
             bool equipmentChanged = false;
             // A report the owner sent before a script's restore reached it
             // describes the body before the restore, and is ignored.
@@ -215,6 +218,8 @@ namespace KCDC::Features::Inventory {
         void RefundFood(Session &session);
         void AnswerConsume(const Session &session, const std::string &request, bool ok, const std::string &code) const;
         static void Wears(Session &session, std::map<std::string, std::uint32_t> equipped);
+        /** Makes the active saved outfit repeat what the body wears and its quickslots. */
+        static void MirrorActiveOutfit(Session &session);
         void Equipment(Session &session, const nlohmann::json &message);
         void Recover(Session &session, const nlohmann::json &message);
         void Publish(Session &session);

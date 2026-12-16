@@ -733,11 +733,37 @@ namespace KCDC::Features::Inventory {
                 return;
             }
         }
+        std::optional<Shared::Inventory::Outfits> outfits;
+        if (const auto saved = message.find("outfits"); saved != message.end()) {
+            outfits.emplace();
+            if (!Shared::Inventory::Outfits::Read(*saved, message.value("activeOutfit", nlohmann::json()), *outfits) || !outfits->ReferencesExist([&](const std::string &id) {
+                    return session.inventory.Rows().contains(id);
+                })) {
+                return;
+            }
+        }
         Wears(session, std::move(items));
         if (quickslots) {
             session.equipmentChanged = session.equipmentChanged || session.quickslots != quickslots;
             session.quickslots       = std::move(quickslots);
         }
+        if (outfits) {
+            session.equipmentChanged = session.equipmentChanged || session.outfits != outfits;
+            session.outfits          = std::move(outfits);
+        }
+        MirrorActiveOutfit(session);
+    }
+
+    void InventoryService::MirrorActiveOutfit(Session &session) {
+        if (!session.outfits) {
+            return;
+        }
+        auto &active = session.outfits->outfits[session.outfits->active];
+        active.items.clear();
+        for (const auto &[id, count] : session.equipped) {
+            active.items.push_back(id);
+        }
+        active.quickslots = session.quickslots.value_or(Shared::Inventory::Quickslots {});
     }
 
     void InventoryService::Recover(Session &session, const nlohmann::json &message) {
@@ -851,6 +877,10 @@ namespace KCDC::Features::Inventory {
         if (session.quickslots) {
             body["quickslots"] = session.quickslots->Encode();
         }
+        if (session.outfits) {
+            body["outfits"]      = session.outfits->Encode();
+            body["activeOutfit"] = session.outfits->active;
+        }
         if (const auto player = ReadBody(session.playerId)) {
             session.publishedWorld = player->virtualWorld;
             body["world"]          = *session.publishedWorld;
@@ -963,6 +993,12 @@ namespace KCDC::Features::Inventory {
                         }
                     });
                 }
+                if (session.outfits) {
+                    session.outfits->RetainReferences([&](const std::string &id) {
+                        return session.inventory.Rows().contains(id);
+                    });
+                    MirrorActiveOutfit(session);
+                }
                 std::erase_if(session.loaded, [&session](const std::string &id) {
                     return !session.inventory.Rows().contains(id);
                 });
@@ -1052,6 +1088,14 @@ namespace KCDC::Features::Inventory {
             });
         }
         result["quickslots"] = quickslots ? quickslots->Encode() : nlohmann::json(nullptr);
+        auto outfits         = session->outfits;
+        if (outfits) {
+            outfits->RetainReferences([&](const std::string &id) {
+                return session->inventory.Rows().contains(id);
+            });
+        }
+        result["outfits"]      = outfits ? outfits->Encode() : nlohmann::json(nullptr);
+        result["activeOutfit"] = outfits ? nlohmann::json(outfits->active) : nlohmann::json(nullptr);
         return result;
     }
 
@@ -1185,7 +1229,7 @@ namespace KCDC::Features::Inventory {
                 items.push_back({{"item", itemClass}, {"amount", 1U}, {"metadata", nlohmann::json::object()}, {"equipped", 1U}});
             }
         }
-        return ScriptSet(playerId, {{"items", std::move(items)}, {"revision", current.at("revision")}, {"quickslots", current.at("quickslots")}});
+        return ScriptSet(playerId, {{"items", std::move(items)}, {"revision", current.at("revision")}, {"quickslots", current.at("quickslots")}, {"outfits", current.at("outfits")}, {"activeOutfit", current.at("activeOutfit")}});
     }
 
     nlohmann::json InventoryService::ScriptSet(std::uint64_t playerId, const nlohmann::json &request) {
@@ -1210,6 +1254,31 @@ namespace KCDC::Features::Inventory {
                 })) {
                 return Refused("invalidQuickslots");
             }
+        }
+        std::optional<Shared::Inventory::Outfits> outfits;
+        if (const auto saved = request.find("outfits"); saved != request.end() && !saved->is_null()) {
+            outfits.emplace();
+            if (!Shared::Inventory::Outfits::Read(*saved, request.value("activeOutfit", nlohmann::json()), *outfits) || !request.contains("items") || !request.at("items").is_array()) {
+                return Refused("invalidOutfits");
+            }
+            std::set<std::string> ids;
+            for (const auto &row : request.at("items")) {
+                if (row.is_object() && row.contains("id") && row.at("id").is_string()) {
+                    ids.insert(row.at("id").get<std::string>());
+                }
+            }
+            if (!outfits->ReferencesExist([&](const std::string &id) {
+                    return ids.contains(id);
+                })) {
+                return Refused("invalidOutfits");
+            }
+            // The active outfit is the body: without quickslots of its own, its saved ones apply.
+            if (!quickslots) {
+                quickslots = outfits->outfits[outfits->active].quickslots;
+            }
+        }
+        else if (const auto active = request.find("activeOutfit"); active != request.end() && !active->is_null()) {
+            return Refused("invalidOutfits");
         }
         // What a restored row says the body wears, checked before anything changes.
         std::vector<std::uint32_t> worn;
@@ -1254,6 +1323,9 @@ namespace KCDC::Features::Inventory {
         Wears(*session, std::move(equipped));
         session->equipmentChanged  = session->equipmentChanged || session->quickslots != quickslots;
         session->quickslots        = std::move(quickslots);
+        session->equipmentChanged  = session->equipmentChanged || session->outfits != outfits;
+        session->outfits           = std::move(outfits);
+        MirrorActiveOutfit(*session);
         session->equipmentRevision = session->inventory.Revision();
         ++session->equipmentRestore;
         // An equipment-only restore can keep the inventory revision unchanged.
