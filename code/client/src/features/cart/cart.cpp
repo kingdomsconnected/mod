@@ -251,6 +251,12 @@ namespace KCDC::Features::Cart {
      * stream like any other pose.
      */
     void Cart::OnStateForced() {
+        // The driver runs the cart: a forced state that only echoes back a
+        // pose they uploaded is behind where they have stepped it since, and
+        // taking it would pull the cart back. Only a move is taken.
+        if (IsOwner() && !WasPoseForced()) {
+            SetDrive(_drive);
+        }
         _drive = GetDrive();
         _snapshots.Clear();
     }

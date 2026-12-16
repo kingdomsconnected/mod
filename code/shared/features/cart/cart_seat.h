@@ -1,7 +1,11 @@
 #pragma once
 
+#include "shared/features/cart/cart_motion.h"
+
 #include <mafianet/bit_stream.h>
 #include <networking/rpc/rpc_identifier.h>
+
+#include <glm/glm.hpp>
 
 #include <cstdint>
 
@@ -34,10 +38,47 @@ namespace KCDC::Shared::RPC {
         /** Boarding, Seated and Leaving: the seat the climb is in. */
         std::uint8_t seat = 0;
 
+        /**
+         * Leave and Leaving, from a driver whose client runs the cart: where
+         * it stepped the cart to. The server's own copy of the pose is only
+         * as fresh as the last upload it took, and a cart it takes over
+         * stands where that copy says; this is the cart where the driver
+         * left it.
+         */
+        bool hasDrive  = false;
+        glm::vec3 lead = glm::vec3(0.0F);
+        float leadYaw  = 0.0F;
+        float bodyYaw  = 0.0F;
+
+        void SetDrive(const Shared::Game::CartDrive &drive) {
+            hasDrive = true;
+            lead     = drive.lead;
+            leadYaw  = drive.leadYaw;
+            bodyYaw  = drive.bodyYaw;
+        }
+
+        /** The drive carried, standing: a driver climbing down has stopped. */
+        Shared::Game::CartDrive Drive() const {
+            Shared::Game::CartDrive drive;
+            drive.lead    = lead;
+            drive.leadYaw = leadYaw;
+            drive.bodyYaw = bodyYaw;
+            drive.speed   = 0.0F;
+            return drive;
+        }
+
         void Serialize(MafiaNet::BitStream *bs, bool write) {
             bs->Serialize(write, cartNetworkId);
             bs->Serialize(write, kind);
             bs->Serialize(write, seat);
+            bs->Serialize(write, hasDrive);
+            if (hasDrive) {
+                bs->Serialize(write, lead.x);
+                bs->Serialize(write, lead.y);
+                bs->Serialize(write, lead.z);
+                bs->Serialize(write, leadYaw);
+                bs->Serialize(write, bodyYaw);
+            }
         }
 
         bool IsSane() const {

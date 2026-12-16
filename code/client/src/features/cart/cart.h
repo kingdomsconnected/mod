@@ -113,6 +113,14 @@ namespace KCDC::Features::Cart {
             return std::fabs(_drive.speed) > Shared::Game::kCartStandSpeed;
         }
 
+        /** Where this client has stepped the cart to, while it runs it; nothing while somebody else does. */
+        std::optional<Shared::Game::CartDrive> GetOwnedDrive() const {
+            if (!IsOwner()) {
+                return std::nullopt;
+            }
+            return _drive;
+        }
+
         /** How fast it rolls this frame, along the lead's heading; negative backing up. */
         float GetSpeed() const {
             return _drive.speed;

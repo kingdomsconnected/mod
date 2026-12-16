@@ -15,6 +15,8 @@
 #include <networking/replication/world.h>
 #include <networking/sender.h>
 
+#include <logging/logger.h>
+
 #include <glm/glm.hpp>
 
 #include <cstdint>
@@ -29,6 +31,11 @@ namespace KCDC::Features::Cart {
 
         /** How often one peer's seat requests are answered. The client asks at most once a second on its own. */
         constexpr MafiaNet::Time kSeatRequestIntervalMs = 250;
+
+        /** A correction past this many metres is logged: the uploads had fallen behind. */
+        constexpr float kLoggedCorrection = 1.0F;
+
+        constexpr const char *kLogger = "Cart";
     } // namespace
 
     CartService &CartService::Get() {
@@ -62,6 +69,34 @@ namespace KCDC::Features::Cart {
         return _destroying.contains(cartNetworkId);
     }
 
+    float CartService::BoardingDistance(const Shared::Entities::CartEntity &cart, const glm::vec3 &point) {
+        const Shared::Game::CartBlueprint *blueprint   = Shared::Game::FindCartBlueprint(cart.blueprint);
+        const std::optional<Shared::Game::CartRig> rig = blueprint != nullptr ? Shared::Game::BuildCartRig(*blueprint) : std::nullopt;
+        if (!rig) {
+            return glm::distance(cart.position, point);
+        }
+        return Shared::Game::CartGroundDistance(cart.GetDrive(), rig->wheelbase, rig->tail, point);
+    }
+
+    void CartService::StandWhereLeft(Shared::Entities::CartEntity *cart, const Shared::Entities::HumanEntity &player, std::uint64_t playerNetworkId, const Shared::RPC::CartSeatRequest &msg) {
+        // Only the driver runs the cart, and theirs is the pose the others see only while their client owns it.
+        if (!msg.hasDrive || cart->Driver() != playerNetworkId || cart->ownerGUID != player.ownerGUID) {
+            return;
+        }
+        const Shared::Game::CartBlueprint *blueprint   = Shared::Game::FindCartBlueprint(cart->blueprint);
+        const std::optional<Shared::Game::CartRig> rig = blueprint != nullptr ? Shared::Game::BuildCartRig(*blueprint) : std::nullopt;
+        const Shared::Game::CartDrive reported         = msg.Drive();
+        if (!rig || !Shared::Game::IsBelievableLeavingDrive(reported, rig->wheelbase, rig->tail, player.position)) {
+            Framework::Logging::GetLogger(kLogger)->warn("Cart {}: the pose its driver left it at is not believable; it keeps the last one uploaded", cart->GetNetworkID());
+            return;
+        }
+        const float moved = glm::distance(cart->position, reported.lead);
+        cart->SetDrive(reported);
+        if (moved > kLoggedCorrection) {
+            Framework::Logging::GetLogger(kLogger)->info("Cart {} stands where its driver left it, {:.1f} m from the last pose uploaded", cart->GetNetworkID(), moved);
+        }
+    }
+
     void CartService::Install() {
         if (KCDC::Core::GetNetworkServer() == nullptr) {
             return;
@@ -84,8 +119,12 @@ namespace KCDC::Features::Cart {
             case Shared::RPC::CartSeatRequest::Kind::Leave: {
                 bool seated = false;
                 {
-                    auto [cart, player] = KCDC::Core::EntityWorld().Read<Shared::Entities::CartEntity, Shared::Entities::HumanEntity>(msg.cartNetworkId, playerNetworkId);
+                    auto [cart, player] = KCDC::Core::EntityWorld().Write<Shared::Entities::CartEntity, Shared::Entities::HumanEntity>(msg.cartNetworkId, playerNetworkId);
                     seated              = cart && player && cart->SeatOf(playerNetworkId) < Shared::Entities::CartEntity::kSeatCount;
+                    if (seated) {
+                        // Before Unseat pins the cart to the server, which stands it where its own copy of the pose says.
+                        StandWhereLeft(&*cart, *player, playerNetworkId, msg);
+                    }
                 }
                 // Unseat walks the carts: after this one is let go of.
                 if (seated) {
@@ -98,6 +137,10 @@ namespace KCDC::Features::Cart {
             case Shared::RPC::CartSeatRequest::Kind::Leaving: {
                 auto [cart, player] = KCDC::Core::EntityWorld().Write<Shared::Entities::CartEntity, Shared::Entities::HumanEntity>(msg.cartNetworkId, playerNetworkId);
                 if (cart && player && msg.seat < Shared::Entities::CartEntity::kSeatCount && cart->seats[msg.seat] == playerNetworkId) {
+                    if (kind == Shared::RPC::CartSeatRequest::Kind::Leaving) {
+                        // Written before MarkStage forces the state, so the force carries where the driver stopped.
+                        StandWhereLeft(&*cart, *player, playerNetworkId, msg);
+                    }
                     Carts::MarkStage(&*cart, msg.seat, kind);
                 }
                 return;
@@ -112,7 +155,7 @@ namespace KCDC::Features::Cart {
                 if (!cart || !player) {
                     return;
                 }
-                if (!TakeTurn(_nextSeatRequest, player->ownerGUID, kSeatRequestIntervalMs) || !MafiaNet::VirtualWorldsCanSee(cart->GetVirtualWorld(), player->GetVirtualWorld()) || glm::distance(cart->position, player->position) > kMaxBoardingDistance) {
+                if (!TakeTurn(_nextSeatRequest, player->ownerGUID, kSeatRequestIntervalMs) || !MafiaNet::VirtualWorldsCanSee(cart->GetVirtualWorld(), player->GetVirtualWorld()) || BoardingDistance(*cart, player->position) > kMaxBoardingDistance) {
                     return;
                 }
                 // The side they stand on, across the body's heading from the lead point.

@@ -12,6 +12,7 @@
 #include <glm/glm.hpp>
 
 #include <cmath>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -360,6 +361,58 @@ MODULE(cart_protocol, {
 
         received.kind = 9;
         EQUALS(received.IsSane(), false);
+    });
+
+    IT("carries where a driver left the cart only when there is one", {
+        KCDC::Shared::RPC::CartSeatRequest sent;
+        sent.cartNetworkId = 4;
+        sent.kind          = static_cast<std::uint8_t>(KCDC::Shared::RPC::CartSeatRequest::Kind::Leave);
+        KCDC::Shared::Game::CartDrive drive;
+        drive.lead    = glm::vec3(100.0F, -20.0F, 31.5F);
+        drive.leadYaw = 0.5F;
+        drive.bodyYaw = 0.25F;
+        drive.speed   = 3.0F;
+        sent.SetDrive(drive);
+
+        MafiaNet::BitStream stream;
+        sent.Serialize(&stream, true);
+        KCDC::Shared::RPC::CartSeatRequest received;
+        received.Serialize(&stream, false);
+        EQUALS(received.hasDrive, true);
+        EQUALS(received.Drive().lead == drive.lead, true);
+        EQUALS(received.Drive().leadYaw, 0.5F);
+        EQUALS(received.Drive().bodyYaw, 0.25F);
+        // A driver climbing down has stopped.
+        EQUALS(received.Drive().speed, 0.0F);
+
+        KCDC::Shared::RPC::CartSeatRequest bare;
+        bare.kind = static_cast<std::uint8_t>(KCDC::Shared::RPC::CartSeatRequest::Kind::Front);
+        MafiaNet::BitStream bareStream;
+        bare.Serialize(&bareStream, true);
+        KCDC::Shared::RPC::CartSeatRequest bareReceived;
+        bareReceived.Serialize(&bareStream, false);
+        EQUALS(bareReceived.hasDrive, false);
+    });
+
+    IT("measures a player's distance from the cart's body, not its lead point", {
+        KCDC::Shared::Game::CartDrive drive;
+        drive.lead    = glm::vec3(0.0F, 0.0F, 0.0F);
+        drive.bodyYaw = 0.0F; // facing +Y, so the body runs back along -Y
+        // Beside the tail of a long wagon: far from the lead, right next to the body.
+        EQUALS(KCDC::Shared::Game::CartGroundDistance(drive, 4.0F, 1.5F, glm::vec3(1.0F, -5.0F, 0.0F)) < 1.01F, true);
+        // Past the tail, from its end.
+        EQUALS(std::fabs(KCDC::Shared::Game::CartGroundDistance(drive, 4.0F, 1.5F, glm::vec3(0.0F, -8.5F, 0.0F)) - 3.0F) < 0.01F, true);
+        // Ahead of the lead, from the lead, on the ground.
+        EQUALS(std::fabs(KCDC::Shared::Game::CartGroundDistance(drive, 4.0F, 1.5F, glm::vec3(0.0F, 2.0F, 9.0F)) - 2.0F) < 0.01F, true);
+    });
+
+    IT("believes a driver's leaving pose only beside the driver", {
+        KCDC::Shared::Game::CartDrive drive;
+        drive.lead = glm::vec3(10.0F, 10.0F, 0.0F);
+        EQUALS(KCDC::Shared::Game::IsBelievableLeavingDrive(drive, 3.0F, 1.5F, glm::vec3(11.0F, 9.0F, 0.0F)), true);
+        EQUALS(KCDC::Shared::Game::IsBelievableLeavingDrive(drive, 3.0F, 1.5F, glm::vec3(30.0F, 10.0F, 0.0F)), false);
+        drive.lead.x = std::numeric_limits<float>::quiet_NaN();
+        EQUALS(KCDC::Shared::Game::IsBelievableLeavingDrive(drive, 3.0F, 1.5F, glm::vec3(11.0F, 9.0F, 0.0F)), false);
     });
 
     IT("hands a late joiner the blueprint, the body's heading and the seats with the construction", {

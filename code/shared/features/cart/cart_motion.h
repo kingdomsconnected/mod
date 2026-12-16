@@ -419,4 +419,36 @@ namespace KCDC::Shared::Game {
         return std::isfinite(drive.lead.x) && std::isfinite(drive.lead.y) && std::isfinite(drive.lead.z) && std::fabs(drive.lead.x) < kWorldLimit && std::fabs(drive.lead.y) < kWorldLimit && std::fabs(drive.lead.z) < kWorldLimit && std::isfinite(drive.leadYaw)
                && std::isfinite(drive.bodyYaw) && std::isfinite(drive.speed) && std::fabs(drive.speed) <= kCartMaxSpeed;
     }
+
+    /**
+     * How far `point` is from a cart, on the ground: from the line its body
+     * covers, the lead point back past the trailing axle to the tail. A
+     * covered wagon is long, and a player at its back is as near it as one
+     * at its bench.
+     */
+    inline float CartGroundDistance(const CartDrive &drive, float wheelbase, float tail, const glm::vec3 &point) {
+        const glm::vec2 front = glm::vec2(drive.lead);
+        const glm::vec2 back  = front - CartHeading(drive.bodyYaw) * (wheelbase + tail);
+        const glm::vec2 along = back - front;
+        const float length    = glm::dot(along, along);
+        const float share     = length > 0.0F ? std::clamp(glm::dot(glm::vec2(point) - front, along) / length, 0.0F, 1.0F) : 0.0F;
+        return glm::distance(glm::vec2(point), front + along * share);
+    }
+
+    /**
+     * How far from a cart's body its driver may be when they say where they
+     * left it: the reins are on the bench, over the front axle, and the
+     * climb down puts them beside it. Past this the report is not believed.
+     */
+    inline constexpr float kCartDriverReach = 4.0F;
+
+    /**
+     * Whether a driver's own account of where they stopped the cart -- the
+     * pose their client stepped it to, sent with their climb down -- is one
+     * to stand it at: sane, and beside the driver as their own pose has
+     * them.
+     */
+    inline bool IsBelievableLeavingDrive(const CartDrive &reported, float wheelbase, float tail, const glm::vec3 &driverPosition) {
+        return IsSaneCartDrive(reported) && CartGroundDistance(reported, wheelbase, tail, driverPosition) <= kCartDriverReach;
+    }
 } // namespace KCDC::Shared::Game
