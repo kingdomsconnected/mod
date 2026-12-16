@@ -964,7 +964,7 @@ namespace KCDC::Features::Prop {
         return true;
     }
 
-    void WorldObjects::ApplyHidden(const WorldEdit &edit, bool hidden) {
+    void WorldObjects::ApplyHidden(WorldEdit &edit, bool hidden) {
         if (edit.kind == WorldPickKind::Entity) {
             auto *entitySystem   = SDK::IEntitySystem::GetInstance();
             SDK::IEntity *entity = entitySystem != nullptr ? entitySystem->GetEntity(edit.entityId) : nullptr;
@@ -975,7 +975,29 @@ namespace KCDC::Features::Prop {
             return;
         }
 
-        if (edit.node == nullptr || edit.node->IsHidden() == hidden) {
+        if (edit.node == nullptr) {
+            return;
+        }
+        // A hidden brush is marked to get no collider, so the build on demand
+        // of a cell the player walks into does not hand it one after the hide
+        // dropped its own -- a hide applied as the level loads comes before
+        // that build. It is marked on every pass, since a layer switch can
+        // hide the brush before the edit sees it.
+        if (hidden && edit.node->GetRenderNodeType() == SDK::eERType_Brush && (edit.node->GetRenderFlags() & SDK::ERF_NO_PHYSICS) == 0) {
+            edit.node->SetNoPhysics(true);
+            edit.physicsSuppressed = true;
+            edit.node->Dephysicalize(false);
+        }
+        // Shown again, it collides again, whoever showed it first.
+        if (!hidden && edit.physicsSuppressed) {
+            edit.node->SetNoPhysics(false);
+            edit.physicsSuppressed = false;
+            if (!edit.node->IsHidden()) {
+                edit.node->PhysicalizeNow(true);
+                return;
+            }
+        }
+        if (edit.node->IsHidden() == hidden) {
             return;
         }
         // Collision goes with the mesh, or the brush is an invisible wall. For
@@ -1107,9 +1129,12 @@ namespace KCDC::Features::Prop {
         }
 
         const bool fresh = !edit.loaded || node != edit.node;
-        edit.node        = node;
-        edit.loaded      = true;
-        edit.layerId     = node->GetLayerId();
+        if (node != edit.node) {
+            edit.physicsSuppressed = false;
+        }
+        edit.node    = node;
+        edit.loaded  = true;
+        edit.layerId = node->GetLayerId();
 
         // An edit imported while the brush was streamed out learns the
         // authored rotation and scale off its first sight of it.
@@ -1304,6 +1329,12 @@ namespace KCDC::Features::Prop {
         }
         if (removed && !edit.layerOff) {
             ApplyHidden(edit, false);
+        }
+        else if (edit.physicsSuppressed) {
+            // The switched-off layer shows and physicalizes it when it comes
+            // back on, which the flag would refuse.
+            edit.node->SetNoPhysics(false);
+            edit.physicsSuppressed = false;
         }
         if (edit.moved) {
             edit.position = edit.originalPosition;
