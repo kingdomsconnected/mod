@@ -1042,7 +1042,6 @@ jobs:
     # normally skip this job too. A status-check function in the condition
     # overrides that, so guard on failure explicitly.
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') }}
-    # Pinned: the signature check assumes the osslsigncode 2.8 that 24.04 ships.
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -1178,10 +1177,19 @@ jobs:
       # fails every Artifact Signing signature, since their certificates name a
       # CRL distribution point.
       - name: Verify release signatures
+        env:
+          OSSLSIGNCODE_VERSION: "2.16"
+          OSSLSIGNCODE_SHA256: "109c711ac07fc2ce1e3756d6247d92bbf23e55c4aa809a4b34cca3c4f2913fc6"
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y osslsigncode
+          # Ubuntu 24.04 ships 2.8, which discards RFC 3161 timestamps when
+          # the optional PKCS#9 signingTime is absent (upstream 71a046a2).
+          TOOL_DIR="$(mktemp -d "${RUNNER_TEMP}/osslsigncode.XXXXXXXX")"
+          ARCHIVE="osslsigncode-${OSSLSIGNCODE_VERSION}-linux-amd64"
+          curl -fsSL --retry 3 -o "${TOOL_DIR}/tool.tar.gz" "https://github.com/mtrojnar/osslsigncode/releases/download/${OSSLSIGNCODE_VERSION}/${ARCHIVE}.tar.gz"
+          echo "${OSSLSIGNCODE_SHA256}  ${TOOL_DIR}/tool.tar.gz" | sha256sum --check
+          tar -xzf "${TOOL_DIR}/tool.tar.gz" -C "${TOOL_DIR}" --strip-components=1 "${ARCHIVE}/osslsigncode"
+
           CRT="${RUNNER_TEMP}/ms-identity-verification-root-2020.crt"
           PEM="${RUNNER_TEMP}/ms-identity-verification-root-2020.pem"
           curl -fsSL -o "${CRT}" "https://www.microsoft.com/pkiops/certs/Microsoft%20Identity%20Verification%20Root%20Certificate%20Authority%202020.crt"
@@ -1199,9 +1207,8 @@ jobs:
             else
               TARGET="${NAME}/client/${FILE}"
             fi
-            # osslsigncode 2.8 osslsigncode.c:2692 prints this line once the timestamp countersignature verified
-            # against -TSA-CAfile, and :2700 prints "Timestamp is not available" when there is none.
-            if OUTPUT="$(osslsigncode verify -CAfile "${PEM}" -TSA-CAfile "${PEM}" -in "${TARGET}" 2>&1)" \
+            # A valid file signature alone can return success without a timestamp.
+            if OUTPUT="$("${TOOL_DIR}/osslsigncode" verify -CAfile "${PEM}" -TSA-CAfile "${PEM}" -in "${TARGET}" 2>&1)" \
               && grep -qxF "Timestamp Server Signature verification: ok" <<<"${OUTPUT}"; then
               echo "${TARGET}: signature and timestamp verified"
             else
