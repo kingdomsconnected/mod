@@ -10,11 +10,26 @@
 #include <voice/client/i_voice_sink.h>
 #include <voice/voice_config.h>
 
+#include <glm/glm.hpp>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
 
 namespace KCDC::Features::Social {
+    /**
+     * Where the local player hears other players from.
+     *
+     * `Camera` is the game's own listener, which every other sound uses.
+     * `Character` is the local character's eye: with a camera behind the
+     * character, a talker beside them sounds beside them instead of a few
+     * metres off, and the hearing range is measured from them too.
+     */
+    enum class VoiceListenerMode : std::uint8_t {
+        Camera,
+        Character,
+    };
+
     /**
      * The mod's grip on the game's audio, and the framework's voice output.
      *
@@ -93,6 +108,18 @@ namespace KCDC::Features::Social {
             return _busGroup != nullptr;
         }
 
+        /**
+         * Where voice is heard from. Applies from the next tick, to voice
+         * only: game sounds keep the camera listener.
+         */
+        void SetListenerMode(VoiceListenerMode mode) {
+            _listenerMode = mode;
+        }
+
+        VoiceListenerMode GetListenerMode() const {
+            return _listenerMode;
+        }
+
         // --- Framework::Voice::IVoiceSink ---------------------------------
 
         void Submit(std::uint64_t speaker, const std::int16_t *mono, std::uint32_t samples) override;
@@ -156,8 +183,18 @@ namespace KCDC::Features::Social {
          */
         void UpdateBackground();
 
-        /** Hands the framework the listener the game's own audio is using. */
+        /**
+         * Hands the framework the listener voice is heard from: the game's
+         * own, or the local character's eye in `Character` mode. Also
+         * refreshes `_earToCamera`.
+         */
         void PublishListener();
+
+        /**
+         * The local character's eye in world space, or false while there is
+         * no body to read it from.
+         */
+        static bool LocalEye(glm::vec3 &eye);
 
         std::array<Voice, Framework::Voice::kMaxAudibleTalkers> _voices;
         VoiceMicrophone _microphone;
@@ -177,6 +214,14 @@ namespace KCDC::Features::Social {
         // The master bus's channel group, held locked while it is our parent.
         SDK::Fmod::FMOD_STUDIO_BUS *_masterBus  = nullptr;
         SDK::Fmod::FMOD_CHANNELGROUP *_busGroup = nullptr;
+
+        VoiceListenerMode _listenerMode = VoiceListenerMode::Camera;
+
+        // Camera minus the local character's eye, added to every talker FMOD
+        // mixes in `Character` mode. FMOD keeps one listener, the game's, so
+        // moving the talkers by the offset is what puts voice at the eye
+        // without moving it for the game's own sounds. Zero in `Camera` mode.
+        glm::vec3 _earToCamera {0.0f};
 
         bool _installed      = false;
         float _appliedVolume = -1.0f;

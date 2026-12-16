@@ -83,6 +83,10 @@ namespace KCDC::Core::States {
         // that reached it would reconcile its marks twice inside one. Its
         // registry is session state all the same.
         gApplication->GetMapBlipService().RemoveAll();
+
+        // Voice also ticks outside a session. The listener mode is the
+        // server's choice, so the next server starts from the camera again.
+        gApplication->GetVoiceService().SetListenerMode(KCDC::Features::Social::VoiceListenerMode::Camera);
         return true;
     }
 } // namespace KCDC::Core::States
