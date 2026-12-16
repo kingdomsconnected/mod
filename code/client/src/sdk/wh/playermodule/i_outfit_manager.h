@@ -18,7 +18,14 @@ namespace SDK::wh::playermodule {
     class I_OutfitManager: public entitymodule::I_EquipmentManagerListener {
       public:
         virtual void unk_fn0004()                                                      = 0;
-        virtual void unk_fn0005(E_OutfitId::Type outfitId)                             = 0;
+        /**
+         * Makes `outfitId` the current outfit, as the inventory's shield
+         * buttons do (0x180D8A06C): stores it, unequips the body with this
+         * listener detached so the previous outfit keeps its record, equips
+         * the new outfit's indexed items and refreshes its quick-access
+         * managers, then raises the outfit-changed signals. Game thread only.
+         */
+        virtual void SwitchOutfit(E_OutfitId::Type outfitId)                           = 0;
         virtual void unk_fn0006()                                                      = 0;
         virtual void unk_fn0007()                                                      = 0;
         virtual void unk_fn0008()                                                      = 0;
