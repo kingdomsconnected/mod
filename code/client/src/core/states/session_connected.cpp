@@ -86,6 +86,7 @@ namespace KCDC::Core::States {
 
         // Voice also ticks outside a session. The listener mode is the
         // server's choice, so the next server starts from the camera again.
+        gApplication->GetVoiceService().SetOcclusion(false);
         gApplication->GetVoiceService().SetListenerMode(KCDC::Features::Social::VoiceListenerMode::Camera);
         return true;
     }

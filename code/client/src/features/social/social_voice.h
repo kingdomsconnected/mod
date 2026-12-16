@@ -92,7 +92,7 @@ namespace KCDC::Features::Social {
          * Places the voice and unmutes it. `position` is CryEngine world
          * space; `range` is the radius the server relays within, so the curve
          * reaches zero exactly where the frames stop.
-         * `muffled` publishes the closed-visor target to the mixer.
+         * `muffled` publishes the visor or wall target to the mixer.
          */
         void Place(const glm::vec3 &position, float range, float fullVolumeFraction, bool muffled);
 

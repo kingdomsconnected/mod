@@ -9802,6 +9802,12 @@ declare global {
      * @returns True while the player's voice is reaching the server.
      */
     isPlayerTalking(player: Entity): boolean;
+
+    /**
+     * Muffles proximity voice through solid geometry on the game's FMOD mixer. Off by default. Applies to current and future players until changed or the server restarts. Throws unless enabled is a boolean.
+     * @param enabled Enable client-side wall checks for all listeners.
+     */
+    setOcclusion(enabled: boolean): void;
   };
 
   /**

@@ -8,13 +8,15 @@
 #include "features/ui/ui_hud_elements.h"
 #include "common/module_support.h"
 #include "sdk/wh/c_wh_fmod_studio_wrapper.h"
-#include "sdk/wh/entitymodule/c_human.h"
+#include "sdk/cryengine/physics/c_physical_world.h"
+#include "sdk/wh/entitymodule/c_player.h"
 
 #include <core_modules.h>
 #include <networking/replication/client_entities.h>
 #include <external/imgui/widgets/nametag.h>
 #include <imgui.h>
 #include <logging/logger.h>
+#include <utils/time.h>
 #include <voice/client/voice_client.h>
 
 #include <algorithm>
@@ -22,6 +24,36 @@
 
 namespace KCDC::Features::Social {
     namespace {
+        bool ActorEye(SDK::wh::entitymodule::C_Human *actor, glm::vec3 &eye) {
+            if (actor == nullptr || actor->GetEntity() == nullptr) {
+                return false;
+            }
+
+            const SDK::Vec3 world = actor->GetEntity()->GetWorldTM().TransformPoint(actor->GetLocalEyePos());
+            if (!std::isfinite(world.x) || !std::isfinite(world.y) || !std::isfinite(world.z)) {
+                return false;
+            }
+
+            eye = glm::vec3(world.x, world.y, world.z);
+            return true;
+        }
+
+        // Both endpoints are world positions. The camera offset is only
+        // for FMOD panning and would move the ray through the wrong room.
+        bool IsObstructed(const glm::vec3 &listener, const glm::vec3 &eye, float range) {
+            const glm::vec3 span        = eye - listener;
+            const float distanceSquared = glm::dot(span, span);
+            if (!std::isfinite(distanceSquared) || distanceSquared < 0.0001F || distanceSquared > range * range) {
+                return false;
+            }
+            SDK::CPhysicalWorld *physics = SDK::CPhysicalWorld::GetInstance();
+            if (physics == nullptr) {
+                return false;
+            }
+            SDK::SRayHit hit {};
+            return physics->RayWorldIntersection(KCDC::Common::ToNative(listener), KCDC::Common::ToNative(span), SDK::CPhysicalWorld::kVisibilityObjectTypes, SDK::CPhysicalWorld::kVisibilityRayFlags, &hit, 1) > 0;
+        }
+
         // What FMOD reports for the groups in its profiler and channel lists.
         constexpr const char *kChannelGroupName           = "KCDC Voice";
         constexpr const char *kBackgroundChannelGroupName = "KCDC Voice (background)";
@@ -356,44 +388,52 @@ namespace KCDC::Features::Social {
     }
 
     void VoiceService::PublishWorld(const Framework::Voice::ListenerTransform &listener, const Framework::Voice::SpeakerPlacement *speakers, std::size_t count) {
-        // Unused: FMOD already mixes against the listener the game pushed, and
-        // PublishListener hands the framework the pose voice is heard from.
-        // Stating a listener of our own here would start a disagreement.
-        // In Character mode the talkers move instead, by `_earToCamera`.
-        (void)listener;
-
         Framework::Voice::VoiceClient *voice = Framework::CoreModules::GetVoiceClient();
         const float fullVolumeFraction       = voice != nullptr ? voice->GetFullVolumeFraction() : Framework::Voice::kDefaultFullVolumeFraction;
 
-        std::array<bool, Framework::Voice::kMaxAudibleTalkers> placed {};
-        std::array<bool, Framework::Voice::kMaxAudibleTalkers> muffled {};
+        std::array<const Framework::Voice::SpeakerPlacement *, VoiceOcclusion::kSlots> placed {};
+        std::array<std::uint64_t, VoiceOcclusion::kSlots> audible {};
+        bool anyPlaced = false;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (Voice *slot = Find(speakers[i].speaker)) {
+                const std::size_t index = slot - _voices.data();
+                placed[index]           = &speakers[i];
+                audible[index]          = speakers[i].speaker;
+                anyPlaced               = true;
+            }
+        }
 
-        // Resolve each voice by its owning peer, exactly as the talk icon
-        // does. Read replicated state on the game thread, never from FMOD.
-        if (auto *replication = Framework::CoreModules::GetReplication()) {
+        const std::size_t probe = _occlusionEnabled ? _occlusion.Select(audible, Framework::Utils::Time::GetTime()) : VoiceOcclusion::kSlots;
+        std::uint64_t target    = probe < audible.size() ? audible[probe] : 0;
+        std::array<bool, VoiceOcclusion::kSlots> muffled {};
+        // Share the visor pass. The placement is at the avatar's feet, so
+        // sample the animated head only for the one talker whose ray is due.
+        if (auto *replication = Framework::CoreModules::GetReplication(); anyPlaced && replication != nullptr) {
             Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Player::Human>([&](KCDC::Features::Player::Human *human) {
-                if (!human->IsOwner() && human->soul.valid && human->visorClosed) {
-                    if (Voice *slot = Find(static_cast<std::uint64_t>(human->ownerGUID))) {
+                if (human->IsOwner()) {
+                    return;
+                }
+                const auto speaker = static_cast<std::uint64_t>(human->ownerGUID);
+                if (human->soul.valid && human->visorClosed) {
+                    if (Voice *slot = Find(speaker)) {
                         muffled[static_cast<std::size_t>(slot - _voices.data())] = true;
+                    }
+                }
+                if (target != 0 && speaker == target) {
+                    target = 0;
+                    glm::vec3 eye;
+                    if (ActorEye(human->GetPlayer(), eye)) {
+                        _occlusion.SetBlocked(probe, IsObstructed(listener.position, eye, placed[probe]->range));
                     }
                 }
             });
         }
 
-        for (std::size_t i = 0; i < count; i++) {
-            Voice *slot = Find(speakers[i].speaker);
-            if (slot == nullptr) {
-                continue;
+        for (std::size_t i = 0; i < _voices.size(); ++i) {
+            if (placed[i] != nullptr) {
+                _voices[i].Place(placed[i]->position + _earToCamera, placed[i]->range, fullVolumeFraction, muffled[i] || _occlusion.IsBlocked(i));
             }
-
-            slot->Place(speakers[i].position + _earToCamera, speakers[i].range, fullVolumeFraction, muffled[static_cast<std::size_t>(slot - _voices.data())]);
-            placed[static_cast<std::size_t>(slot - _voices.data())] = true;
-        }
-
-        // A bound talker nobody placed has no position worth mixing against:
-        // they streamed out, or their body has not replicated yet.
-        for (std::size_t i = 0; i < _voices.size(); i++) {
-            if (!placed[i] && _voices[i].GetSpeaker() != 0) {
+            else if (_voices[i].GetSpeaker() != 0) {
                 _voices[i].Mute();
             }
         }
@@ -427,27 +467,12 @@ namespace KCDC::Features::Social {
         // no body yet, the camera is the only listener there is.
         _earToCamera = glm::vec3(0.0f);
         glm::vec3 eye;
-        if (_listenerMode == VoiceListenerMode::Character && LocalEye(eye)) {
+        if (_listenerMode == VoiceListenerMode::Character && ActorEye(KCDC::Common::LocalHumanActor(), eye)) {
             _earToCamera      = listener.position - eye;
             listener.position = eye;
         }
 
         Framework::CoreModules::GetVoiceClient()->SetListenerTransform(listener);
-    }
-
-    bool VoiceService::LocalEye(glm::vec3 &eye) {
-        SDK::wh::entitymodule::C_Human *actor = KCDC::Common::LocalHumanActor();
-        if (actor == nullptr || actor->GetEntity() == nullptr) {
-            return false;
-        }
-
-        const SDK::Vec3 world = actor->GetEntity()->GetWorldTM().TransformPoint(actor->GetLocalEyePos());
-        if (!std::isfinite(world.x) || !std::isfinite(world.y) || !std::isfinite(world.z)) {
-            return false;
-        }
-
-        eye = glm::vec3(world.x, world.y, world.z);
-        return true;
     }
 
     void VoiceService::UpdateTransmit() {

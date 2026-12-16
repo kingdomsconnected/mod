@@ -8,7 +8,7 @@
 
 namespace KCDC::Features::Social {
     /**
-     * Per-talker visor effect, owned exclusively by FMOD's mixer thread.
+     * Per-talker visor and wall effect, owned exclusively by FMOD's mixer thread.
      * Two cascaded one-pole low-pass filters at 1 kHz, with -4.5 dB gain.
      * The dry/wet blend moves over 100 ms, including mid-sentence reversals.
      * Filter history stays warm while bypassed; a different speaker clears

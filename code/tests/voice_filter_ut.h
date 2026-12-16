@@ -1,6 +1,8 @@
 #pragma once
 
 #include "features/social/social_voice_filter.h"
+#include "features/social/social_voice_occlusion.h"
+#include "shared/features/world/world_entity.h"
 #include "human_soul_ut.h"
 
 #include <cmath>
@@ -22,6 +24,58 @@ namespace VoiceFilterTests {
         return static_cast<float>(std::sqrt(outputEnergy / inputEnergy));
     }
 } // namespace VoiceFilterTests
+
+MODULE(voice_occlusion, {
+    IT("limits probes and rotates across simultaneous talkers even at low frame rates", {
+        KCDC::Features::Social::VoiceOcclusion checks;
+        std::array<std::uint64_t, KCDC::Features::Social::VoiceOcclusion::kSlots> speakers {};
+        EQUALS(checks.Select(speakers, 0), speakers.size());
+        for (std::size_t i = 0; i < speakers.size(); ++i) {
+            speakers[i] = i + 1;
+        }
+        for (std::size_t i = 0; i < speakers.size() * 2; ++i) {
+            EQUALS(checks.Select(speakers, i * 120), i % speakers.size());
+        }
+    });
+
+    IT("keeps cover per speaker and discards it on reuse or missing placement", {
+        KCDC::Features::Social::VoiceOcclusion checks;
+        std::array<std::uint64_t, KCDC::Features::Social::VoiceOcclusion::kSlots> speakers {42, 17};
+        EQUALS(checks.Select(speakers, 0), 0U);
+        checks.SetBlocked(0, true);
+        EQUALS(checks.Select(speakers, 1), 1U);
+        EQUALS(checks.Select(speakers, 99), speakers.size());
+        EQUALS(checks.IsBlocked(0), true);
+        EQUALS(checks.IsBlocked(1), false);
+        EQUALS(checks.Select(speakers, 100), 0U);
+        EQUALS(checks.IsBlocked(0), false);
+        checks.SetBlocked(0, true);
+        speakers[0] = 77;
+        checks.Select(speakers, 101);
+        EQUALS(checks.IsBlocked(0), false);
+        checks.SetBlocked(0, true);
+        speakers[0] = 0;
+        checks.Select(speakers, 102);
+        EQUALS(checks.IsBlocked(0), false);
+    });
+
+    IT("defaults off and sends the current setting to late listeners and on disable", {
+        KCDC::Shared::Entities::WorldEntity world;
+        KCDC::Shared::Entities::WorldEntity listener;
+        EQUALS(world.IsVoiceOcclusionEnabled(), false);
+        world.SetVoiceOcclusion(true);
+        MafiaNet::BitStream seed;
+        world.state.SerializeSeed(&seed, false);
+        listener.state.DeserializeSeed(&seed);
+        EQUALS(listener.IsVoiceOcclusionEnabled(), true);
+        world.state.ClearDirty();
+        world.SetVoiceOcclusion(true);
+        EQUALS(world.state.HasDirty(), false);
+        world.SetVoiceOcclusion(false);
+        EQUALS(world.state.HasDirty(), true);
+        EQUALS(world.IsVoiceOcclusionEnabled(), false);
+    });
+});
 
 MODULE(voice_visor_filter, {
     IT("passes an open visor through exactly", {

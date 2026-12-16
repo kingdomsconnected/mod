@@ -64,6 +64,7 @@ namespace KCDC::Features::World {
         float GetWetness() const;
         float GetPuddles() const;
 
+        void SetVoiceOcclusion(bool enabled);
         bool SetTimeScale(float scale);
 
         /** The next time it is this hour, rolling into tomorrow when it has passed today. */
