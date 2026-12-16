@@ -221,6 +221,13 @@ namespace KCDC::Features::Social {
         // mixes in `Character` mode. FMOD keeps one listener, the game's, so
         // moving the talkers by the offset is what puts voice at the eye
         // without moving it for the game's own sounds. Zero in `Camera` mode.
+        //
+        // The game has no listener-at-character mode to reuse. Its one
+        // listener is the "AudioListener" entity CView creates
+        // (0x180B4B56C) for the camera, and the only place that sends it
+        // SET_POSITION (0x180802600) adds `es_AudioListenerOffset`: a
+        // constant console offset applied to every game sound, which cannot
+        // follow the camera-to-eye distance.
         glm::vec3 _earToCamera {0.0f};
 
         bool _installed      = false;
