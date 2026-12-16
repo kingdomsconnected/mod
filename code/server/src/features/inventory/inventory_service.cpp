@@ -452,7 +452,14 @@ namespace KCDC::Features::Inventory {
             if (!claim.is_object() || !claim.contains("id") || !claim.at("id").is_string() || !claim.contains("metadata")) {
                 continue;
             }
-            const auto result = session.inventory.Wear(claim.at("id").get<std::string>(), claim.at("metadata"));
+            std::optional<std::uint32_t> amount;
+            if (const auto count = claim.find("amount"); count != claim.end()) {
+                if (!count->is_number_unsigned()) {
+                    continue;
+                }
+                amount = count->get<std::uint32_t>();
+            }
+            const auto result = session.inventory.Wear(claim.at("id").get<std::string>(), claim.at("metadata"), amount);
             if (!result.ok) {
                 Framework::Logging::GetLogger(kLogger)->debug("Player {} wear report on row {} refused: {}", session.playerId, claim.at("id").get<std::string>(), result.code);
             }

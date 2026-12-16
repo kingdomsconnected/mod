@@ -261,6 +261,26 @@ namespace {
         RequireModel(changes.size() == 2 && changes[0].reason == "wear", "accepted wear is a change like any other");
     }
 
+    void WearTakesOnlyTheWornUnits() {
+        KCDC::Features::Inventory::InventoryIds ids;
+        KCDC::Features::Inventory::Inventory inventory(ids);
+        const nlohmann::json fresh = {{"quality", 3}, {"condition", 0.8}};
+        const nlohmann::json worn  = {{"quality", 3}, {"condition", 0.5}};
+        const auto pair            = inventory.Add(kSword, 2, fresh, std::nullopt).outputs[0].id;
+        inventory.TakeChanges();
+
+        const auto result = inventory.Wear(pair, worn, 1);
+        RequireModel(result.ok && inventory.Rows().size() == 2, "wearing one of two identical units splits the row");
+        RequireModel(inventory.Rows().at(pair).amount == 1 && inventory.Rows().at(pair).metadata == Canonical(kSword, worn), "the worn unit keeps the row");
+        RequireModel(result.outputs.size() == 2 && result.outputs[1].id != pair && inventory.Rows().at(result.outputs[1].id).amount == 1 && inventory.Rows().at(result.outputs[1].id).metadata == Canonical(kSword, fresh), "the spare keeps its condition in a row of its own");
+        const auto changes = inventory.TakeChanges();
+        RequireModel(changes.size() == 1 && changes[0].reason == "wear" && changes[0].rows.size() == 2, "the split is one wear change");
+
+        RequireModel(inventory.Wear(pair, {{"quality", 3}, {"condition", 0.4}}, 2).code == "invalidAmount", "a claim cannot wear more units than the row holds");
+        RequireModel(inventory.Wear(pair, {{"quality", 3}, {"condition", 0.4}}, 0).code == "invalidAmount", "a claim wears at least one unit");
+        RequireModel(inventory.TakeChanges().empty(), "a refused claim changes nothing");
+    }
+
     constexpr const char *kRepairKit = "c707733a-c0a7-4f02-b684-9392b0b15b83";
 
     KCDC::Features::Inventory::InventoryRepairPart RepairPart(const KCDC::Features::Inventory::Inventory &inventory, const std::string &id, const nlohmann::json &after, bool spent = false) {
@@ -424,6 +444,7 @@ void InventoryModelTests() {
     SetRestoresSavedRows();
     GeneratedIdentitiesAvoidRestoredOnes();
     WearOnlyLowers();
+    WearTakesOnlyTheWornUnits();
     RepairCommitsCostAndGain();
     RepairSpendsSeveralKitsOfOneRow();
     RepairKeepsTheWornCopysRow();

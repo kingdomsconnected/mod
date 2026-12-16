@@ -140,8 +140,12 @@ namespace KCDC::Features::Inventory {
         InventoryResult SetProperties(const std::string &id, const nlohmann::json &metadata, std::optional<std::uint64_t> revision);
         /** Replaces every row. A row with no id is given one. */
         InventoryResult Set(const std::vector<InventoryRow> &rows, std::optional<std::uint64_t> revision);
-        /** The owner's report that a row wore down. Accepted only as a loss. */
-        InventoryResult Wear(const std::string &id, const nlohmann::json &metadata);
+        /**
+         * The owner's report that `amount` units of a row wore down; absent,
+         * the whole row. Accepted only as a loss. The worn units keep the
+         * row's id; the rest keep the old properties in another row.
+         */
+        InventoryResult Wear(const std::string &id, const nlohmann::json &metadata, std::optional<std::uint32_t> amount = std::nullopt);
         /**
          * One native repair: every kit it used and the equipment unit it
          * raised, committed together or not at all. A worn equipment unit
