@@ -3,8 +3,9 @@
 
 #include "core/application.h"
 #include "features/player/player_service.h"
+#include "sdk/cryengine/system/i_timer.h"
+#include "sdk/cryengine/system/s_system_global_environment.h"
 
-#include <mafianet/get_time.h>
 #include <utils/states/machine.h>
 
 namespace KCDC::Core::States {
@@ -21,13 +22,21 @@ namespace KCDC::Core::States {
             return false;
         }
         gApplication->SetSessionStartupState(this);
-        _enteredAtMs = MafiaNet::GetTime();
+        _waitedMs = 0.0f;
         return true;
     }
 
     bool SessionStartupState::OnUpdate(Framework::Utils::States::Machine *) {
         // A deadline only fails the join. It never stands in for an answer.
-        if (MafiaNet::GetTime() - _enteredAtMs >= kServerAnswerTimeoutMs) {
+        // CTimer::UpdateOnFrameStart (0x18045F7F0) clamps the UI clock's frame
+        // time to t_MaxStep (0.25 s by default) and keeps it running through
+        // a game pause, so a frame the client spent stalled loading counts
+        // as one short frame: only time the client could have dispatched the
+        // server's answers runs the deadline down.
+        if (const SDK::ITimer *timer = SDK::SSystemGlobalEnvironment::Get().pTimer) {
+            _waitedMs += timer->GetFrameTime(SDK::ETimer::UI) * 1000.0f;
+        }
+        if (_waitedMs >= static_cast<float>(kServerAnswerTimeoutMs)) {
             gApplication->FailSessionLoading(kServerSilent);
         }
         return false;
