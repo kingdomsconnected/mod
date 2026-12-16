@@ -174,6 +174,14 @@ namespace KCDC::Features::Prop {
          */
         SDK::IStatObj *collisionHeldFor = nullptr;
 
+        /**
+         * Brush only: whether this edit set ERF_NO_PHYSICS on `node` to keep
+         * the hidden brush from being built a collider. Only then is it
+         * cleared on show: a brush the level ships without physics keeps the
+         * flag. Belongs to `node`, so a fresh node starts without it.
+         */
+        bool physicsSuppressed = false;
+
         SDK::AABB worldBounds {};
         bool hasBounds = false;
     };
@@ -326,7 +334,7 @@ namespace KCDC::Features::Prop {
         static bool ApplyTransform(const WorldEdit &edit);
 
         /** Hides or shows the resolved object, collision included. */
-        static void ApplyHidden(const WorldEdit &edit, bool hidden);
+        static void ApplyHidden(WorldEdit &edit, bool hidden);
 
         /**
          * Builds, moves or takes down the mesh standing in the object's
