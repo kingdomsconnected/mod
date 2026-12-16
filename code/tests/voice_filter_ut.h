@@ -28,35 +28,38 @@ namespace VoiceFilterTests {
 MODULE(voice_occlusion, {
     IT("limits probes and rotates across simultaneous talkers even at low frame rates", {
         KCDC::Features::Social::VoiceOcclusion checks;
-        std::array<std::uint64_t, KCDC::Features::Social::VoiceOcclusion::kSlots> speakers {};
-        EQUALS(checks.Select(speakers, 0), speakers.size());
-        for (std::size_t i = 0; i < speakers.size(); ++i) {
-            speakers[i] = i + 1;
+        std::array<std::uint64_t, KCDC::Features::Social::VoiceOcclusion::kSlots> avatars {};
+        EQUALS(checks.Select(avatars, 0), avatars.size());
+        for (std::size_t i = 0; i < avatars.size(); ++i) {
+            avatars[i] = i + 1;
         }
-        for (std::size_t i = 0; i < speakers.size() * 2; ++i) {
-            EQUALS(checks.Select(speakers, i * 120), i % speakers.size());
+        for (std::size_t i = 0; i < avatars.size() * 2; ++i) {
+            EQUALS(checks.Select(avatars, i * 120), i % avatars.size());
         }
     });
 
-    IT("keeps cover per speaker and discards it on reuse or missing placement", {
+    IT("clears cover on avatar replacement and missing placement", {
         KCDC::Features::Social::VoiceOcclusion checks;
-        std::array<std::uint64_t, KCDC::Features::Social::VoiceOcclusion::kSlots> speakers {42, 17};
-        EQUALS(checks.Select(speakers, 0), 0U);
+        std::array<std::uint64_t, KCDC::Features::Social::VoiceOcclusion::kSlots> avatars {42, 17};
+        EQUALS(checks.Select(avatars, 0), 0U);
         checks.SetBlocked(0, true);
-        EQUALS(checks.Select(speakers, 1), 1U);
-        EQUALS(checks.Select(speakers, 99), speakers.size());
+        EQUALS(checks.Select(avatars, 1), 1U);
+        EQUALS(checks.Select(avatars, 99), avatars.size());
         EQUALS(checks.IsBlocked(0), true);
         EQUALS(checks.IsBlocked(1), false);
-        EQUALS(checks.Select(speakers, 100), 0U);
+        EQUALS(checks.Select(avatars, 100), 0U);
         EQUALS(checks.IsBlocked(0), false);
         checks.SetBlocked(0, true);
-        speakers[0] = 77;
-        checks.Select(speakers, 101);
+        avatars[0] = 77;
+        EQUALS(checks.Select(avatars, 101), 1U);
         EQUALS(checks.IsBlocked(0), false);
+        EQUALS(checks.Select(avatars, 102), 0U);
         checks.SetBlocked(0, true);
-        speakers[0] = 0;
-        checks.Select(speakers, 102);
+        avatars[0] = 0;
+        EQUALS(checks.Select(avatars, 103), avatars.size());
         EQUALS(checks.IsBlocked(0), false);
+        avatars[0] = 77;
+        EQUALS(checks.Select(avatars, 104), 0U);
     });
 
     IT("defaults off and sends the current setting to late listeners and on disable", {

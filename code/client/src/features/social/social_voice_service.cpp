@@ -9,14 +9,13 @@
 #include "common/module_support.h"
 #include "sdk/wh/c_wh_fmod_studio_wrapper.h"
 #include "sdk/cryengine/physics/c_physical_world.h"
-#include "sdk/wh/entitymodule/c_player.h"
+#include "sdk/wh/entitymodule/c_actor.h"
 
 #include <core_modules.h>
 #include <networking/replication/client_entities.h>
 #include <external/imgui/widgets/nametag.h>
 #include <imgui.h>
 #include <logging/logger.h>
-#include <utils/time.h>
 #include <voice/client/voice_client.h>
 
 #include <algorithm>
@@ -24,7 +23,7 @@
 
 namespace KCDC::Features::Social {
     namespace {
-        bool ActorEye(SDK::wh::entitymodule::C_Human *actor, glm::vec3 &eye) {
+        bool ActorEye(SDK::wh::entitymodule::C_Actor *actor, glm::vec3 &eye) {
             if (actor == nullptr || actor->GetEntity() == nullptr) {
                 return false;
             }
@@ -34,7 +33,7 @@ namespace KCDC::Features::Social {
                 return false;
             }
 
-            eye = glm::vec3(world.x, world.y, world.z);
+            eye = KCDC::Common::ToGlm(world);
             return true;
         }
 
@@ -43,7 +42,7 @@ namespace KCDC::Features::Social {
         bool IsObstructed(const glm::vec3 &listener, const glm::vec3 &eye, float range) {
             const glm::vec3 span        = eye - listener;
             const float distanceSquared = glm::dot(span, span);
-            if (!std::isfinite(distanceSquared) || distanceSquared < 0.0001F || distanceSquared > range * range) {
+            if (!std::isfinite(distanceSquared) || distanceSquared < 0.0001F || !std::isfinite(range) || range <= 0.0F || distanceSquared > range * range) {
                 return false;
             }
             SDK::CPhysicalWorld *physics = SDK::CPhysicalWorld::GetInstance();
@@ -220,6 +219,8 @@ namespace KCDC::Features::Social {
     }
 
     void VoiceService::Reset() {
+        _occlusion = {};
+
         // The framework goes back to its own device before anything it might
         // still be submitting into is torn down.
         Framework::Voice::VoiceClient *voice = Framework::CoreModules::GetVoiceClient();
@@ -392,46 +393,60 @@ namespace KCDC::Features::Social {
         const float fullVolumeFraction       = voice != nullptr ? voice->GetFullVolumeFraction() : Framework::Voice::kDefaultFullVolumeFraction;
 
         std::array<const Framework::Voice::SpeakerPlacement *, VoiceOcclusion::kSlots> placed {};
-        std::array<std::uint64_t, VoiceOcclusion::kSlots> audible {};
-        bool anyPlaced = false;
+        std::array<KCDC::Features::Player::Human *, VoiceOcclusion::kSlots> avatars {};
+        bool needsLookup = false;
         for (std::size_t i = 0; i < count; ++i) {
-            if (Voice *slot = Find(speakers[i].speaker)) {
-                const std::size_t index = slot - _voices.data();
-                placed[index]           = &speakers[i];
-                audible[index]          = speakers[i].speaker;
-                anyPlaced               = true;
+            Voice *slot = Find(speakers[i].speaker);
+            if (slot == nullptr) {
+                continue;
+            }
+
+            const std::size_t index = slot - _voices.data();
+            placed[index]           = &speakers[i];
+            auto *human             = KCDC::Common::FindReplicaById<KCDC::Features::Player::Human>(slot->GetAvatarId());
+            if (human != nullptr && human->streaming.isViewer && static_cast<std::uint64_t>(human->ownerGUID) == speakers[i].speaker) {
+                avatars[index] = human;
+            }
+            else {
+                needsLookup = true;
             }
         }
 
-        const std::size_t probe = _occlusionEnabled ? _occlusion.Select(audible, Framework::Utils::Time::GetTime()) : VoiceOcclusion::kSlots;
-        std::uint64_t target    = probe < audible.size() ? audible[probe] : 0;
-        std::array<bool, VoiceOcclusion::kSlots> muffled {};
-        // Share the visor pass. The placement is at the avatar's feet, so
-        // sample the animated head only for the one talker whose ray is due.
-        if (auto *replication = Framework::CoreModules::GetReplication(); anyPlaced && replication != nullptr) {
-            Framework::Networking::Replication::ClientEntities(*replication).ForEach<KCDC::Features::Player::Human>([&](KCDC::Features::Player::Human *human) {
-                if (human->IsOwner()) {
-                    return;
-                }
-                const auto speaker = static_cast<std::uint64_t>(human->ownerGUID);
-                if (human->soul.valid && human->visorClosed) {
-                    if (Voice *slot = Find(speaker)) {
-                        muffled[static_cast<std::size_t>(slot - _voices.data())] = true;
-                    }
-                }
-                if (target != 0 && speaker == target) {
-                    target = 0;
-                    glm::vec3 eye;
-                    if (ActorEye(human->GetPlayer(), eye)) {
-                        _occlusion.SetBlocked(probe, IsObstructed(listener.position, eye, placed[probe]->range));
+        // Framework publishes peer ids. Only walk the world when a binding
+        // is missing, resolving all misses together with its own avatar rule.
+        if (auto *replication = Framework::CoreModules::GetReplication(); needsLookup && replication != nullptr) {
+            Framework::Networking::Replication::ClientEntities(*replication).ForEachAvatar([&](MafiaNet::PeerGuid guid, Framework::Networking::Replication::NetworkEntity *entity) {
+                if (Voice *slot = Find(static_cast<std::uint64_t>(guid))) {
+                    const std::size_t index = slot - _voices.data();
+                    if (placed[index] != nullptr) {
+                        avatars[index] = Framework::Networking::Replication::CheckedEntityCast<KCDC::Features::Player::Human>(entity);
+                        slot->SetAvatarId(entity->GetNetworkID());
                     }
                 }
             });
         }
 
+        if (_occlusionEnabled) {
+            // Key cover by avatar so a replacement body for the same peer
+            // cannot inherit the last body's wall. Trace to the animated
+            // eye because Framework places speakers at their feet.
+            std::array<std::uint64_t, VoiceOcclusion::kSlots> ids {};
+            for (std::size_t i = 0; i < avatars.size(); ++i) {
+                if (avatars[i] != nullptr) {
+                    ids[i] = _voices[i].GetAvatarId();
+                }
+            }
+            const std::size_t probe = _occlusion.Select(ids, KCDC::Common::NowMs());
+            glm::vec3 eye;
+            if (probe < avatars.size() && ActorEye(avatars[probe]->ResolveActor(), eye)) {
+                _occlusion.SetBlocked(probe, IsObstructed(listener.position, eye, placed[probe]->range));
+            }
+        }
+
         for (std::size_t i = 0; i < _voices.size(); ++i) {
             if (placed[i] != nullptr) {
-                _voices[i].Place(placed[i]->position + _earToCamera, placed[i]->range, fullVolumeFraction, muffled[i] || _occlusion.IsBlocked(i));
+                const bool visor = avatars[i] != nullptr && avatars[i]->soul.valid && avatars[i]->visorClosed;
+                _voices[i].Place(placed[i]->position + _earToCamera, placed[i]->range, fullVolumeFraction, visor || _occlusion.IsBlocked(i));
             }
             else if (_voices[i].GetSpeaker() != 0) {
                 _voices[i].Mute();

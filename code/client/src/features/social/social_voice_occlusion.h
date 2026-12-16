@@ -13,18 +13,18 @@ namespace KCDC::Features::Social {
       public:
         static constexpr std::size_t kSlots = Framework::Voice::kMaxAudibleTalkers;
 
-        std::size_t Select(const std::array<std::uint64_t, kSlots> &speakers, std::int64_t now) {
+        std::size_t Select(const std::array<std::uint64_t, kSlots> &avatars, std::uint64_t now) {
             std::size_t selected = kSlots;
             for (std::size_t offset = 0; offset < kSlots; ++offset) {
                 const std::size_t index = (_cursor + offset) % kSlots;
-                Slot &slot = _slots[index];
-                if (slot.speaker != speakers[index]) {
-                    slot = Slot {speakers[index]};
+                Slot &slot              = _slots[index];
+                if (slot.avatar != avatars[index]) {
+                    slot = Slot {avatars[index]};
                 }
-                if (selected == kSlots && slot.speaker != 0 && now >= slot.nextCheck) {
-                    selected = index;
-                    slot.nextCheck = now + 100;
-                    slot.blocked = false;
+                if (selected == kSlots && slot.avatar != 0 && now >= slot.nextCheck) {
+                    selected       = index;
+                    slot.nextCheck = now + kIntervalMs;
+                    slot.blocked   = false;
                 }
             }
             if (selected != kSlots) {
@@ -42,10 +42,12 @@ namespace KCDC::Features::Social {
         }
 
       private:
+        static constexpr std::uint64_t kIntervalMs = 100;
+
         struct Slot {
-            std::uint64_t speaker = 0;
-            std::int64_t nextCheck = 0;
-            bool blocked = false;
+            std::uint64_t avatar    = 0;
+            std::uint64_t nextCheck = 0;
+            bool blocked            = false;
         };
 
         std::array<Slot, kSlots> _slots {};

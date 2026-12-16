@@ -24,7 +24,11 @@ to the talker's head. CryPhysics uses the same visibility rules as nametags,
 including physical doors and terrain. A single ray tests direct cover. It
 does not measure wall thickness or model sound around corners.
 
+Each playback slot remembers the avatar's network ID. The client looks it
+up directly and checks that the avatar still belongs to the speaker. If a
+binding is missing, one pass over the replicated entities resolves all
+missing speakers. A change of avatar or loss of placement clears cover.
+
 The game thread checks at most one talker per voice update, rotating among
-the six playback slots. Each continuously placed talker waits at least
-100 ms between probes. Missing placement clears the cached result. Neither
-physics nor network access runs on the mixer thread.
+the six playback slots. Each continuously placed avatar waits at least
+100 ms between probes. Physics and networking stay off the mixer thread.

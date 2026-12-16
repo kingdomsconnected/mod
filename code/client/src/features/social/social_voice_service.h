@@ -117,15 +117,15 @@ namespace KCDC::Features::Social {
             _listenerMode = mode;
         }
 
+        VoiceListenerMode GetListenerMode() const {
+            return _listenerMode;
+        }
+
         void SetOcclusion(bool enabled) {
             if (_occlusionEnabled != enabled) {
                 _occlusionEnabled = enabled;
-                _occlusion = {};
+                _occlusion        = {};
             }
-        }
-
-        VoiceListenerMode GetListenerMode() const {
-            return _listenerMode;
         }
 
         // --- Framework::Voice::IVoiceSink ---------------------------------
