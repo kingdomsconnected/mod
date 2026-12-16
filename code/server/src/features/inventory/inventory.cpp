@@ -434,10 +434,17 @@ namespace KCDC::Features::Inventory {
         return Commit(std::move(edits), "set", std::move(outputs));
     }
 
-    InventoryResult Inventory::Wear(const std::string &id, const nlohmann::json &metadata) {
+    InventoryResult Inventory::Wear(const std::string &id, const nlohmann::json &metadata, std::optional<std::uint32_t> amount) {
         const auto found = _rows.find(id);
         if (found == _rows.end()) {
             return Refuse("unknownItem");
+        }
+        // The game wears one native stack, and it splits a unit off its stack
+        // before it equips it, so a claim names the units of the row that
+        // stack held. The rest of the row was not worn.
+        const std::uint32_t worn = amount.value_or(found->second.amount);
+        if (worn == 0 || worn > found->second.amount) {
+            return Refuse("invalidAmount");
         }
         InventoryRow row = found->second;
         std::string error;
@@ -454,12 +461,19 @@ namespace KCDC::Features::Inventory {
         if (!noGain || !lost) {
             return Refuse("invalidWear");
         }
+        // The worn units keep the row, so what the body holds keeps its id;
+        // the untouched ones keep the old properties under another row.
         Edits edits;
+        row.amount = worn;
         edits.rows.insert_or_assign(id, row);
+        std::vector<InventoryUnit> outputs {{id, worn}};
+        if (const auto untouched = found->second.amount - worn; untouched != 0) {
+            outputs.push_back({Credit(row.itemClass, untouched, found->second.metadata, edits), untouched});
+        }
         if (const auto full = CheckCapacity(edits)) {
             return Refuse(*full);
         }
-        return Commit(std::move(edits), "wear", {{id, row.amount}});
+        return Commit(std::move(edits), "wear", std::move(outputs));
     }
 
     std::optional<std::string> Inventory::ReadRepairPart(const InventoryRepairPart &part, InventoryRow &row, float &before, float &after, nlohmann::json &metadata) const {
