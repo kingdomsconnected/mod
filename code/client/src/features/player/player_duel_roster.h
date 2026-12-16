@@ -32,6 +32,7 @@ namespace KCDC::Features::Player {
             _npcFences.clear();
             _networkIds.clear();
             _pickableBodies.clear();
+            _attackingNpcs.clear();
             _stanceHolds.clear();
             _lockHolds.clear();
             _localFighter         = nullptr;
@@ -73,6 +74,22 @@ namespace KCDC::Features::Player {
             else {
                 _remoteFighters.insert(fighter);
             }
+        }
+
+        // Called for a resolved attack on either peer. Only nearby bodies
+        // enter the local picker, but a remote swing must also be able to
+        // take this opponent on the machine that resolves the NPC's hits.
+        void AddAttackingNpc(std::uint32_t entityId, TBody *candidate) {
+            if (entityId != 0) {
+                _attackingNpcs.insert(entityId);
+                if (candidate != nullptr) {
+                    _pickableBodies.insert(candidate);
+                }
+            }
+        }
+
+        bool CanEngageNpc(const TFighter *fighter, std::uint32_t opponentId) const {
+            return _attackingNpcs.contains(opponentId) && (IsLocal(fighter) || (IsRemote(fighter) && NpcIdentity(fighter) == nullptr));
         }
 
         struct NpcFence {
@@ -241,7 +258,7 @@ namespace KCDC::Features::Player {
 
         /** Whether the local picker may treat `candidate` as hostile. */
         bool IsHostileCandidate(const TFighter *asker, const TFighter *candidate, const TBody *candidateBody) const {
-            return asker != nullptr && IsLocal(asker) && IsRemote(candidate) && IsPickable(candidateBody);
+            return asker != nullptr && IsLocal(asker) && IsPickable(candidateBody) && (IsRemote(candidate) || NpcIdentity(candidate) != nullptr);
         }
 
       private:
@@ -252,6 +269,7 @@ namespace KCDC::Features::Player {
         std::unordered_set<const TFighter *> _lockHolds;
         std::unordered_map<const TFighter *, std::uint64_t> _networkIds;
         std::unordered_set<const TBody *> _pickableBodies;
+        std::unordered_set<std::uint32_t> _attackingNpcs;
         TFighter *_localFighter             = nullptr;
         std::uint64_t _localNetworkId       = 0;
         std::uint64_t _localTargetNetworkId = 0;

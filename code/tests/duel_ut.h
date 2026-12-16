@@ -40,6 +40,27 @@ namespace DuelTests {
 } // namespace DuelTests
 
 MODULE(duel_roster, {
+    IT("offers an attacker to the local player and accepts the replay on its simulator", {
+        for (const bool simulator : {false, true}) {
+            DuelTests::Scene scene;
+            scene.roster.AddNpc(&scene.npc, 4, simulator);
+            EQUALS(scene.roster.IsHostileCandidate(&scene.local, &scene.npc, &scene.npcBody), false);
+            EQUALS(scene.roster.CanEngageNpc(&scene.local, 42), false);
+            scene.roster.AddAttackingNpc(42, &scene.npcBody);
+            EQUALS(scene.roster.IsHostileCandidate(&scene.local, &scene.npc, &scene.npcBody), true);
+            EQUALS(scene.roster.IsHostileCandidate(&scene.remoteA, &scene.npc, &scene.npcBody), false);
+            EQUALS(scene.roster.CanEngageNpc(&scene.local, 42), true);
+            EQUALS(scene.roster.CanEngageNpc(&scene.remoteA, 42), true);
+            scene.roster.AddAttackingNpc(43, nullptr);
+            EQUALS(scene.roster.CanEngageNpc(&scene.npc, 43), false);
+            EQUALS(scene.roster.PickableBodies().size(), static_cast<std::size_t>(2));
+            scene.roster.Clear();
+            scene.roster.SetLocal(&scene.local, 1);
+            EQUALS(scene.roster.CanEngageNpc(&scene.local, 42), false);
+            EQUALS(scene.roster.IsPickable(&scene.npcBody), false);
+        }
+    });
+
     IT("clinch exclusion covers player pairs but preserves NPC fights", {
         DuelTests::Scene scene;
         EQUALS(scene.roster.IsPlayerPair(&scene.local, &scene.remoteA), true);
