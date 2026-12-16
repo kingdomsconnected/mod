@@ -22,6 +22,10 @@ namespace KCDC::Core::States {
      * differs, so none of its RPCs arrive -- is refused while the game's
      * loading screen is still held, long before the game's own 50 s
      * readiness timeout would show the world.
+     *
+     * The stages count it on the engine's UI clock, not the wall clock: a
+     * cold client can hold the game thread for tens of seconds inside these
+     * stages, and the server's answers wait in the transport meanwhile.
      */
     constexpr std::uint64_t kServerAnswerTimeoutMs = 10000;
 
@@ -62,7 +66,8 @@ namespace KCDC::Core::States {
       protected:
         bool Enter(Framework::Utils::States::Machine *machine);
         Framework::Utils::States::Machine *_machine = nullptr;
-        std::uint64_t _enteredAtMs                  = 0;
+        /** Milliseconds of responsive frames spent waiting in this stage. */
+        float _waitedMs                             = 0.0f;
     };
 
     class SessionResourcesState final: public SessionStartupState {
