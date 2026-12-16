@@ -480,8 +480,11 @@ namespace KCDC::Features::Items {
         // way the game did, so the two cannot disagree by a rounding.
         auto metadata = KCDC::Shared::Inventory::EncodeItemProperties(now);
         metadata.erase("condition");
+        // Only the units this stack holds: the game splits a unit off its
+        // stack to equip it, so the row's other units, in other stacks or
+        // none, were not worn.
         for (const auto &unit : known->second.units) {
-            claims.push_back({unit.id, metadata});
+            claims.push_back({unit.id, unit.amount, metadata});
         }
         known->second.properties  = now;
         known->second.wearPending = true;

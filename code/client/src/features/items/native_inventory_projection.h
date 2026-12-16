@@ -26,9 +26,10 @@ namespace KCDC::Features::Items {
         bool operator==(const NativeUnit &) const = default;
     };
 
-    /** A server row the game wore down, with the properties it now has. */
+    /** Units of a server row the game wore down, with the properties they now have. */
     struct NativeWearClaim {
         std::string id;
+        std::uint32_t amount = 0;
         nlohmann::json metadata;
     };
 

@@ -477,7 +477,7 @@ namespace KCDC::Features::Player {
         for (std::size_t first = 0; net != nullptr && first < claims.size(); first += kWearClaimsPerMessage) {
             nlohmann::json batch = nlohmann::json::array();
             for (std::size_t index = first; index < std::min(claims.size(), first + kWearClaimsPerMessage); ++index) {
-                batch.push_back({{"id", claims[index].id}, {"metadata", claims[index].metadata}});
+                batch.push_back({{"id", claims[index].id}, {"amount", claims[index].amount}, {"metadata", claims[index].metadata}});
             }
             KCDC::Shared::RPC::InventoryWear message;
             message.body = nlohmann::json({{"claims", std::move(batch)}}).dump();
