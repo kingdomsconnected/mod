@@ -55,6 +55,27 @@ namespace KCDC::Shared::Entities {
         float puddles              = 0;
         float rainPhaseSeconds     = 0;
 
+        // Optional session policy. The world bag seeds late listeners and
+        // sends changes without extending the clock and weather wire format.
+        static constexpr const char *kVoiceOcclusion = "voiceOcclusion";
+
+        bool IsVoiceOcclusionEnabled() const {
+            const auto *value = state.Get(kVoiceOcclusion);
+            return value != nullptr && value->type == Framework::Networking::Replication::StateValue::Type::Boolean && value->boolean;
+        }
+
+        void SetVoiceOcclusion(bool enabled) {
+            if (enabled) {
+                Framework::Networking::Replication::StateValue value;
+                value.type    = Framework::Networking::Replication::StateValue::Type::Boolean;
+                value.boolean = true;
+                state.Set(kVoiceOcclusion, value);
+            }
+            else {
+                state.Remove(kVoiceOcclusion);
+            }
+        }
+
         static bool ValidWorldScale(float scale) {
             return std::isfinite(scale) && scale >= 0 && scale <= kMaxWorldScale;
         }

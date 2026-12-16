@@ -170,6 +170,7 @@ namespace KCDC::Features::Social {
     }
 
     void Voice::Bind(std::uint64_t speaker) {
+        _avatarId = 0;
         _muffled.store(false, std::memory_order_relaxed);
         // A new talker's connection is not the last one's. Still this
         // thread's alone: the mixer only reads the depth.

@@ -218,6 +218,13 @@ namespace KCDC::Features::World {
         return _puddles;
     }
 
+    void WorldService::SetVoiceOcclusion(bool enabled) {
+        auto entity = Framework::CoreModules::GetReplication()->GetWorld().Write<KCDC::Shared::Entities::WorldEntity>(_entityId);
+        if (entity) {
+            entity->SetVoiceOcclusion(enabled);
+        }
+    }
+
     bool WorldService::SetTimeScale(float scale) {
         Tick(Now());
 

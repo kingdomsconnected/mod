@@ -69,6 +69,7 @@ namespace KCDC::Features::World {
             Fail("Server supplied more than one WorldEntity.");
         }
         else if (world != nullptr) {
+            KCDC::Core::gApplication->GetVoiceService().SetOcclusion(world->IsVoiceOcclusionEnabled());
             world->Apply();
         }
         else if (Now() - _sessionStarted > kSyncTimeoutMs) {

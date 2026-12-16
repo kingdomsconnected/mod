@@ -23,6 +23,15 @@
 
 namespace KCDC::Scripting {
     namespace {
+        void SetVoiceOcclusion(const v8::FunctionCallbackInfo<v8::Value> &info) {
+            v8::Isolate *isolate = info.GetIsolate();
+            if (info.Length() < 1 || !info[0]->IsBoolean()) {
+                isolate->ThrowError(v8pp::to_v8(isolate, "Voice.setOcclusion: expected (enabled)"));
+                return;
+            }
+            Server::Get()->GetWorld().SetVoiceOcclusion(info[0]->BooleanValue(isolate));
+        }
+
         void PointsOfInterest(const v8::FunctionCallbackInfo<v8::Value> &info) {
             const std::string level = Server::Get()->GetModConfig().Get<std::string>("level");
             nlohmann::json rows = nlohmann::json::array();
@@ -151,6 +160,11 @@ namespace KCDC::Scripting {
         if (isolate == nullptr || global.IsEmpty()) {
             return;
         }
+
+        auto voice = global->Get(isolate->GetCurrentContext(), v8pp::to_v8(isolate, "Voice")).ToLocalChecked().As<v8::Object>();
+        v8pp::bind_function(isolate, voice, Framework::Scripting::GetScriptingCatalog(isolate).global_object("Voice"), "setOcclusion", &SetVoiceOcclusion,
+            v8pp::metadata::docs("void", {v8pp::metadata::param("enabled", "boolean", false, "Enable client-side wall checks for all listeners.")},
+                "Muffles proximity voice through solid geometry on the game's FMOD mixer. Off by default. Applies to current and future players until changed or the server restarts. Throws unless enabled is a boolean."));
 
         auto &events = ServerCatalog().data_type("EventMap");
         events.add_property("worldDayChange", "[day: number]", "Dispatched when the world clock crosses midnight, whether it walked over or `World.setTime` jumped past. The day it carries is the one that just began.");

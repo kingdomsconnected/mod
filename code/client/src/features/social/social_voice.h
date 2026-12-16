@@ -37,7 +37,7 @@ namespace KCDC::Features::Social {
      *
      * Two threads meet here and nowhere else. `Submit`, `Place` and the
      * binding calls are the game thread; `Render` is FMOD's mixer thread. They
-     * share the PCM ring and atomic speaker/visor state, so `Render` never
+     * share the PCM ring and atomic speaker and filter state, so `Render` never
      * has to call back into FMOD.
      */
     class Voice final {
@@ -82,6 +82,16 @@ namespace KCDC::Features::Social {
             return _speaker.load(std::memory_order_relaxed) == 0 && _audio.Available() == 0;
         }
 
+        // Game-thread cache. Resolve the id on each placement so no replica
+        // pointer survives a stream-out or an ownership change.
+        std::uint64_t GetAvatarId() const {
+            return _avatarId;
+        }
+
+        void SetAvatarId(std::uint64_t id) {
+            _avatarId = id;
+        }
+
         void Bind(std::uint64_t speaker);
         void Release();
 
@@ -92,7 +102,7 @@ namespace KCDC::Features::Social {
          * Places the voice and unmutes it. `position` is CryEngine world
          * space; `range` is the radius the server relays within, so the curve
          * reaches zero exactly where the frames stop.
-         * `muffled` publishes the closed-visor target to the mixer.
+         * `muffled` publishes the visor or wall target to the mixer.
          */
         void Place(const glm::vec3 &position, float range, float fullVolumeFraction, bool muffled);
 
@@ -143,6 +153,8 @@ namespace KCDC::Features::Social {
         // 0 = free. The mixer reads it to know whether to play what is
         // buffered or throw it away.
         std::atomic<std::uint64_t> _speaker {0};
+
+        std::uint64_t _avatarId = 0;
 
         // Game-thread placement publishes intent; only Render owns history.
         std::atomic<bool> _muffled {false};

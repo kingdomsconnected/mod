@@ -2,6 +2,7 @@
 
 #include "social_voice.h"
 #include "social_voice_microphone.h"
+#include "social_voice_occlusion.h"
 #include "social_voice_settings.h"
 
 #include "sdk/fmod/fmod_api.h"
@@ -120,6 +121,13 @@ namespace KCDC::Features::Social {
             return _listenerMode;
         }
 
+        void SetOcclusion(bool enabled) {
+            if (_occlusionEnabled != enabled) {
+                _occlusionEnabled = enabled;
+                _occlusion        = {};
+            }
+        }
+
         // --- Framework::Voice::IVoiceSink ---------------------------------
 
         void Submit(std::uint64_t speaker, const std::int16_t *mono, std::uint32_t samples) override;
@@ -190,13 +198,9 @@ namespace KCDC::Features::Social {
          */
         void PublishListener();
 
-        /**
-         * The local character's eye in world space, or false while there is
-         * no body to read it from.
-         */
-        static bool LocalEye(glm::vec3 &eye);
-
         std::array<Voice, Framework::Voice::kMaxAudibleTalkers> _voices;
+        VoiceOcclusion _occlusion;
+        bool _occlusionEnabled = false;
         VoiceMicrophone _microphone;
         VoiceSettings _settings;
 

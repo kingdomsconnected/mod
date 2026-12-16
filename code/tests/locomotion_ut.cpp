@@ -585,6 +585,8 @@ int main(int argc, char **argv) {
     UNIT_MODULE(cart_protocol);
     UNIT_MODULE(nametag_layout);
     UNIT_MODULE(nametag_visibility);
+    UNIT_MODULE(voice_visor_filter);
+    UNIT_MODULE(voice_occlusion);
     UNIT_MODULE(join_deadlines);
     UNIT_MODULE(alchemy_suite);
     UNIT_MODULE(smithing_suite);
