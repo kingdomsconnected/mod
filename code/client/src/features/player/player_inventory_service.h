@@ -155,6 +155,11 @@ namespace KCDC::Features::Player {
          */
         void ArmConsumption(ConsumptionKind kind, std::uint64_t nativeId = 0);
 
+        // The native removal can destroy the wrapper before the next tick.
+        void ObserveBrokenLockpick(std::uint64_t nativeId) {
+            _brokenLockpick = nativeId;
+        }
+
         /** Holds native food use until this body's server reservation arrives. */
         bool InterceptFoodUse(SDK::wh::entitymodule::C_Item *item, const KCDC::Features::Items::NativeFoodUse &use);
         void FoodUseFinished(bool eaten) {
@@ -310,6 +315,7 @@ namespace KCDC::Features::Player {
         // would otherwise put the eaten meal or the fired round back.
         std::atomic<std::uint64_t> _armedUseUntil  = 0;
         std::atomic<std::uint64_t> _armedShotUntil = 0;
+        std::atomic<std::uint64_t> _brokenLockpick = 0;
         std::atomic<std::uint64_t> _armedUseItem   = 0;
         std::uint64_t _nextConsumeRequest          = 1;
         std::uint64_t _consumeHold                 = 0;

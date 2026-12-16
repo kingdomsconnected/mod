@@ -274,6 +274,7 @@ namespace KCDC::Features::Player {
         _armedUseUntil  = 0;
         _armedShotUntil = 0;
         _armedUseItem   = 0;
+        _brokenLockpick = 0;
         _consumeHold    = 0;
         _consumeRelease = 0;
         _pendingConsumes.clear();
@@ -843,10 +844,24 @@ namespace KCDC::Features::Player {
         const auto now  = NowMs();
         const bool use  = now <= _armedUseUntil.load();
         const bool shot = now <= _armedShotUntil.load();
-        if ((!use && !shot) || !CanSpend()) {
+        const auto pick = _brokenLockpick.load();
+        if ((!use && !shot && !pick) || !CanSpend()) {
             return;
         }
         const InventoryRuntime runtime = ResolveLocalRuntime();
+        if (pick != 0) {
+            // Check the actual loss once, including a vanished last pick.
+            const auto broken = _projection.TakeConsumption(runtime.inventory, [id = _brokenLockpick.exchange(0)](std::uint64_t nativeId, const Shared::RPC::ItemClassId &itemClass) {
+                return nativeId == id && itemClass == Shared::Game::ItemClassIdFromGuid(Shared::Game::kPlayerLockpick);
+            });
+            if (!broken.empty()) {
+                const auto &unit = broken.front().units.front();
+                SubmitConsume({{"kind", "lockpick"}, {"revision", _revision}, {"units", {{{"id", unit.id}, {"amount", 1}}}}});
+            }
+            if (!use && !shot) {
+                return;
+            }
+        }
         const std::uint64_t useItem    = _armedUseItem.load();
         const auto spent               = _projection.TakeConsumption(runtime.inventory, [use, shot, useItem](std::uint64_t nativeId, const Shared::RPC::ItemClassId &itemClass) {
             return (shot && IsAmmunitionClass(itemClass)) || (use && nativeId == useItem && IsUsableClass(itemClass));
@@ -1597,7 +1612,9 @@ namespace KCDC::Features::Player {
 
         void __fastcall RemoveItem_Hook(SDK::wh::entitymodule::C_ItemHolder *holder, SDK::wh::entitymodule::C_Item *item, std::uint32_t reason, std::uint32_t count) {
             if (KCDC::Core::gApplication != nullptr) {
-                KCDC::Core::gApplication->GetLocalEvents().NativeInventoryChanged(holder, item);
+                // Lockpicking failure (0x182E88424) removes slot 1 through
+                // 0x18089801C with reason 6. Exit cleans up slot 0 with 39.
+                KCDC::Core::gApplication->GetLocalEvents().NativeInventoryChanged(holder, item, reason == 6 && count == 1);
             }
             g_removeItemOriginal(holder, item, reason, count);
         }

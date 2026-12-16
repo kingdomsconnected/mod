@@ -13,6 +13,9 @@
 #include <vector>
 
 namespace KCDC::Shared::Game {
+    // C_LockPicking::AcquireNextLockpick (0x180898DAC) looks up this class.
+    inline constexpr char kPlayerLockpick[] = "8d76f58e-a521-4205-a7e8-9ac077eee5f0";
+
     /** One of the game's item classes: what an inventory can be told to make. */
     struct ItemClassEntry {
         std::string_view name;

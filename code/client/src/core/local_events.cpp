@@ -89,9 +89,12 @@ namespace KCDC::Core {
         gApplication->GetPlayerInventoryService().ReportPreparation(preparation == SDK::wh::entitymodule::E_PrepareFood::Cook ? "cook" : preparation == SDK::wh::entitymodule::E_PrepareFood::Smoke ? "smoke" : "dry", stacks, count);
     }
 
-    void LocalEvents::NativeInventoryChanged(const SDK::wh::entitymodule::C_ItemHolder *holder, const SDK::wh::entitymodule::C_Item *item) {
+    void LocalEvents::NativeInventoryChanged(const SDK::wh::entitymodule::C_ItemHolder *holder, const SDK::wh::entitymodule::C_Item *item, bool lockpickRemoval) {
         auto &inventory = gApplication->GetPlayerInventoryService();
         if (inventory.ManagesHolder(holder) || inventory.ManagesNativeItem(item)) {
+            if (lockpickRemoval && item != nullptr && inventory.ManagesHolder(holder)) {
+                inventory.ObserveBrokenLockpick(item->GetId());
+            }
             inventory.NotifyNativeChange();
         }
         gApplication->GetStashService().NotifyNativeChange(holder != nullptr ? holder : (item != nullptr ? item->GetOwner() : nullptr));

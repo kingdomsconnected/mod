@@ -83,6 +83,29 @@ namespace {
         RequireGameplay(KCDC::Features::Inventory::InventoryGameplay::Consume(inventory, KCDC::Features::Inventory::InventoryConsumption::Shot, {arrows}, {{loose, 1}}).code == "notLoaded" && inventory.Rows().at(loose).amount == 1, "a round that was never in the quiver cannot be shot");
     }
 
+    void BrokenLockpickSpendsOne() {
+        KCDC::Features::Inventory::InventoryIds ids;
+        KCDC::Features::Inventory::Inventory inventory(ids);
+        const auto picks = AddRow(inventory, "8d76f58e-a521-4205-a7e8-9ac077eee5f0", 2);
+        const auto other = AddRow(inventory, kApple, 1);
+        inventory.TakeChanges();
+
+        std::string request;
+        KCDC::Features::Inventory::InventoryConsumption kind {};
+        std::vector<KCDC::Features::Inventory::InventoryUnit> units;
+        const nlohmann::json message = {{"request", "7"}, {"kind", "lockpick"}, {"units", {{{"id", picks}, {"amount", 1U}}}}};
+        RequireGameplay(KCDC::Features::Inventory::InventoryGameplay::ReadConsume(message, request, kind, units) && kind == KCDC::Features::Inventory::InventoryConsumption::Lockpick, "a break uses the owner consumption message");
+        RequireGameplay(!KCDC::Features::Inventory::InventoryGameplay::Consume(inventory, kind, {}, {{other, 1}}).ok, "a break cannot consume another class");
+        RequireGameplay(!KCDC::Features::Inventory::InventoryGameplay::Consume(inventory, kind, {}, {{picks, 2}}).ok, "one break cannot spend two picks");
+        RequireGameplay(!KCDC::Features::Inventory::InventoryGameplay::Consume(inventory, kind, {}, {{picks, 1}, {other, 1}}).ok, "a break names exactly one row");
+        RequireGameplay(!KCDC::Features::Inventory::InventoryGameplay::Consume(inventory, KCDC::Features::Inventory::InventoryConsumption::Use, {}, units).ok, "ordinary use cannot consume a pick");
+        RequireGameplay(KCDC::Features::Inventory::InventoryGameplay::Consume(inventory, kind, {}, units).ok && inventory.Rows().at(picks).amount == 1, "the stack shrinks exactly once");
+        const auto changes = inventory.TakeChanges();
+        RequireGameplay(changes.size() == 1 && changes.front().reason == "lockpick", "only the accepted break changes inventory");
+        RequireGameplay(KCDC::Features::Inventory::InventoryGameplay::Consume(inventory, kind, {}, units).ok && !inventory.Rows().contains(picks), "the last broken pick removes the row");
+        RequireGameplay(!KCDC::Features::Inventory::InventoryGameplay::Consume(inventory, kind, {}, units).ok, "an exhausted row cannot be spent again");
+    }
+
     void ReadConsumeShape() {
         std::string request;
         KCDC::Features::Inventory::InventoryConsumption kind {};
@@ -314,6 +337,7 @@ void InventoryGameplayTests() {
     ClassesAndKinds();
     UseSpendsTheNamedUnit();
     ShotSpendsARoundAndRemembersIt();
+    BrokenLockpickSpendsOne();
     ReadConsumeShape();
     EquipmentIsCountedAndClamped();
     MergedQuiverRowsRemainEquippedAndSpendable();

@@ -4,8 +4,9 @@
 
 namespace KCDC::Shared::RPC {
     /**
-     * Owner to server: a native use or shot spent units of the projected
-     * inventory. `{ request, kind: "use" | "shot", units: [{ id, amount }] }`.
+     * The owner reports units spent from the projected inventory with
+     * `{ request, kind: "use" | "shot" | "lockpick", units: [{ id, amount }] }`.
+     * A broken lockpick spends exactly one unit of one row.
      * A repair is `{ request, kind: "repair", equipment: [{ id, before,
      * after, equipped }], kits: [{ id, before, after, spent }] }`, one unit
      * each. A kit used across several selected items appears only once.
