@@ -24,7 +24,10 @@ Every fixture line goes to chat and to the server log with `[cartqa]`.
    catch up. When the server's pose had fallen behind, the server log reads
    `Cart <id> stands where its driver left it, <n> m from the last pose
    uploaded`.
-4. Board again with the game's prompt from the side or the back of the cart:
-   the seat is given, as the distance is now measured from the cart's body.
+4. Board again with the game's prompt: `/cartqa behind [metres]` stands you
+   behind the cart; walk up beside it until the game shows its mount prompt
+   and press E. The server seats you (`<name> entered seat ...`) though you
+   stand metres from the lead point, as the distance is now measured from
+   the cart's body.
 
 Stop the server and the game, and release both slots, when finished.

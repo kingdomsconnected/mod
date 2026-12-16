@@ -34,11 +34,23 @@ module.exports = function installCartLeavePoseQA(commands) {
     commands.add({
         name: "cartqa",
         summary: "The server's cart pose after its driver climbs down.",
-        usage: ["/cartqa setup|measure"],
+        usage: ["/cartqa setup|behind|measure"],
         run({ player, args, reply }) {
             const action = args[0] || "measure";
             if (action === "setup") {
                 setUp(player);
+                return;
+            }
+            if (action === "behind") {
+                // Behind the bed, where the game's rail prompt (the back mount point) is used from.
+                const cart = cartId === null ? null : Cart.getById(cartId);
+                if (!cart) throw new Error("Set up a cart first: /cartqa setup");
+                const ahead = cart.rotation.rotateVector(new Vector3(0, 1, 0));
+                const length = Math.hypot(ahead.x, ahead.y) || 1;
+                const back = Number(args[1] || 5.5);
+                const spot = new Vector3(cart.position.x - ahead.x / length * back, cart.position.y - ahead.y / length * back, cart.position.z);
+                player.teleport(spot, "behind the cart");
+                setTimeout(() => measure("behind the cart", player), 1500);
                 return;
             }
             measure("on request", player);
@@ -47,6 +59,7 @@ module.exports = function installCartLeavePoseQA(commands) {
     });
 
     Events.on("cartEnter", (cart, player, seat) => {
+        if (cart.id === cartId && player) measure(`${player.nickname} entered seat ${seat}`, player);
         if (cart.id !== cartId || seat !== "driver" || !player) return;
         driving = player;
         clearInterval(timer);
